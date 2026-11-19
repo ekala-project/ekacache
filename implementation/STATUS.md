@@ -25,7 +25,7 @@ or what is still missing.
 | P7 | `496d072` | Met: `go build` twice gives only hits (`gocache_e2e`); entries are shared with the C++ jig (`gocache_difftest`). |
 | P8a | `021d07c` | Met: rewritten trees byte-identical to the C++ jig's (`fixup_difftest`). |
 | P8b | `9192189` | Met: worker-protocol transcripts identical (`nix_store_rpc`, `nix_store_quint`); vectors pass (`nix_store_offline`). |
-| P9 | `3a78547`, `bcee151`, `91d6f09`, `79fd31c` | **Not met:** "differential suite green on macOS" needs a Mac. Done so far: the Mach-O fixup, which is host-independent and difftested on Linux (`fixup_macho`); every macOS `cfg` branch; and `scripts/check-macos.sh`, which runs clippy with `-D warnings` for both darwin targets, clean. |
+| P9 | `3a78547`, `bcee151`, `91d6f09`, `79fd31c`, `df08cd9`, `092348c` | **Met:** the workspace tests pass with ecd on GitHub's `macos-15` (aarch64) and `macos-15-intel` (x86_64) runners. Until the legacy removal they were also compared against the Go jigd there; the C++ jig does not build on macOS, so its difftests never ran on a Mac. Also done: the Mach-O fixup, which is host-independent and was difftested on Linux (`fixup_macho`); every macOS `cfg` branch; and `scripts/check-macos.sh`, which runs clippy with `-D warnings` for both darwin targets. The test fixes from the macOS rounds are listed under §macOS findings. |
 | P10 | `cc40b39`, `8fcd88f`, `2b74a1f`, `f1c5650`, `e5bd25d` | Packaging done: `default.nix` builds `ec`, `ecd`, `legacy.jig` and `legacy.jigd`, and runs the test suites in the sandbox. Mixed-fleet compatibility tested locally (§Test results). Rollout, soak and legacy removal: not started. |
 
 ## Test results
@@ -44,7 +44,7 @@ generated with `scripts/gen-itf.sh` and quint 0.33.1.
 | Go jigd ↔ ecd store files | each opens the other's store (`difftest_store_compat`) |
 | Nix sandbox: `nix-build -A ekacache` | 462 [463] passed, 0 failed, 1 ignored; the gated tests skip themselves |
 | Nix sandbox: `nix-build -A legacy.jig` | `jig_test` passes (it segfaulted under GCC 14, see below) |
-| macOS (aarch64, x86_64) | type-check and clippy only, clean |
+| macOS (`macos-15`, `macos-15-intel`), ec + ecd + Go jigd | all pass on GitHub at `092348c`; the C++-jig difftests skip |
 | `cargo deny check` | advisories, bans, licenses, sources: ok |
 | `scripts/check-legacy-ports.sh`, `check-allow-list.sh`, `check-vectors.sh` | pass |
 
@@ -110,6 +110,28 @@ the runs found:
 - The HELLO round trip costs about 33 µs per ec process, and is included in the hit latency.
 - Before `8fcd88f`, ecd ran its store calls through `spawn_blocking`, as 03 §Runtime shape
   says. That made it about 1.5× slower than Go per GET or PUT (22 µs). See decision 6.
+
+## macOS findings
+
+The first macOS CI runs turned up no product bugs. Every failure was a test that assumed Linux
+host behaviour. The fixes (`df08cd9`, `092348c`) cite the doc or quirk where the platforms
+differ:
+
+- Abstract sockets are Linux-only (Q-DAEMON-10). On macOS, `@name` is a plain path, so
+  `daemon::abstract_socket_fails_at_chmod` runs only on Linux. Its difftest predecessor had hung
+  the first run for 6 hours.
+- errno values and strerror text differ, macOS adds `__CF_USER_TEXT_ENCODING` to every
+  environment, `sun_path` is 104 bytes rather than 108, and APFS refuses non-UTF-8 names
+  (`EILSEQ`).
+- A peer hang-up is SIGPIPE on Linux and EPIPE (exit 1) on macOS. A close with unread bytes is
+  ECONNRESET on Linux and a plain EOF on macOS. `SO_RCVTIMEO` fails with `EINVAL` after the
+  peer has hung up.
+- Mach-O has no `.rodata` section, so the `.incbin` test fixture uses `.data`.
+- With no conf and `EKACACHE_CC` unset, ec on macOS fails with "no etc/ekacache.json"
+  (decision 3), and a self path found through PATH is empty (`behaviors/ec-dispatch.md`).
+- rustc on macOS defaults to `split-debuginfo=unpacked`, which leaves each crate's object files
+  next to its rlib. They are not in dep-info, so a cache hit does not restore them, as in
+  legacy (`behaviors/ec-rustc-mode.md` §Output blob). The linked binary is identical.
 
 ## Decisions signed off (2026-11-18)
 
@@ -227,7 +249,6 @@ These quirks are kept, though they look unreasonable:
     run time.
 
   The ecd peer refusal is tested only in-process.
-- **The macOS tests have not run on a Mac**, only the cross type-check and lint.
 - **The ekapkgs real-package canary** (13 §TODO) was deferred, as planned.
 - **Possible cleanups:**
   - the reloc-fixup byte helpers and `nix_store/hash.rs` overlap with `ekacache-core`;
