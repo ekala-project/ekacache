@@ -25,7 +25,9 @@ legacy code and compatibility with jig deployments are gone.
    are listed in [`behaviors/README.md` §Adopted changes](behaviors/README.md), each with tests.
 2. **Reproduce quirks; don't fix them.** Put a `// Q-AREA-n` comment at the line that
    reproduces a quirk. A proposed change (marked "needs sign-off") is not implemented until it
-   is adopted. If a quirk looks unreasonable to keep, ask.
+   is adopted. If a quirk looks unreasonable to keep, ask. A new quirk takes the next free
+   `Q-AREA-n` (ranges in the `behaviors/README.md` doc table); an adopted one gets a dated row
+   under §Adopted changes.
 3. **Use byte strings, not `String`,** for paths, argv, env, keys and manifests.
 4. **No panics on input.** Bad input gets the documented message and exit code.
 5. **Cite the spec.** Every module's doc comment names the behaviour-doc sections it
@@ -47,7 +49,8 @@ $ nix-shell --run scripts/check-macos.sh     # type-check the macOS cfg branches
 
 The end-to-end tests skip unless `EC_RUST_ECD`, `EKACACHE_TEST_GCC` and `EKACACHE_TEST_CLANG`
 are set. See
-[`doc/development.md`](doc/development.md).
+[`doc/development.md`](doc/development.md). CI pins quint's evaluator in `ci.yml`; bump it
+with `QUINT_VERSION`.
 
 ## Commits
 
