@@ -16,8 +16,9 @@ Other consequences of the same trust:
 - Entries carry no checksums or signatures.
 - A directory listing fetched by `ec cache get-dir` is trusted as written. A crafted listing
   can write files outside the target directory.
-- `ecd` has no connection limits or timeouts, so any peer that is allowed in can tie it
-  up.
+- On its Unix socket, `ecd` has no connection limits or timeouts, so any peer that is
+  allowed in can tie it up. (Network listeners on a
+  [central server](central-cache.md#limits) do have them.)
 
 In short, treat the socket as granting write access to the outputs of every future build
 on the machine.
@@ -57,5 +58,7 @@ directory accordingly.
 - Don't expose the socket to remote builders that accept builds from untrusted users.
 - Run `ecd` as a dedicated user, not your own account, so that your interactive processes
   are not on the allow list.
+- On a [central server](central-cache.md), give only trusted builders a `write` namespace
+  that others read, and keep every other writer in a namespace of its own.
 - If a cache might have been poisoned, stop `ecd` and delete the store (see
   [The store on disk](../operating/store.md#wiping-the-cache)).

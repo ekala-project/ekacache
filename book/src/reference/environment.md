@@ -44,5 +44,6 @@ Other variables `ec` reads:
 | `XDG_CACHE_HOME` | the main store is `$XDG_CACHE_HOME/ekacache/packs` | `$HOME/.cache` |
 | `HOME` | fallback for `XDG_CACHE_HOME` | |
 | `NIX_STORE_DIR` | the store whose files `ecd` fingerprints | `/nix/store` |
+| `EKACACHED_CONFIG` | JSON file with network listeners, the central store and identities ([A central cache server](../setup/central-cache.md)) | none |
 
 See [Configuring ecd](../setup/configuring-ecd.md).

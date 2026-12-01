@@ -284,7 +284,8 @@ Rows for [01-workspace.md §Dependencies](01-workspace.md#dependencies):
 |---|---|
 | `rustls` (`default-features = false`, features `ring`, `std`, `tls12` off) | TLS 1.3 for the network listener. `ring` rather than `aws-lc-rs`: no cmake or C toolchain beyond what ring needs. |
 | `tokio-rustls` | the rustls adaptor for tokio streams |
-| `rustls-pki-types` | PEM parsing of certificates and keys (`PemObject`), so `rustls-pemfile` is not needed |
+| `rustls-pki-types` | PEM parsing of certificates and keys (`PemObject`), so `rustls-pemfile` is not needed (re-exported by rustls) |
+| `rustls-webpki` | `cert_dns`: a verified client certificate's DNS subjectAltName (already a rustls dependency) |
 | `serde`, `serde_json` | the config file (already in the workspace for ec) |
 | `sha2` | token hashes and certificate fingerprints (already in the workspace for ec) |
 | dev: `rcgen` | throwaway CA, server and client certificates in tests |
