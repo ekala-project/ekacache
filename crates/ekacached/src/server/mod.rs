@@ -11,11 +11,12 @@
 //! sorted build order; Go's map order is random, Q-SLOT-4).
 //!
 //! Adopted here: HELLO (only as the first request, H11) and Q-SLOT-1 (a queued SLOT whose peer
-//! hangs up is dequeued). Store calls and IDS hashing run off the async workers ([`blocking`]).
+//! hangs up is dequeued). With an upstream, GET and HAS misses read through and look ahead at
+//! the pipelined requests (`ecd-remote.md` §Local GET, §Local HAS, §Read-ahead). Store calls and IDS hashing run off the async workers ([`blocking`]).
 
 pub mod bufio;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::Read;
 use std::sync::Arc;
@@ -34,12 +35,27 @@ use crate::log::Logger;
 use crate::peer::Auth;
 use crate::slots::{Acquire, Slots};
 use crate::store::{Body, SPOOL_MIN, Store, ValueReader, validate_put};
+use crate::upstream::Upstream;
 use bufio::{GoBufWriter, LineError, LineReader};
 
 /// GET bodies and spooled PUT bodies move in chunks of this size.
 pub(crate) const CHUNK: usize = 256 << 10;
 /// IDS paths already buffered are hashed together, up to this many per blocking call.
 const IDS_BATCH: usize = 256;
+/// `ecd-remote.md` §Read-ahead step 1: most candidates after the trigger, and most request
+/// bytes in a batch.
+const AHEAD_KEYS: usize = 63;
+const AHEAD_BYTES: usize = 32 << 10;
+
+/// What read-ahead already asked upstream for the requests still to come on a connection
+/// (`ecd-remote.md` §Read-ahead).
+enum Ahead {
+    None,
+    /// GET candidates that were sent upstream
+    Get(HashSet<Vec<u8>>),
+    /// HAS candidates that were sent upstream, with their answers
+    Has(HashMap<Vec<u8>, bool>),
+}
 
 /// Everything a connection needs: the daemon's globals in Go (`store`, `idents`, `slots`, the
 /// counters).
@@ -160,6 +176,7 @@ pub async fn serve_conn(mut stream: UnixStream, ctx: Arc<Ctx>) {
         wr: GoBufWriter::new(w),
         held: BTreeMap::new(),
         line: Vec::new(),
+        ahead: Ahead::None,
     };
     let Hangup = conn.run().await;
     for (build, n) in std::mem::take(&mut conn.held) {
@@ -191,6 +208,7 @@ struct Conn<'a> {
     /// serve()'s `held`: tokens per build this connection owns (sorted for the release order)
     held: BTreeMap<Vec<u8>, u64>,
     line: Vec<u8>,
+    ahead: Ahead,
 }
 
 /// Run `f`, which may block, without stalling other connections. `None` only if it panicked
@@ -242,7 +260,15 @@ impl Conn<'_> {
 
     async fn dispatch(&mut self, line: &[u8], first: bool) -> Result<(), Hangup> {
         let ctx = self.ctx;
-        match wire::parse_request(line).ok_or(Hangup)? {
+        let req = wire::parse_request(line).ok_or(Hangup)?;
+        // §Read-ahead: the memory lasts until a request of another verb
+        match (&req, &self.ahead) {
+            (Request::Get(_), Ahead::Get(_))
+            | (Request::Has(_), Ahead::Has(_))
+            | (_, Ahead::None) => {}
+            _ => self.ahead = Ahead::None,
+        }
+        match req {
             Request::Hello(n) => {
                 // adopted HELLO: only as the first request (H11)
                 if !first {
@@ -258,9 +284,27 @@ impl Conn<'_> {
                 let mut found = blocking(move || c.store.get(&k).is_some())
                     .await
                     .ok_or(Hangup)?;
-                // ecd-remote.md §Local HAS
+                let asked = match &mut self.ahead {
+                    Ahead::Has(m) => m.remove(key),
+                    _ => None,
+                };
+                // ecd-remote.md §Local HAS, §Read-ahead
                 if !found && let Some(up) = &ctx.upstream {
-                    found = up.has(key).await;
+                    found = if let Some(a) = asked {
+                        a
+                    } else {
+                        let cands = self.candidates(false, key.len() + 5);
+                        let (a, more) = Upstream::has(up, ctx, key, cands).await;
+                        if !more.is_empty() {
+                            if !matches!(self.ahead, Ahead::Has(_)) {
+                                self.ahead = Ahead::Has(HashMap::new());
+                            }
+                            if let Ahead::Has(m) = &mut self.ahead {
+                                m.extend(more);
+                            }
+                        }
+                        a
+                    };
                 }
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
@@ -315,12 +359,28 @@ impl Conn<'_> {
     async fn get(&mut self, key: &[u8]) -> Result<(), Hangup> {
         let ctx = self.ctx;
         ctx.gets.fetch_add(1, Ordering::Relaxed);
+        let asked = match &mut self.ahead {
+            Ahead::Get(s) => s.remove(key),
+            _ => false,
+        };
         let mut found = Self::lookup(ctx, key).await?;
-        // ecd-remote.md §Local GET: a miss reads through, then the local store answers
+        // ecd-remote.md §Local GET, §Read-ahead: a miss reads through, with the GETs pipelined
+        // behind it, then the local store answers. A key read-ahead asked about is not asked
+        // again.
         if found.is_none()
+            && !asked
             && let Some(up) = &ctx.upstream
         {
-            up.fill(ctx, key).await;
+            let cands = self.candidates(true, key.len() + 5);
+            let sent = Upstream::fill(up, ctx, key, cands).await;
+            if !sent.is_empty() {
+                if !matches!(self.ahead, Ahead::Get(_)) {
+                    self.ahead = Ahead::Get(HashSet::new());
+                }
+                if let Ahead::Get(s) = &mut self.ahead {
+                    s.extend(sent);
+                }
+            }
             found = Self::lookup(ctx, key).await?;
         }
         let Some((mut val, mut buf, mut res)) = found else {
@@ -352,6 +412,28 @@ impl Conn<'_> {
             .await
             .ok_or(Hangup)?;
         }
+    }
+
+    /// §Read-ahead step 1: the keys of the `GET` (or `HAS`) lines already buffered after the
+    /// current request, up to the first other line, [`AHEAD_KEYS`] keys, or [`AHEAD_BYTES`]
+    /// of requests counting the trigger's `used` bytes.
+    fn candidates(&self, get: bool, used: usize) -> Vec<Vec<u8>> {
+        let mut left = AHEAD_BYTES.saturating_sub(used);
+        let mut out = Vec::new();
+        for line in self.rd.peek_lines(AHEAD_KEYS) {
+            let key = match wire::parse_request(line) {
+                Some(Request::Get(k)) if get => k,
+                Some(Request::Has(k)) if !get => k,
+                _ => break,
+            };
+            let cost = key.len() + 5;
+            if cost > left {
+                break;
+            }
+            left -= cost;
+            out.push(key.to_vec());
+        }
+        out
     }
 
     /// The lookup and the first chunk in one blocking call.
