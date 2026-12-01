@@ -1,0 +1,540 @@
+//! The `EKACACHED_CONFIG` file (`behaviors/ecd-remote.md` §Command line and environment, §The
+//! config file, §Config errors, §Reload; adopted 2026-11-30).
+//!
+//! The file is parsed with serde into raw structs that refuse unknown fields, then checked into
+//! [`Config`], whose fields are ready to use: addresses parsed, budgets in bytes, hashes as
+//! bytes, timeouts as `Duration`s. Every problem is one message, which the caller prints as
+//! `ecd: config <path>: <message>` (startup, exit 2) or logs as `reload <path>: <message>`.
+//! Paths in the file are JSON strings, so they are UTF-8 (Q-REMOTE-6).
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::daemon::parse_budget;
+use crate::gofs;
+
+/// Default of `store.shards`.
+pub const DEFAULT_SHARDS: u32 = 16;
+/// Largest `store.shards`.
+pub const MAX_SHARDS: u32 = 256;
+const MAX_INT: u64 = (1 << 31) - 1;
+
+/// A checked config file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub listen: Vec<Listener>,
+    pub store: Option<StoreCfg>,
+    pub identities: Vec<Identity>,
+    pub limits: Limits,
+}
+
+/// One network listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    pub address: SocketAddr,
+    pub tls: TlsFiles,
+}
+
+/// The PEM files of a listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: String,
+    pub key: String,
+    pub client_ca: Option<String>,
+}
+
+/// The central store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreCfg {
+    pub dir: Vec<u8>,
+    /// total hot budget in bytes, `0` = unbounded
+    pub size: i64,
+    pub shards: u32,
+    pub cold_dir: Option<Vec<u8>>,
+    pub cold_size: i64,
+}
+
+/// Who may connect, and what they may read and write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub name: String,
+    pub token_sha256: Option<[u8; 32]>,
+    pub cert_dns: Option<String>,
+    pub cert_sha256: Option<[u8; 32]>,
+    /// namespaces GET and HAS search, in order
+    pub read: Vec<String>,
+    /// the namespace PUT writes; `None` = read-only
+    pub write: Option<String>,
+    /// `0` = only the global cap
+    pub max_connections: u32,
+}
+
+/// Timeouts and caps for every listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_connections: u32,
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub io_timeout: Duration,
+    /// bytes, `0` = unlimited
+    pub max_put_memory: i64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            max_connections: 1024,
+            handshake_timeout: Duration::from_millis(10_000),
+            idle_timeout: Duration::from_millis(300_000),
+            io_timeout: Duration::from_millis(30_000),
+            max_put_memory: 1 << 30,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default)]
+    listen: Vec<RawListener>,
+    store: Option<RawStore>,
+    #[serde(default)]
+    identities: Vec<RawIdentity>,
+    limits: Option<RawLimits>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawListener {
+    address: String,
+    tls: RawTls,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTls {
+    cert: String,
+    key: String,
+    client_ca: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStore {
+    dir: String,
+    size: Option<String>,
+    shards: Option<u64>,
+    cold_dir: Option<String>,
+    cold_size: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIdentity {
+    name: String,
+    token_sha256: Option<String>,
+    cert_dns: Option<String>,
+    cert_sha256: Option<String>,
+    #[serde(default)]
+    read: Vec<String>,
+    write: Option<String>,
+    max_connections: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    max_connections: Option<u64>,
+    handshake_timeout_ms: Option<u64>,
+    idle_timeout_ms: Option<u64>,
+    io_timeout_ms: Option<u64>,
+    max_put_memory: Option<String>,
+}
+
+impl Config {
+    /// Read and check the file at `path`.
+    pub fn load(path: &[u8]) -> Result<Config, Vec<u8>> {
+        let mut text = Vec::new();
+        gofs::open(path)
+            .and_then(|mut f| {
+                f.read_to_end(&mut text)
+                    .map_err(|e| crate::goerr::GoErr::path("read", path, &e))
+            })
+            .map_err(|e| e.text())?;
+        Config::parse(&text)
+    }
+
+    /// Check the JSON text of a config file.
+    pub fn parse(text: &[u8]) -> Result<Config, Vec<u8>> {
+        let raw: RawConfig =
+            serde_json::from_slice(text).map_err(|e| e.to_string().into_bytes())?;
+        check(raw).map_err(String::into_bytes)
+    }
+
+    /// The identity named `name`.
+    pub fn identity(&self, name: &str) -> Option<&Identity> {
+        self.identities.iter().find(|i| i.name == name)
+    }
+}
+
+fn check(raw: RawConfig) -> Result<Config, String> {
+    if !raw.listen.is_empty() && raw.store.is_none() {
+        return Err("listen needs a store".into());
+    }
+    let listen = raw
+        .listen
+        .into_iter()
+        .map(|l| {
+            let address: SocketAddr = l
+                .address
+                .parse()
+                .map_err(|_| format!("listen address \"{}\": want ip:port", l.address))?;
+            Ok(Listener {
+                address,
+                tls: TlsFiles {
+                    cert: l.tls.cert,
+                    key: l.tls.key,
+                    client_ca: l.tls.client_ca,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let store = raw.store.map(check_store).transpose()?;
+    let identities = check_identities(raw.identities)?;
+    let limits = raw
+        .limits
+        .as_ref()
+        .map_or(Ok(Limits::default()), check_limits)?;
+    Ok(Config {
+        listen,
+        store,
+        identities,
+        limits,
+    })
+}
+
+fn budget(section: &str, field: &str, v: Option<&str>, default: i64) -> Result<i64, String> {
+    let Some(v) = v else {
+        return Ok(default);
+    };
+    parse_budget(v.as_bytes())
+        .ok_or_else(|| format!("{section} {field} \"{v}\": want <n>[M|G|T], 0 = unbounded"))
+}
+
+fn check_store(s: RawStore) -> Result<StoreCfg, String> {
+    let shards = s.shards.unwrap_or(u64::from(DEFAULT_SHARDS));
+    if !(1..=u64::from(MAX_SHARDS)).contains(&shards) {
+        return Err(format!("store shards {shards}: want 1..{MAX_SHARDS}"));
+    }
+    Ok(StoreCfg {
+        dir: s.dir.into_bytes(),
+        size: budget("store", "size", s.size.as_deref(), 50 << 30)?,
+        shards: shards as u32,
+        cold_dir: s.cold_dir.map(String::into_bytes),
+        cold_size: budget("store", "cold_size", s.cold_size.as_deref(), 0)?,
+    })
+}
+
+fn check_limits(l: &RawLimits) -> Result<Limits, String> {
+    let d = Limits::default();
+    let int = |field: &str, v: Option<u64>, default: u64| -> Result<u64, String> {
+        match v {
+            None => Ok(default),
+            Some(n) if (1..=MAX_INT).contains(&n) => Ok(n),
+            Some(_) => Err(format!("limits {field}: out of range")),
+        }
+    };
+    let ms = |field: &str, v: Option<u64>, default: Duration| -> Result<Duration, String> {
+        int(field, v, default.as_millis() as u64).map(Duration::from_millis)
+    };
+    Ok(Limits {
+        max_connections: int(
+            "max_connections",
+            l.max_connections,
+            u64::from(d.max_connections),
+        )? as u32,
+        handshake_timeout: ms(
+            "handshake_timeout_ms",
+            l.handshake_timeout_ms,
+            d.handshake_timeout,
+        )?,
+        idle_timeout: ms("idle_timeout_ms", l.idle_timeout_ms, d.idle_timeout)?,
+        io_timeout: ms("io_timeout_ms", l.io_timeout_ms, d.io_timeout)?,
+        max_put_memory: budget(
+            "limits",
+            "max_put_memory",
+            l.max_put_memory.as_deref(),
+            d.max_put_memory,
+        )?,
+    })
+}
+
+/// `[A-Za-z0-9._-]{1,64}`.
+fn good_name(n: &str) -> bool {
+    (1..=64).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// `[a-z0-9][a-z0-9._-]{0,63}`.
+pub fn good_namespace(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|&c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        })
+}
+
+/// 64 lowercase hex digits as 32 bytes.
+fn hex32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = nib(b[2 * i])? << 4 | nib(b[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+fn check_identities(raw: Vec<RawIdentity>) -> Result<Vec<Identity>, String> {
+    let mut names: HashSet<String> = HashSet::new();
+    let mut tokens: HashMap<[u8; 32], String> = HashMap::new();
+    let mut certs: HashMap<[u8; 32], String> = HashMap::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for r in raw {
+        let n = r.name;
+        if !good_name(&n) {
+            return Err(format!("identity \"{n}\": bad name"));
+        }
+        if !names.insert(n.clone()) {
+            return Err(format!("identity \"{n}\": duplicate name"));
+        }
+        if r.token_sha256.is_none() && r.cert_dns.is_none() && r.cert_sha256.is_none() {
+            return Err(format!(
+                "identity \"{n}\": needs token_sha256, cert_dns or cert_sha256"
+            ));
+        }
+        let hash = |field: &str,
+                    v: Option<&str>,
+                    seen: &mut HashMap<[u8; 32], String>|
+         -> Result<Option<[u8; 32]>, String> {
+            let Some(v) = v else {
+                return Ok(None);
+            };
+            let h = hex32(v).ok_or_else(|| {
+                format!("identity \"{n}\": {field} must be 64 lowercase hex digits")
+            })?;
+            if let Some(other) = seen.insert(h, n.clone()) {
+                return Err(format!(
+                    "identity \"{n}\": {field} already used by \"{other}\""
+                ));
+            }
+            Ok(Some(h))
+        };
+        let token_sha256 = hash("token_sha256", r.token_sha256.as_deref(), &mut tokens)?;
+        let cert_sha256 = hash("cert_sha256", r.cert_sha256.as_deref(), &mut certs)?;
+        if let Some(d) = &r.cert_dns
+            && rustls::pki_types::DnsName::try_from(d.as_str()).is_err()
+        {
+            return Err(format!("identity \"{n}\": bad cert_dns \"{d}\""));
+        }
+        for ns in r.read.iter().chain(r.write.iter()) {
+            if !good_namespace(ns) {
+                return Err(format!("identity \"{n}\": bad namespace \"{ns}\""));
+            }
+        }
+        let max_connections = match r.max_connections {
+            None => 0,
+            Some(m) if m <= MAX_INT => m as u32,
+            Some(_) => return Err(format!("identity \"{n}\": max_connections out of range")),
+        };
+        out.push(Identity {
+            name: n,
+            token_sha256,
+            cert_dns: r.cert_dns,
+            cert_sha256,
+            read: r.read,
+            write: r.write,
+            max_connections,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: &str = "a8572351faaa77afbb7861be9a42c2b1e3c25d90eb62e11a46fb865148977525";
+
+    fn err(text: &str) -> String {
+        String::from_utf8(Config::parse(text.as_bytes()).unwrap_err()).unwrap_or_default()
+    }
+
+    fn ident(fields: &str) -> String {
+        format!(r#"{{"identities": [{{"name": "a", {fields}}}]}}"#)
+    }
+
+    #[test]
+    fn empty_config_has_defaults() {
+        let c = Config::parse(b"{}").unwrap();
+        assert!(c.listen.is_empty() && c.store.is_none() && c.identities.is_empty());
+        assert_eq!(c.limits, Limits::default());
+        assert_eq!(c.limits.max_put_memory, 1 << 30);
+    }
+
+    #[test]
+    fn full_config() {
+        let c = Config::parse(
+            format!(
+                r#"{{
+              "listen": [{{"address": "[::1]:7420",
+                          "tls": {{"cert": "c.pem", "key": "k.pem", "client_ca": "ca.pem"}}}}],
+              "store": {{"dir": "/srv/ec", "size": "2T", "shards": 4,
+                         "cold_dir": "/cold", "cold_size": "500"}},
+              "identities": [
+                {{"name": "ci", "token_sha256": "{H}", "read": ["ci"], "write": "ci"}},
+                {{"name": "host-a.x_1", "cert_dns": "a.example", "read": ["ci", "host-a"],
+                  "write": "host-a", "max_connections": 8}}
+              ],
+              "limits": {{"max_connections": 10, "idle_timeout_ms": 5, "max_put_memory": "0"}}
+            }}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(c.listen[0].address, "[::1]:7420".parse().unwrap());
+        assert_eq!(c.listen[0].tls.client_ca.as_deref(), Some("ca.pem"));
+        let s = c.store.as_ref().unwrap();
+        assert_eq!((s.size, s.shards, s.cold_size), (2 << 40, 4, 500 << 30));
+        assert_eq!(c.identities[0].token_sha256.unwrap()[0], 0xa8);
+        assert_eq!(c.identity("host-a.x_1").unwrap().max_connections, 8);
+        assert_eq!(c.identity("host-a.x_1").unwrap().read, ["ci", "host-a"]);
+        assert_eq!(c.limits.max_connections, 10);
+        assert_eq!(c.limits.idle_timeout, Duration::from_millis(5));
+        assert_eq!(c.limits.io_timeout, Duration::from_millis(30_000));
+        assert_eq!(c.limits.max_put_memory, 0);
+    }
+
+    #[test]
+    fn messages() {
+        let tls = r#""tls": {"cert": "c", "key": "k"}"#;
+        assert_eq!(
+            err(&format!(
+                r#"{{"listen": [{{"address": "1.2.3.4:5", {tls}}}]}}"#
+            )),
+            "listen needs a store"
+        );
+        assert_eq!(
+            err(&format!(
+                r#"{{"listen": [{{"address": "localhost:5", {tls}}}], "store": {{"dir": "d"}}}}"#
+            )),
+            "listen address \"localhost:5\": want ip:port"
+        );
+        assert_eq!(
+            err(r#"{"store": {"dir": "d", "size": "5X"}}"#),
+            "store size \"5X\": want <n>[M|G|T], 0 = unbounded"
+        );
+        assert_eq!(
+            err(r#"{"store": {"dir": "d", "cold_size": "-1"}}"#),
+            "store cold_size \"-1\": want <n>[M|G|T], 0 = unbounded"
+        );
+        assert_eq!(
+            err(r#"{"limits": {"max_put_memory": ""}}"#),
+            "limits max_put_memory \"\": want <n>[M|G|T], 0 = unbounded"
+        );
+        assert_eq!(
+            err(r#"{"store": {"dir": "d", "shards": 0}}"#),
+            "store shards 0: want 1..256"
+        );
+        assert_eq!(
+            err(r#"{"store": {"dir": "d", "shards": 257}}"#),
+            "store shards 257: want 1..256"
+        );
+        assert_eq!(
+            err(r#"{"identities": [{"name": "a b", "cert_dns": "x"}]}"#),
+            "identity \"a b\": bad name"
+        );
+        assert_eq!(
+            err(&format!(
+                r#"{{"identities": [{{"name": "a", "cert_dns": "x"}}, {{"name": "a", "token_sha256": "{H}"}}]}}"#
+            )),
+            "identity \"a\": duplicate name"
+        );
+        assert_eq!(
+            err(&ident(r#""read": ["ci"]"#)),
+            "identity \"a\": needs token_sha256, cert_dns or cert_sha256"
+        );
+        assert_eq!(
+            err(&ident(&format!(
+                r#""token_sha256": "{}""#,
+                H.to_uppercase()
+            ))),
+            "identity \"a\": token_sha256 must be 64 lowercase hex digits"
+        );
+        assert_eq!(
+            err(&ident(r#""cert_sha256": "00""#)),
+            "identity \"a\": cert_sha256 must be 64 lowercase hex digits"
+        );
+        assert_eq!(
+            err(&format!(
+                r#"{{"identities": [{{"name": "a", "token_sha256": "{H}"}}, {{"name": "b", "token_sha256": "{H}"}}]}}"#
+            )),
+            "identity \"b\": token_sha256 already used by \"a\""
+        );
+        assert_eq!(
+            err(&ident(r#""cert_dns": "x", "read": ["CI"]"#)),
+            "identity \"a\": bad namespace \"CI\""
+        );
+        assert_eq!(
+            err(&ident(r#""cert_dns": "x", "write": "-pr""#)),
+            "identity \"a\": bad namespace \"-pr\""
+        );
+        assert_eq!(
+            err(&ident(r#""cert_dns": "not a name""#)),
+            "identity \"a\": bad cert_dns \"not a name\""
+        );
+        assert_eq!(
+            err(r#"{"limits": {"io_timeout_ms": 0}}"#),
+            "limits io_timeout_ms: out of range"
+        );
+        assert_eq!(
+            err(r#"{"limits": {"max_connections": 2147483648}}"#),
+            "limits max_connections: out of range"
+        );
+        // serde's own messages for the rest (informative)
+        assert!(err(r#"{"listen": [], "bogus": 1}"#).starts_with("unknown field `bogus`"));
+        assert!(err("{").contains("EOF"));
+    }
+
+    #[test]
+    fn unreadable_file() {
+        let e = Config::load(b"/nonexistent/ekacache.json").unwrap_err();
+        assert_eq!(
+            String::from_utf8(e).unwrap(),
+            "open /nonexistent/ekacache.json: no such file or directory"
+        );
+    }
+
+    #[test]
+    fn namespaces() {
+        for ok in ["ci", "0", "pr-123", "a.b_c", &"x".repeat(64)] {
+            assert!(good_namespace(ok), "{ok}");
+        }
+        for bad in ["", "Ci", "_a", "a/b", "a b", &"x".repeat(65)] {
+            assert!(!good_namespace(bad), "{bad}");
+        }
+    }
+}

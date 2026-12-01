@@ -5,6 +5,8 @@
 //! Paths, keys and log lines are byte strings: the Go daemon never validates UTF-8.
 
 pub mod backoff;
+pub mod central;
+pub mod config;
 pub mod daemon;
 pub mod goerr;
 #[cfg(target_os = "linux")]

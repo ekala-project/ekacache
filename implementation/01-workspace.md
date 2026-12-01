@@ -64,6 +64,11 @@ Each one is chosen for a reason, and adding another needs a note in this table.
 | `object` | ec | ELF/Mach-O **type definitions and endian handling only** (`object::elf`, `object::macho`, `object::endian`), with `default-features = false` | the reloc-fixup writer is ours, because it must reproduce legacy byte for byte (see 10) |
 | `libc` | ec, ecd | the few calls rustix lacks: `strerror_r` (glibc message text), `localtime_r` (ecd log timestamps), `sigaction` for SIGPIPE (05), `getgrnam_r` if ecd must match a cgo-built Go (03) | |
 | `tokio` | ecd | features `rt-multi-thread, net, io-util, sync, signal, macros, time, fs` | not a dependency of ec |
+| `serde`, `serde_json`, `sha2` | ecd | `EKACACHED_CONFIG` (`behaviors/ecd-remote.md` §Config file); token and certificate fingerprints | same versions as ec |
+| `rustls` | ecd | the TLS 1.3 network listener (ecd-remote.md §Transport) | `default-features = false, features = ["ring", "std"]`: no aws-lc (cmake, a C toolchain per target), no TLS 1.2 in use. ring, rustls-webpki and untrusted are ISC (`deny.toml`). |
+| `tokio-rustls` | ecd | the async TLS stream over tokio's `TcpStream` | `ring` feature only |
+| `rustls-webpki` (as `webpki`) | ecd | `cert_dns`: checks a verified client certificate's DNS SAN | already in the tree through rustls; `std` only |
+| dev: `rcgen` | ecd tests | a throw-away CA, server and client certificates for `tests/remote.rs` | ring backend, as rustls |
 | dev: `tempfile`, `proptest`, `itf` (Informal Systems' ITF deserialiser), `serde_json` | tests | | not in release binaries |
 
 Rejected: `clap` (argv must be byte-exact and dispatch is by argv[0]); `anyhow`/`thiserror`
