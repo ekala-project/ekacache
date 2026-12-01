@@ -6,7 +6,7 @@
 //! logged and never memoised. The memo is keyed by the path as asked, guarded by
 //! (inode, size, mtime ns) of the opened file, and never pruned (Q-ID-1 kept).
 //!
-//! Q-ID-2: the file is hashed as a stream, not read into memory first. The bytes hashed (exactly
+//! Q-ID-2 (adopted 2026-11-30): the file is hashed as a stream, not read into memory first. The bytes hashed (exactly
 //! `st_size` of them, a shorter file gives `""`) and the result are the same as Go's.
 
 use std::collections::HashMap;
