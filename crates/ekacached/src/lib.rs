@@ -23,3 +23,4 @@ pub mod peer;
 pub mod server;
 pub mod slots;
 pub mod store;
+pub mod upstream;
