@@ -448,3 +448,236 @@ fn rendezvous_spreads_keys_and_is_stable() {
         }
     }
 }
+
+/// A TCP proxy that delays every chunk by `delay` in each direction, like a WAN link: what
+/// shows whether pipelined misses cost one round trip or one each.
+fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    fn pump(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 << 10];
+            loop {
+                match from.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (at, b) in rx {
+                std::thread::sleep((at + delay).saturating_duration_since(Instant::now()));
+                if to.write_all(&b).is_err() {
+                    return;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(c) = c else { return };
+            let Ok(s) = TcpStream::connect(to) else {
+                continue;
+            };
+            pump(c.try_clone().unwrap(), s.try_clone().unwrap(), delay);
+            pump(s, c, delay);
+        }
+    });
+    addr
+}
+
+/// Send `keys` as pipelined GETs and read the replies in order.
+fn get_pipelined(c: &mut common::Client, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+    let mut req = Vec::new();
+    for k in keys {
+        req.extend_from_slice(b"GET ");
+        req.extend_from_slice(k);
+        req.push(b'\n');
+    }
+    c.send(&req);
+    keys.iter()
+        .map(|_| {
+            let line = c.line_str();
+            if line == "MISS\n" {
+                return None;
+            }
+            let n: usize = line
+                .strip_prefix("OK ")
+                .unwrap()
+                .trim_end()
+                .parse()
+                .unwrap();
+            Some(c.exact(n))
+        })
+        .collect()
+}
+
+#[test]
+fn pipelined_misses_cost_one_round_trip() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    for k in ["r/1", "o/1", "d/1", "e/1", "o/big"] {
+        ca.put(k.as_bytes(), format!("value of {k}").as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
+
+    // 100 ms each way: a round trip is at least 200 ms
+    let slow = slow_link(central.addr, Duration::from_millis(100));
+    let b = local(upstream_cfg(
+        &files,
+        slow,
+        "ci.token",
+        r#""deadline_ms": 5000"#,
+    ));
+    let mut cb = b.connect();
+    // open the pooled connection first (TLS and HELLO take round trips of their own)
+    assert_eq!(cb.get(b"o/warm"), None);
+
+    let t = Instant::now();
+    let got = get_pipelined(
+        &mut cb,
+        &[b"r/1", b"o/1", b"d/1", b"e/1", b"o/none", b"x/1"],
+    );
+    let took = t.elapsed();
+    let want: Vec<Option<Vec<u8>>> = ["r/1", "o/1", "d/1", "e/1"]
+        .iter()
+        .map(|k| Some(format!("value of {k}").into_bytes()))
+        .chain([None, None])
+        .collect();
+    assert_eq!(got, want);
+    // six requests one at a time would be 1.2 s
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    let s = cb.stats();
+    // o/none and x/1 were asked once, in the batch, not again by their own GETs
+    assert_eq!(
+        (
+            field(&s, "gets"),
+            field(&s, "hits"),
+            field(&s, "up_gets"),
+            field(&s, "up_hits")
+        ),
+        (7, 4, 7, 4),
+        "{s}"
+    );
+}
+
+#[test]
+fn read_ahead_skips_local_keys_and_stops_at_another_verb() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    for k in ["o/1", "o/2", "o/3", "o/4"] {
+        ca.put(k.as_bytes(), k.as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 4));
+    let b = local(upstream_cfg(
+        &files,
+        central.addr,
+        "ci.token",
+        r#""upload": false"#,
+    ));
+    let mut cb = b.connect();
+    cb.put(b"o/2", b"local copy");
+    // o/2 is local, so it is not asked; the HAS ends the GET run, so o/4 is asked on its own
+    cb.send(b"GET o/1\nGET o/2\nHAS o/3\nGET o/4\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/1");
+    assert_eq!(cb.line_str(), "OK 10\n");
+    assert_eq!(cb.exact(10), b"local copy");
+    assert_eq!(cb.line_str(), "1\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/4");
+    let s = cb.stats();
+    assert_eq!((field(&s, "up_gets"), field(&s, "up_hits")), (2, 2), "{s}");
+    // a key read-ahead found missing is asked again once the run is over
+    cb.send(b"GET o/1\nGET o/5\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/1");
+    assert_eq!(cb.line_str(), "MISS\n");
+    assert_eq!(field(&cb.stats(), "up_gets"), 3);
+    ca.put(b"o/5", b"late");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
+    assert_eq!(cb.get(b"o/5").unwrap(), b"late");
+}
+
+#[test]
+fn pipelined_has_misses_go_up_together() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    ca.put(b"o/1", b"1");
+    ca.put(b"o/3", b"3");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 2));
+    let slow = slow_link(central.addr, Duration::from_millis(100));
+    let b = local(upstream_cfg(
+        &files,
+        slow,
+        "ci.token",
+        r#""deadline_ms": 5000"#,
+    ));
+    let mut cb = b.connect();
+    cb.send(b"HAS o/warm\n");
+    assert_eq!(cb.line_str(), "0\n");
+    let t = Instant::now();
+    cb.send(b"HAS o/1\nHAS o/2\nHAS o/3\nHAS o/1\nHAS o/4\n");
+    let answers: Vec<String> = (0..5).map(|_| cb.line_str()).collect();
+    assert_eq!(answers, ["1\n", "0\n", "1\n", "1\n", "0\n"]);
+    assert!(
+        t.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        t.elapsed()
+    );
+    // nothing was stored
+    assert_eq!(field(&cb.stats(), "keys"), 0);
+}
+
+#[test]
+fn read_ahead_spreads_over_servers_in_order() {
+    let files = Files::new();
+    let c1 = Central::start(&files, "127.0.0.1:0");
+    let files2 = Files::new();
+    // the second server uses the same CA and tokens
+    for f in ["ca.pem", "cert.pem", "key.pem"] {
+        std::fs::copy(files.path(f), files2.path(f)).unwrap();
+    }
+    let c2 = Central::start(&files2, "127.0.0.1:0");
+    let json = format!(
+        r#"{{"upstream": {{"servers": ["{}", "{}"], "tls": {{"ca": "{}"}},
+             "token_file": "{}"}}}}"#,
+        c1.addr,
+        c2.addr,
+        files.path("ca.pem"),
+        files.path("ci.token"),
+    );
+    let cfg = Config::parse(json.as_bytes()).unwrap().upstream.unwrap();
+    let a = local(cfg.clone());
+    let mut ca = a.connect();
+    let keys: Vec<String> = (0..20).map(|i| format!("o/{i}")).collect();
+    for k in &keys {
+        ca.put(k.as_bytes(), k.as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 20));
+    // both servers hold some
+    assert!(field(&c1.stats(), "keys") > 0 && field(&c2.stats(), "keys") > 0);
+    let b = local(cfg);
+    let mut cb = b.connect();
+    let refs: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
+    let got = get_pipelined(&mut cb, &refs);
+    for (k, v) in keys.iter().zip(got) {
+        assert_eq!(v.as_deref(), Some(k.as_bytes()));
+    }
+    assert_eq!(field(&cb.stats(), "up_gets"), 20);
+}

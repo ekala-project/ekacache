@@ -178,9 +178,10 @@ does today, and which phase closes the gap.
 - `ecd <socket>` alone behaves exactly as today. `EKACACHED_CONFIG` adds roles.
 - With both the socket and a listener (D7), the two front-ends share the process but not a
   store in R1: the local socket keeps `$XDG_CACHE_HOME/ekacache/packs`, and the network uses
-  `store.dir`. In R3 the local front-end can name the in-process central store as its
-  upstream (`"upstream": {"local": "<identity>"}`), which makes it "one store, two
-  front-ends" without changing the local pack format.
+  `store.dir`. The planned in-process upstream (`"upstream": {"local": "<identity>"}`) was
+  dropped on 2026-12-01: pointing `upstream` at the process's own listener on loopback does
+  the same at the cost of a TLS hop, with no second upstream code path. Either way a value
+  is held in both stores (`ecd-remote.md` §One host as both).
 - The central store is a `CentralStore` of N `Store`s, one per shard directory, each with its
   own lock, active pack, demoter and budget (`size / N`). A key's shard is
   `FNV-1a-64(<ns>/<key>) mod N`. N is fixed when the store is created and recorded in a
@@ -217,16 +218,19 @@ connection stays open (`denied`, `busy`, `badkey`, `internal`); errors that do n
 
 What the local ecd does with a central server, following Bazel's disk+remote cache and
 bazel-remote's proxy. R3 is split: R3a (`upstream.rs`, adopted 2026-11-30) is items 1 and
-3–6; R3b is item 2 and the in-process upstream. Where R3a differs from this outline, the
-behaviour doc wins; the differences are noted inline.
+3–6; R3b (adopted 2026-12-01) is item 2 and `spec/remote.qnt`. Where the code differs from
+this outline, the behaviour doc wins; the differences are noted inline.
 
 1. **Read-through.** A local GET miss asks upstream. A hit is read into memory (below 4 MiB)
    or a spool file, stored with a local PUT, then served from the local store, so the next
    GET is local (T9). Teeing to ec while writing was dropped: serving from the store keeps
    one GET path and a failed fetch is still a plain `MISS`. HAS misses ask upstream too.
-2. **Read-ahead.** ec pipelines GETs (`o/` and `e/` together, the rustc pair, a cc manifest
-   then its results). Misses already buffered on the connection go upstream as one `GETS`,
-   and replies are kept in request order (T3).
+2. **Read-ahead.** ec pipelines GETs (`r/ o/ d/ e/` on a cc hit, the rustc `o/`+`e/` pair,
+   256 at a time in `ec cache`). The misses already buffered behind a local miss go upstream
+   as one batch per server, and replies are kept in request order (T3). R3b sends a batch as
+   pipelined v2 GETs (or HASes) on one connection rather than a new `GETS`/`HASS` verb:
+   protocol v2 already pipelines, so a batch verb would add wire rules for no fewer round
+   trips (decided 2026-12-01). A batch is capped at 64 keys and 32 KiB of requests.
 3. **Coalescing.** Identical keys in flight share one upstream request (T8).
 4. **Write-behind.** A local PUT is acknowledged after the local write, as today, then
    queued for upload. The queue is bounded in entries and bytes; a full queue drops the
@@ -250,7 +254,13 @@ hits, nothing else.
 
 ## Quint model outline (`spec/remote.qnt`, R2 and R3)
 
-Not written yet. What the model has to cover:
+R3b wrote the R3 half (2026-12-01): hosts with identities, the central map, local stores,
+upload queues, read-ahead batches, coalescing, the breaker, and server outages, with
+`noCrossNamespacePoisoning`, `centralSound`, `queueBounded`, `fetchingOwned`,
+`oneFetchPerKey` and `progress` (the safety form of `buildNeverBlocks`), checked by
+simulation in CI. `readOrder` and `localFirst` hold by construction in the model, so they
+are scenario tests. Still to come with R2: the store's reservations and torn records,
+`reloadIdentities`, and replaying traces against the daemons. The original outline:
 
 - **State.** Namespaces; identities with `read: List[NS]` and `write: NS | none`; a central
   map `(ns, key) -> (value, writer)`; per-host local maps; per-host upload queues with a
@@ -279,7 +289,7 @@ Not written yet. What the model has to cover:
 | **R1** | `EKACACHED_CONFIG`; sharded central store on v1 packs; TCP+TLS listener; protocol v2 GET/HAS/PUT/PING/STATS with AUTH; identities, namespaces, mTLS and token auth; network hardening (handshake/idle/IO timeouts, connection caps total and per identity, `max_put_memory` with `ERR busy`); accept-error retry everywhere (Q-DAEMON-5); streaming IDS hash (Q-ID-2); SIGHUP identity reload in config mode; book pages | tests for every rule in `ecd-remote.md` R1 sections pass; the local protocol tests are unchanged and pass; clippy clean |
 | R2 | v2 records (CRC32C, namespace, writer id, timestamp) for central stores; body writes outside the shard lock; `spec/store.qnt` extended (reservations, torn records); purge by namespace or writer; min-timestamp invalidation | Quint traces replay against the store; crash tests with torn reservations |
 | **R3a** | upstream client in the local ecd: pool, read-through and backfill, coalescing, HAS forwarding, write-behind, breaker, rendezvous hashing, `up_*` STATS | a two-host test (two local ecds, one central) shows cross-host hits; killing the central server never fails or stalls a build |
-| R3b | read-ahead with `GETS`/`HASS`; in-process upstream for composed roles; `spec/remote.qnt` | Quint traces of `remote.qnt` replay against two local ecds and a central one |
+| **R3b** | read-ahead as pipelined batches; `spec/remote.qnt` with CI simulation; no in-process upstream (loopback instead) | timing tests show a pipelined run of misses costs one round trip; `remote.qnt` safety holds and its witnesses are reached |
 | R4 | operations: Prometheus `/metrics` and HTTP health on an admin listener, graceful drain, TLS certificate reload, token-bucket rate limits per identity, admin verbs (purge, per-namespace stats), NixOS module and deployment guide | load test: N clients pipelining GET/PUT at line rate with bounded RSS |
 | R5 (optional) | ed25519-signed entries (writer signs `(ns, key, BLAKE3(value))`, readers verify against trusted keys); object-storage cold tier | needs its own sign-off |
 

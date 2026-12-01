@@ -286,6 +286,12 @@ impl Store {
         read::get(&self.shared, key)
     }
 
+    /// Whether `key` would be found by [`Store::get`], without its recency effect. Not part
+    /// of Go's store: read-ahead uses it (`ecd-remote.md` §Read-ahead step 2).
+    pub fn contains(&self, key: &[u8]) -> bool {
+        read::contains(&self.shared, key)
+    }
+
     /// `Put` with a body already read (see [`Store::read_body`]).
     pub fn put(&self, key: &[u8], size: i64, body: Body) -> Result<(), GoErr> {
         write::put(&self.shared, key, size, body)

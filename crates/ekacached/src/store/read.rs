@@ -59,6 +59,15 @@ impl Read for ValueReader {
 /// `Get(key)`: under the read lock, mark the pack used and, at most every touchEvery (CAS so
 /// that one of several concurrent readers does it), set its mtime; errors ignored. Does not
 /// check `closed`.
+/// Is `key` indexed in a pack that exists? No recency effect (`ecd-remote.md` §Read-ahead).
+pub(crate) fn contains(s: &Shared, key: &[u8]) -> bool {
+    let inner = s.read();
+    inner
+        .index
+        .get(key)
+        .is_some_and(|l| inner.packs.contains_key(&l.pack))
+}
+
 pub(crate) fn get(s: &Shared, key: &[u8]) -> Option<ValueReader> {
     let inner = s.read();
     let l = *inner.index.get(key)?;

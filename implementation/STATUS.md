@@ -36,7 +36,8 @@ Signed off 2026-11-30 (decisions D1–D7), branch `ecd-remote`.
 |---|---|
 | R1 | **Code and tests done.** `EKACACHED_CONFIG` (`config.rs`), the sharded central store on v1 packs (`central.rs`), the TLS 1.3 listener with protocol v2, identities, namespaces, mTLS and tokens, hardening and SIGHUP reload (`net/`, `daemon.rs`), Q-DAEMON-5 accept retry (`backoff.rs`) and the Q-ID-2 streaming hash test. Tests: `tests/remote.rs`, `tests/accept_retry.rs`, unit tests in `config.rs`, `central.rs`, `net/proto.rs`. `scripts/check-macos.sh` now builds ring's C with an unwrapped clang and stub SDK headers. Book: [A central cache server](../book/src/setup/central-cache.md). Not run yet: a load test (R4) and a macOS run of `tests/remote.rs`. |
 | R3a | **Code and tests done.** The `upstream` config section (`config.rs`) and the upstream client (`upstream.rs`): rendezvous hashing, connection pools, deadlines, read-through with backfill and coalescing, HAS forwarding, the write-behind queue, the breaker, and the `up_*` STATS fields (`server/mod.rs`). Tests: `tests/upstream.rs` (two local ecds and a central one in-process), unit tests in `config.rs` and `upstream.rs`. Book: [A central cache server](../book/src/setup/central-cache.md) §Connecting build hosts. |
-| R3b, R2, R4, R5 | not started. Next: R3b, then R2. |
+| R3b | **Code and tests done.** Read-ahead (`server/mod.rs` candidates and memory, `upstream.rs` batches per server, `Store::contains`, `LineReader::peek_lines`). Tests: four more in `tests/upstream.rs`, two of them timing a slow link (each fails with read-ahead off). `spec/remote.qnt` with seven scenario tests, six witnesses and CI simulation. The in-process upstream was dropped (loopback instead). |
+| R2, R4, R5 | not started. Next: R2. |
 
 ## Test results (historical, before legacy removal)
 

@@ -1,6 +1,7 @@
 //! The local role's link to central servers (`behaviors/ecd-remote.md` §Upstream, R3a, adopted
-//! 2026-11-30): rendezvous hashing over the servers, a TLS client pool per server, read-through
-//! with backfill and coalescing, HAS forwarding, the write-behind queue and its uploader, and a
+//! 2026-11-30, and §Read-ahead, R3b, adopted 2026-12-01): rendezvous hashing over the servers,
+//! a TLS client pool per server, read-through with backfill and coalescing, HAS forwarding,
+//! read-ahead batches pipelined per server, the write-behind queue and its uploader, and a
 //! breaker per server.
 //!
 //! Every upstream problem becomes a local miss or a dropped upload. Nothing here can fail a
@@ -98,17 +99,32 @@ fn is_soft_err(line: &[u8]) -> bool {
     )
 }
 
-/// The in-flight entry of a fill that is fetching (§Local GET step 2); dropping it wakes the
-/// waiters.
-struct Leader<'a> {
-    up: &'a Upstream,
-    key: &'a [u8],
+/// One server's index and its keys, in request order, each with what it carries.
+type Group<T> = (usize, Vec<(Vec<u8>, T)>);
+
+/// `<verb><key>\n` for every key: one pipelined batch (§Read-ahead step 4).
+fn requests<T>(verb: &[u8], keys: &[(Vec<u8>, T)]) -> Vec<u8> {
+    let mut req = Vec::new();
+    for (k, _) in keys {
+        req.extend_from_slice(verb);
+        req.extend_from_slice(k);
+        req.push(b'\n');
+    }
+    req
+}
+
+/// The in-flight entry of a key being fetched (§Local GET step 2). Dropping it removes the
+/// entry and wakes the waiters, also when the fetch is abandoned half-way, so a key is never
+/// stuck behind a sender that no longer exists.
+struct Leader {
+    up: Arc<Upstream>,
+    key: Vec<u8>,
     _tx: watch::Sender<()>,
 }
 
-impl Drop for Leader<'_> {
+impl Drop for Leader {
     fn drop(&mut self) {
-        lock(&self.up.inflight).remove(self.key);
+        lock(&self.up.inflight).remove(&self.key);
     }
 }
 
@@ -483,81 +499,140 @@ impl Upstream {
         lock(&srv.idle).push(c);
     }
 
-    /// §Local GET steps 1 to 4, for a key the local store missed: on return the value is in
-    /// the local store if upstream had it and it could be stored. The caller looks it up again.
-    pub async fn fill(&self, ctx: &Arc<Ctx>, key: &[u8]) {
-        if validate_put(key, 0).is_err() {
-            return;
+    /// Register `key` as being fetched by this process (§Local GET step 2): the leader, or
+    /// the running fetch's receiver to wait on.
+    fn lead(self: &Arc<Self>, key: &[u8]) -> Result<Leader, watch::Receiver<()>> {
+        let mut inflight = lock(&self.inflight);
+        if let Some(rx) = inflight.get(key) {
+            return Err(rx.clone());
         }
-        let srv = &self.servers[self.server_for(key)];
-        // coalescing: wait for a fetch of the same key that is already running
-        let lead = {
-            let mut inflight = lock(&self.inflight);
-            if let Some(rx) = inflight.get(key) {
-                Err(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(());
-                inflight.insert(key.to_vec(), rx);
-                Ok(tx)
-            }
-        };
-        let tx = match lead {
-            Ok(tx) => tx,
+        let (tx, rx) = watch::channel(());
+        inflight.insert(key.to_vec(), rx);
+        Ok(Leader {
+            up: Arc::clone(self),
+            key: key.to_vec(),
+            _tx: tx,
+        })
+    }
+
+    /// §Local GET steps 1 to 4 with §Read-ahead, for a `trigger` key the local store missed
+    /// and the `candidates` pipelined behind it. On return, the values upstream had are in
+    /// the local store; the caller looks the trigger up again. Returns the candidates that
+    /// were sent upstream, which their own GETs will not ask about again.
+    pub async fn fill(
+        up: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        trigger: &[u8],
+        candidates: Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
+        if validate_put(trigger, 0).is_err() {
+            return Vec::new();
+        }
+        let first = match up.lead(trigger) {
+            Ok(l) => l,
             Err(mut rx) => {
                 // the leader drops its sender when it is done
                 while rx.changed().await.is_ok() {}
-                return;
+                return Vec::new();
             }
         };
-        // removes the entry even if this future is dropped half-way, so the key is not
-        // stuck behind a sender that no longer exists
-        let _lead = Leader {
-            up: self,
-            key,
-            _tx: tx,
-        };
-        if Self::admit(srv) {
-            self.fetch(ctx, srv, key).await;
+        let mut seen = HashSet::from([trigger.to_vec()]);
+        let mut batch = vec![(trigger.to_vec(), Some(first))];
+        for k in candidates {
+            if validate_put(&k, 0).is_err() || !seen.insert(k.clone()) || ctx.store.contains(&k) {
+                continue;
+            }
+            if let Ok(l) = up.lead(&k) {
+                batch.push((k, Some(l)));
+            }
         }
+        let mut sent = Vec::new();
+        let groups = up.group(batch, |k| sent.push(k.to_vec()), trigger);
+        let mut tasks = Vec::new();
+        for (srv, keys) in groups {
+            let (u, c) = (Arc::clone(up), Arc::clone(ctx));
+            tasks.push(tokio::spawn(async move {
+                u.fetch_group(&c, srv, keys).await;
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        sent
     }
 
-    async fn fetch(&self, ctx: &Arc<Ctx>, srv: &Server, key: &[u8]) {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        let mut req = b"GET ".to_vec();
-        req.extend_from_slice(key);
-        req.push(b'\n');
-        let (mut c, line, permit) = match self.ask(srv, &req).await {
+    /// §Read-ahead step 3: the keys by server in order, without the servers whose breaker
+    /// is closed to them. `on_sent` sees every key other than `trigger` that will be sent.
+    fn group<T>(
+        &self,
+        batch: Vec<(Vec<u8>, T)>,
+        mut on_sent: impl FnMut(&[u8]),
+        trigger: &[u8],
+    ) -> Vec<Group<T>> {
+        let mut groups: Vec<Group<T>> = Vec::new();
+        for (k, t) in batch {
+            let srv = self.server_for(&k);
+            match groups.iter_mut().find(|(s, _)| *s == srv) {
+                Some((_, g)) => g.push((k, t)),
+                None => groups.push((srv, vec![(k, t)])),
+            }
+        }
+        groups.retain(|(srv, _)| Self::admit(&self.servers[*srv]));
+        for (_, g) in &groups {
+            for (k, _) in g {
+                if k != trigger {
+                    on_sent(k);
+                }
+            }
+        }
+        groups
+    }
+
+    /// §Read-ahead steps 4 to 6 for one server's GETs. Each leader is dropped once its key
+    /// is answered (stored locally, or not), which wakes the fills waiting on it.
+    async fn fetch_group(&self, ctx: &Arc<Ctx>, idx: usize, keys: Vec<(Vec<u8>, Option<Leader>)>) {
+        let srv = &self.servers[idx];
+        self.gets.fetch_add(keys.len() as i64, Ordering::Relaxed);
+        let req = requests(b"GET ", &keys);
+        let (mut c, mut line, permit) = match self.ask(srv, &req).await {
             Ok(r) => r,
             Err(f) => return self.failed(srv, &f),
         };
-        if line == b"MISS" || is_soft_err(&line) {
-            Self::give_back(srv, c);
-            drop(permit);
-            return self.succeeded(srv);
+        for (i, (key, lead)) in keys.into_iter().enumerate() {
+            if i > 0 {
+                line = match c.line().await {
+                    Ok(l) => l,
+                    Err(f) => return self.failed(srv, &f),
+                };
+            }
+            if line == b"MISS" || is_soft_err(&line) {
+                continue;
+            }
+            let n = match ok_len(&line) {
+                Some(n) if n <= MAX_VALUE as u64 => n,
+                _ => return self.failed(srv, &Fail(reply_text(&line))),
+            };
+            let body = match self.read_body(ctx, &mut c, n).await {
+                Ok(b) => b,
+                Err(f) => return self.failed(srv, &f),
+            };
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            let (cx, k) = (Arc::clone(ctx), key.clone());
+            let res = blocking(move || cx.store.put(&k, n as i64, body))
+                .await
+                .unwrap_or_else(|| Err(crate::goerr::GoErr::msg("put panicked")));
+            if let Err(e) = res {
+                let mut msg = b"upstream fill ".to_vec();
+                msg.extend_from_slice(&key);
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(&e.text());
+                self.log.log(&msg);
+            }
+            drop(lead);
         }
-        let n = match ok_len(&line) {
-            Some(n) if n <= MAX_VALUE as u64 => n,
-            _ => return self.failed(srv, &Fail(reply_text(&line))),
-        };
-        let body = match self.read_body(ctx, &mut c, n).await {
-            Ok(b) => b,
-            Err(f) => return self.failed(srv, &f),
-        };
         Self::give_back(srv, c);
         drop(permit);
-        self.hits.fetch_add(1, Ordering::Relaxed);
         self.succeeded(srv);
-        let (cx, k) = (Arc::clone(ctx), key.to_vec());
-        let res = blocking(move || cx.store.put(&k, n as i64, body))
-            .await
-            .unwrap_or_else(|| Err(crate::goerr::GoErr::msg("put panicked")));
-        if let Err(e) = res {
-            let mut msg = b"upstream fill ".to_vec();
-            msg.extend_from_slice(key);
-            msg.extend_from_slice(b": ");
-            msg.extend_from_slice(&e.text());
-            self.log.log(&msg);
-        }
     }
 
     /// The value's bytes, as a local PUT body: memory below 4 MiB, else a spool in tier 0.
@@ -594,34 +669,81 @@ impl Upstream {
         Ok(Body::Spool { file, name })
     }
 
-    /// §Local HAS: does the key's server have it?
-    pub async fn has(&self, key: &[u8]) -> bool {
-        if key.is_empty() {
-            return false;
+    /// §Local HAS with §Read-ahead: does the trigger's server have it, and the answers for
+    /// the candidates that were sent upstream (a failure answers `false`).
+    pub async fn has(
+        up: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        trigger: &[u8],
+        candidates: Vec<Vec<u8>>,
+    ) -> (bool, Vec<(Vec<u8>, bool)>) {
+        if trigger.is_empty() {
+            return (false, Vec::new());
         }
-        let srv = &self.servers[self.server_for(key)];
-        if !Self::admit(srv) {
-            return false;
+        let mut seen = HashSet::from([trigger.to_vec()]);
+        let mut batch = vec![(trigger.to_vec(), ())];
+        for k in candidates {
+            if !k.is_empty() && seen.insert(k.clone()) && !ctx.store.contains(&k) {
+                batch.push((k, ()));
+            }
         }
-        let mut req = b"HAS ".to_vec();
-        req.extend_from_slice(key);
-        req.push(b'\n');
-        match self.ask(srv, &req).await {
-            Ok((c, line, permit)) if line == b"1" || line == b"0" || is_soft_err(&line) => {
-                Self::give_back(srv, c);
-                drop(permit);
-                self.succeeded(srv);
-                line == b"1"
+        let groups = up.group(batch, |_| {}, trigger);
+        let mut tasks = Vec::new();
+        for (srv, keys) in groups {
+            let u = Arc::clone(up);
+            let keys: Vec<Vec<u8>> = keys.into_iter().map(|(k, ())| k).collect();
+            tasks.push(tokio::spawn(async move { u.has_group(srv, keys).await }));
+        }
+        let mut found = false;
+        let mut answers = Vec::new();
+        for t in tasks {
+            for (k, a) in t.await.unwrap_or_default() {
+                if k == trigger {
+                    found = a;
+                } else {
+                    answers.push((k, a));
+                }
             }
-            Ok((_, line, _)) => {
-                self.failed(srv, &Fail(reply_text(&line)));
-                false
-            }
+        }
+        (found, answers)
+    }
+
+    /// One server's pipelined HASes: every key with its answer.
+    async fn has_group(&self, idx: usize, keys: Vec<Vec<u8>>) -> Vec<(Vec<u8>, bool)> {
+        let srv = &self.servers[idx];
+        let req = requests(
+            b"HAS ",
+            &keys.iter().map(|k| (k.clone(), ())).collect::<Vec<_>>(),
+        );
+        let mut out: Vec<(Vec<u8>, bool)> = keys.iter().map(|k| (k.clone(), false)).collect();
+        let (mut c, mut line, permit) = match self.ask(srv, &req).await {
+            Ok(r) => r,
             Err(f) => {
                 self.failed(srv, &f);
-                false
+                return out;
+            }
+        };
+        for (i, slot) in out.iter_mut().enumerate() {
+            if i > 0 {
+                line = match c.line().await {
+                    Ok(l) => l,
+                    Err(f) => {
+                        self.failed(srv, &f);
+                        return out;
+                    }
+                };
+            }
+            if line == b"1" {
+                slot.1 = true;
+            } else if line != b"0" && !is_soft_err(&line) {
+                self.failed(srv, &Fail(reply_text(&line)));
+                return out;
             }
         }
+        Self::give_back(srv, c);
+        drop(permit);
+        self.succeeded(srv);
+        out
     }
 
     /// §Write-behind: queue a key the local store just took.
