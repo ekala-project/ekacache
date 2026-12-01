@@ -28,6 +28,15 @@ or what is still missing.
 | P9 | `3a78547`, `bcee151`, `91d6f09`, `79fd31c`, `df08cd9`, `092348c` | **Met:** the workspace tests pass with ecd on GitHub's `macos-15` (aarch64) and `macos-15-intel` (x86_64) runners. Until the legacy removal they were also compared against the Go jigd there; the C++ jig does not build on macOS, so its difftests never ran on a Mac. Also done: the Mach-O fixup, which is host-independent and was difftested on Linux (`fixup_macho`); every macOS `cfg` branch; and `scripts/check-macos.sh`, which runs clippy with `-D warnings` for both darwin targets. The test fixes from the macOS rounds are listed under §macOS findings. |
 | P10 | `cc40b39`, `8fcd88f`, `2b74a1f`, `f1c5650`, `e5bd25d` | Packaging done: `default.nix` builds `ec` and `ecd` (attributes `ekacache`, `ekacached`) and runs the test suites in the sandbox; the `legacy.jig`/`legacy.jigd` attributes it also had were removed on 2026-11-19. Mixed-fleet compatibility was tested locally (§Test results). Legacy removal: done 2026-11-19, without the planned soak. Rollout: not started. |
 
+## Networked ecd (14-ecd-remote.md)
+
+Signed off 2026-11-30 (decisions D1–D7), branch `ecd-remote`.
+
+| Phase | State |
+|---|---|
+| R1 | **Code and tests done.** `EKACACHED_CONFIG` (`config.rs`), the sharded central store on v1 packs (`central.rs`), the TLS 1.3 listener with protocol v2, identities, namespaces, mTLS and tokens, hardening and SIGHUP reload (`net/`, `daemon.rs`), Q-DAEMON-5 accept retry (`backoff.rs`) and the Q-ID-2 streaming hash test. Tests: `tests/remote.rs`, `tests/accept_retry.rs`, unit tests in `config.rs`, `central.rs`, `net/proto.rs`. `scripts/check-macos.sh` now builds ring's C with an unwrapped clang and stub SDK headers. Book: [A central cache server](../book/src/setup/central-cache.md). Not run yet: a load test (R4) and a macOS run of `tests/remote.rs`. |
+| R2–R5 | not started. The local ecd does not forward to a central server until R3. |
+
 ## Test results (historical, before legacy removal)
 
 These runs predate the 2026-11-19 removal of `legacy/`; the legacy builds, difftests and check
