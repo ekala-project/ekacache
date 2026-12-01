@@ -140,7 +140,7 @@ ecd: config <path>: <message>\n
 | not JSON, wrong type, unknown field, missing required field | serde_json's message (informative, not normative) |
 | `listen` not empty, no `store` | `listen needs a store` |
 | bad `address` | `listen address "<a>": want ip:port` |
-| bad budget string | `store size "<v>": want <n>[M\|G\|T], 0 = unbounded` (the field name varies: `size`, `cold_size`, `max_put_memory`) |
+| bad budget string | `store size "<v>": want <n>[M\|G\|T], 0 = unbounded` (likewise `store cold_size` and `limits max_put_memory`) |
 | `shards` out of range | `store shards <n>: want 1..256` |
 | bad identity name | `identity "<n>": bad name` |
 | duplicate identity name | `identity "<n>": duplicate name` |
@@ -216,7 +216,8 @@ Protocol v2 is spoken only on network listeners, inside TLS. A Unix socket clien
 
 1. The **first** request MUST be `HELLO <maxver>` with `<maxver>` a number in `2 ..= 2^31-1`.
    The reply is `OK 2\n`. `HELLO` with `0` or `1` gets `ERR version\n` and a close; any other
-   first line gets `ERR hello\n` and a close.
+   first line gets `ERR hello\n` and a close, except a line over 65 535 bytes, which is
+   `ERR badreq\n` and a close (§Framing).
 2. If the client presented a certificate that maps to an identity (§Identity resolution), the
    connection is authenticated from here on.
 3. `AUTH <token>` is valid only as the **second** request. The token is the field's bytes.
@@ -270,6 +271,8 @@ that would be longer than 4 096 bytes with the namespace prefix, simply misses.
 | 4 | `<size>` is below 4 MiB and the bytes held for bodies would exceed `max_put_memory` | `ERR busy\n` | open: body read in pieces and discarded |
 | 5 | the body ends early, or a read times out | none | closed |
 | 6 | the store refuses it (closed for shutdown, disk error) | `ERR internal\n`, and the log line `put <ns>/<key>: <error>` | open |
+| 6a | a body of 4 MiB or more cannot be spooled: the spool file cannot be created | `ERR internal\n` after the body is read and discarded, and the same log line | closed |
+| 6b | writing the spool file fails | none | closed |
 | — | otherwise | `OK\n` | open |
 
 Bodies of 4 MiB and more are spooled to a temp file in the shard's hot tier, as in v1, and
@@ -304,10 +307,14 @@ Dispatch is on the verb and the exact field count: `HELLO` 2, `AUTH` 2, `GET` 2,
 - **Connection cap.** When `max_connections` connections are open, a new connection is
   accepted and closed at once, before the TLS handshake, with no reply. STATS counts it in
   `refused`.
-- **Idle.** A connection waiting longer than `idle_timeout_ms` for the start of a request
-  line is closed with no reply.
-- **I/O.** Inside a request (the rest of a line, a PUT body, writing a reply), a read or
-  write that makes no progress for `io_timeout_ms` closes the connection with no reply.
+- **Handshake.** Until the connection is authenticated, everything (the TLS handshake,
+  HELLO, AUTH) must finish within `handshake_timeout_ms` of the accept.
+- **Idle.** After authentication, when a request starts with no bytes of it already
+  received, reading its line is under `idle_timeout_ms`: a read that makes no progress for
+  that long closes the connection with no reply. This covers a line that arrives in pieces.
+- **I/O.** Otherwise (a line whose first bytes arrived with an earlier read, a PUT body,
+  writing a reply), a read or write that makes no progress for `io_timeout_ms` closes the
+  connection with no reply.
 - Timeouts are not errors and are not logged.
 
 ### STATS
@@ -339,9 +346,10 @@ gets=%d hits=%d puts=%d conns=%d refused=%d tls_errors=%d busy=%d denied=%d keys
 
 In addition to [ecd-daemon.md §Signals and shutdown](ecd-daemon.md#signals-and-shutdown):
 
-- **SIGHUP with `EKACACHED_CONFIG` set** reloads the config file (§Reload) instead of
-  terminating. Without `EKACACHED_CONFIG`, SIGHUP keeps its old behaviour (the process
-  terminates by the signal).
+- **SIGHUP with `EKACACHED_CONFIG` set and at least one listener** reloads the config file
+  (§Reload) instead of terminating. Otherwise (no `EKACACHED_CONFIG`, or a config with no
+  `listen` entries, where there are no identities to reload) SIGHUP keeps its old behaviour:
+  the process terminates by the signal.
 - **SIGINT/SIGTERM** stop every accept loop (the Unix one and every network listener), then
   close the local store and every central shard, each sealing its active pack, then exit 0.
   Open network connections are not drained (**R4**).
@@ -366,6 +374,7 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 
 | When | Line |
 |---|---|
+| startup, a listener cannot bind (fatal, exit 1) | `listen tcp <addr>: bind: <errno text>` (as Go's `net.Listen` error) |
 | startup, per listener, after the central store opened | `listening on tls <addr>, <n> shards, <stats>` (`<addr>` the bound `ip:port`; `<stats>` as STATS' store part) |
 | startup, per central tier | `central tier <i> <dir> budget <b>` or `... budget unbounded` (per shard budget) |
 | bad AUTH token | `auth <peer>: denied` |

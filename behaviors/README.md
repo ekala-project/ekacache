@@ -92,7 +92,7 @@ The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sec
 | Network hardening: handshake, idle and I/O timeouts, connection caps, `max_put_memory` (Q-PROTO-9 for network listeners only) | ecd-remote.md §Limits and timeouts | Unix socket unchanged |
 | Accept errors are retried with backoff and logged, on every listener (Q-DAEMON-5) | ecd-remote.md §Accept errors, ecd-daemon.md Q-DAEMON-5 | `EMFILE` no longer stops the daemon; one new log line |
 | IDS hashes the file while streaming instead of reading it into memory (Q-ID-2) | ecd-identities.md §Algorithm, Q-ID-2 | identities unchanged |
-| SIGHUP reloads the identities when `EKACACHED_CONFIG` is set | ecd-remote.md §Signals | without the variable SIGHUP still terminates |
+| SIGHUP reloads the identities when `EKACACHED_CONFIG` is set and has a listener | ecd-remote.md §Signals | without the variable SIGHUP still terminates |
 
 ## Proposed changes awaiting sign-off
 
