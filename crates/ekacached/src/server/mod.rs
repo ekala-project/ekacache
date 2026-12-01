@@ -1,6 +1,7 @@
 //! The socket server: the accept loop and one task per connection (`behaviors/ecd-protocol.md`
 //! all of it, `ecd-slots.md` §Per-connection bookkeeping, `ecd-daemon.md` §Signals and shutdown
-//! (Q-DAEMON-5 kept); `implementation/03-ecd-server.md` §Connection task, §Commands, §SLOT with
+//! (Q-DAEMON-5 adopted: accept errors are retried, `ecd-remote.md` §Accept errors);
+//! `implementation/03-ecd-server.md` §Connection task, §Commands, §SLOT with
 //! cancellation).
 //!
 //! A connection reads one line, dispatches it on verb and field count
@@ -26,6 +27,7 @@ use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
+use crate::backoff::{self, Backoff};
 use crate::goerr::GoErr;
 use crate::identity::Identities;
 use crate::log::Logger;
@@ -81,10 +83,11 @@ impl Ctx {
     }
 }
 
-/// Accept until `stop` is notified or accept fails. Go retries `ECONNABORTED` and `EINTR`
-/// inside `Accept`; any other error ends the loop, and the daemon then shuts down cleanly
-/// (Q-DAEMON-5 kept).
+/// Accept until `stop` is notified. Go retries `ECONNABORTED` and `EINTR` inside `Accept`.
+/// Adopted Q-DAEMON-5 (2026-11-30): any other error is logged and retried after a backoff
+/// (`crate::backoff`) instead of ending the loop.
 pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify) {
+    let mut backoff = Backoff::new();
     loop {
         let res = tokio::select! {
             biased;
@@ -93,11 +96,43 @@ pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify)
         };
         match res {
             Ok((stream, _)) => {
+                backoff.reset();
                 tokio::spawn(serve_conn(stream, Arc::clone(ctx)));
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::EINTR)) => {}
-            Err(_) => return,
+            Err(e) => {
+                let d = backoff.failed();
+                ctx.log
+                    .log(&backoff::log_line(&accept_error(listener, &e).text(), d));
+                tokio::select! {
+                    biased;
+                    () = stop.notified() => return,
+                    () = tokio::time::sleep(d) => {}
+                }
+            }
         }
+    }
+}
+
+/// Go's `*net.OpError` for a failed accept: `accept unix <local>: accept4: <errno>` (`accept`
+/// on macOS, which has no `accept4`).
+fn accept_error(listener: &UnixListener, e: &io::Error) -> GoErr {
+    let local = rustix::net::getsockname(listener)
+        .ok()
+        .map(|a| go_unix_name(&a));
+    #[cfg(target_os = "linux")]
+    let name = "accept4";
+    #[cfg(target_vendor = "apple")]
+    let name = "accept";
+    GoErr::Op {
+        op: "accept",
+        net: "unix",
+        source: None,
+        addr: local,
+        err: Box::new(match e.raw_os_error() {
+            Some(errno) => GoErr::Syscall { name, errno },
+            None => GoErr::from_io(e),
+        }),
     }
 }
 

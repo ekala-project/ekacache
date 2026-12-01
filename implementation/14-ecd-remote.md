@@ -302,5 +302,5 @@ MIT-compatible licence).
   SIGHUP-style reload (through the API), and STATS.
 - `crates/ekacached/src/config.rs` unit tests: every config validation message.
 - Central store: shard choice is stable; `SHARDS` mismatch refused; budgets split.
-- Q-DAEMON-5: an accept loop fed `EMFILE` keeps running (fault-injected listener).
+- Q-DAEMON-5: `tests/accept_retry.rs` runs out of descriptors and the accept loop keeps going.
 - Q-ID-2: the identity of a file larger than the hashing buffer matches the vector.
