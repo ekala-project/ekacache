@@ -63,6 +63,11 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         &self.inner
     }
 
+    /// The stream, dropping whatever is buffered.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
     /// `ReadSlice('\n')` minus the `\n`.
     pub async fn read_line(&mut self) -> Result<&[u8], LineError> {
         let mut s = 0;
@@ -292,6 +297,11 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
     /// after a flush).
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.inner
+    }
+
+    /// The stream, dropping whatever is buffered.
+    pub fn into_inner(self) -> W {
+        self.inner
     }
 }
 

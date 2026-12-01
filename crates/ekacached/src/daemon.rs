@@ -8,9 +8,14 @@
 //! `EKACACHED_COLD_SIZE` are parsed strictly (`<n>[M|G|T]`, plain = GiB, 0 = unbounded); an invalid
 //! value exits 2 before the store is opened, and each tier's budget is logged after it is.
 //! Kept: Q-DAEMON-2 (any one argument is the socket), -3 (whatever is at the path is removed),
-//! -4, -5 (any accept error is a clean exit 0), -6 (only the first signal counts), -9, -10
+//! -4, -6 (only the first signal counts), -9, -10
 //! (`@` makes an abstract socket and the `chmod` then fails), -11, -13 (the affinity mask sets
 //! the default slot count).
+//!
+//! Adopted 2026-11-30 (`ecd-remote.md` §Command line and environment, §Signals): with
+//! `EKACACHED_CONFIG`, the network listeners and the central store start next to the socket (or
+//! instead of it, with no argument), and SIGHUP reloads the identities. Q-DAEMON-5: accept
+//! errors are retried, in the accept loops.
 //!
 //! SIGQUIT keeps the Rust default (terminate with a core), where Go dumps goroutines and exits 2.
 
@@ -23,11 +28,14 @@ use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 
+use crate::central::CentralStore;
+use crate::config::Config;
 use crate::goerr::GoErr;
 use crate::gofs;
 use crate::gopath;
 use crate::identity::Identities;
 use crate::log::Logger;
+use crate::net::{self, NetCtx};
 use crate::peer::Auth;
 use crate::server::{self, Ctx};
 use crate::slots::Slots;
@@ -45,6 +53,7 @@ sandbox-paths /nix/var/nix/ekacache/socket=<socket>.
   EKACACHED_COLD       a second, slower pack directory that takes what EKACACHED_SIZE pushes out
   EKACACHED_COLD_SIZE  its budget in GiB (default 0: unbounded)
   EKACACHED_SLOTS      concurrent compile slots (default: number of CPUs)
+  EKACACHED_CONFIG     JSON file with network listeners, the central store and identities
 ";
 
 /// Blocking-pool cap: a build with 1 000 parallel PUTs must not start 1 000 threads.
@@ -304,22 +313,130 @@ pub fn main() -> ! {
         let _ = std::io::stdout().write_all(USAGE.as_bytes());
         std::process::exit(0);
     }
-    if args.len() != 1 {
+    let config_path = env("EKACACHED_CONFIG");
+    let config = config_path.as_deref().map(load_config);
+    let central_only = args.is_empty() && config.as_ref().is_some_and(|c| !c.listen.is_empty());
+    if args.len() > 1 || (args.is_empty() && !central_only) {
         let _ = std::io::stderr().write_all(USAGE.as_bytes());
         std::process::exit(2);
     }
-    let sock = args[0].as_bytes().to_vec();
     let log = Logger::stderr();
+    // TLS material is part of the config: a bad file is a config error (exit 2)
+    let tls: Vec<_> = config
+        .iter()
+        .flat_map(|c| c.listen.iter())
+        .map(|l| match net::tls::server_config(&l.tls) {
+            Ok(t) => t,
+            Err(msg) => config_error(config_path.as_deref().unwrap_or_default(), msg.as_bytes()),
+        })
+        .collect();
 
-    // 2. the cache directory: os.UserHomeDir on Linux reads $HOME only
+    let local = args.first().map(|a| open_local(a.as_bytes(), &log));
+
+    let network = config.filter(|c| !c.listen.is_empty()).map(|c| {
+        // `listen needs a store` was checked with the config
+        let Some(store_cfg) = c.store.clone() else {
+            config_error(
+                config_path.as_deref().unwrap_or_default(),
+                b"listen needs a store",
+            );
+        };
+        let store = match CentralStore::open(&store_cfg, &log) {
+            Ok(s) => s,
+            Err(e) => fatal(&log, &e),
+        };
+        for line in CentralStore::tier_lines(&store_cfg) {
+            log.log(&line);
+        }
+        let listeners: Vec<_> = c
+            .listen
+            .iter()
+            .zip(tls)
+            .map(|(l, t)| match listen_tcp(l.address) {
+                Ok(tcp) => (tcp, t),
+                Err(e) => fatal(&log, &e.text()),
+            })
+            .collect();
+        let ctx = Arc::new(NetCtx::new(
+            store,
+            c.identities.clone(),
+            c.limits,
+            log.clone(),
+        ));
+        Network {
+            listeners,
+            ctx,
+            config: c,
+            path: config_path.clone().unwrap_or_default(),
+        }
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .build();
+    let runtime = match runtime {
+        Ok(rt) => rt,
+        Err(e) => fatal(&log, e.to_string().as_bytes()),
+    };
+    let local_ctx = local.as_ref().map(|l| Arc::clone(&l.ctx));
+    let net_ctx = network.as_ref().map(|n| Arc::clone(&n.ctx));
+    runtime.block_on(serve(local, network, &log));
+    // the accept loops ended: seal and exit, without waiting for open connections (they keep
+    // running on the runtime's threads until the process exits, as goroutines do)
+    if let Some(ctx) = local_ctx
+        && let Err(e) = ctx.store.close()
+    {
+        fatal(&log, &e.text());
+    }
+    if let Some(ctx) = net_ctx
+        && let Err(e) = ctx.store.close()
+    {
+        fatal(&log, &e);
+    }
+    std::process::exit(0);
+}
+
+/// `ecd: config <path>: <message>` and exit 2 (`ecd-remote.md` §Config errors).
+fn config_error(path: &[u8], msg: &[u8]) -> ! {
+    let mut line = b"ecd: config ".to_vec();
+    line.extend_from_slice(path);
+    line.extend_from_slice(b": ");
+    line.extend_from_slice(msg);
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(&line);
+    std::process::exit(2);
+}
+
+fn load_config(path: &[u8]) -> Config {
+    Config::load(path).unwrap_or_else(|msg| config_error(path, &msg))
+}
+
+/// The local role, ready to serve: steps 2 to 10 of the startup order.
+struct Local {
+    listener: std::os::unix::net::UnixListener,
+    sock: Vec<u8>,
+    limit: i64,
+    ctx: Arc<Ctx>,
+}
+
+/// The central role: bound listeners and the shared state.
+struct Network {
+    listeners: Vec<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
+    ctx: Arc<NetCtx>,
+    config: Config,
+    path: Vec<u8>,
+}
+
+fn open_local(sock: &[u8], log: &Logger) -> Local {
+    let sock = sock.to_vec();
     let cache = match env("XDG_CACHE_HOME") {
         Some(c) => c,
         None => match env("HOME") {
             Some(home) => gopath::join(&[&home, b".cache"]),
-            None => fatal(&log, b"$HOME is not defined"),
+            None => fatal(log, b"$HOME is not defined"),
         },
     };
-    // 3. tiers, with the adopted strict budgets
     let mut tiers = vec![Tier {
         dir: gopath::join(&[&cache, b"ekacache", b"packs"]),
         budget: budget("EKACACHED_SIZE", 50 << 30),
@@ -330,21 +447,18 @@ pub fn main() -> ! {
             budget: budget("EKACACHED_COLD_SIZE", 0),
         });
     }
-    // 4. slots
     let limit = env("EKACACHED_SLOTS")
         .and_then(|v| ekacache_core::wire::parse_int64(&v))
         .filter(|&n| n > 0)
         .unwrap_or_else(num_cpu);
     let slots = Slots::new(limit);
-    // 5. identities
     let store_dir = env("NIX_STORE_DIR").unwrap_or_else(|| b"/nix/store".to_vec());
     let idents = Identities::new(&store_dir);
-    // 6. the store
     let mut cfg = StoreConfig::new(tiers);
     cfg.logger = log.clone();
     let store = match Store::open(cfg) {
         Ok(s) => s,
-        Err(e) => fatal(&log, &e.text()),
+        Err(e) => fatal(log, &e.text()),
     };
     for (i, t) in store.tiers().iter().enumerate() {
         let mut msg = format!("tier {i} ").into_bytes();
@@ -356,27 +470,17 @@ pub fn main() -> ! {
         }
         log.log(&msg);
     }
-    // 7-10. the socket
     if let Err(e) = gofs::mkdir_all(&gopath::dir(&sock), 0o755) {
-        fatal(&log, &e.text());
+        fatal(log, &e.text());
     }
     let _ = gofs::remove(&sock);
     let listener = match listen_unix(&sock) {
         Ok(l) => l,
-        Err(e) => fatal(&log, &e.text()),
+        Err(e) => fatal(log, &e.text()),
     };
     if let Err(e) = chmod(&sock, 0o666) {
-        fatal(&log, &e.text());
+        fatal(log, &e.text());
     }
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
-        .build();
-    let runtime = match runtime {
-        Ok(rt) => rt,
-        Err(e) => fatal(&log, e.to_string().as_bytes()),
-    };
     let ctx = Arc::new(Ctx::new(
         store,
         idents,
@@ -384,28 +488,37 @@ pub fn main() -> ! {
         Auth::from_system(),
         log.clone(),
     ));
-    runtime.block_on(serve(listener, &sock, limit, &ctx));
-    // the accept loop ended: seal and exit, without waiting for open connections (they keep
-    // running on the runtime's threads until the process exits, as goroutines do)
-    if let Err(e) = ctx.store.close() {
-        fatal(&log, &e.text());
+    Local {
+        listener,
+        sock,
+        limit,
+        ctx,
     }
-    std::process::exit(0);
 }
 
-/// Steps 11 to 13, until the first SIGINT/SIGTERM or an accept error.
-async fn serve(
-    listener: std::os::unix::net::UnixListener,
-    sock: &[u8],
-    limit: i64,
-    ctx: &Arc<Ctx>,
-) {
-    let log = &ctx.log;
-    let listener = match tokio::net::UnixListener::from_std(listener) {
-        Ok(l) => l,
-        Err(e) => fatal(log, e.to_string().as_bytes()),
+/// Bind a network listener: `listen tcp <addr>: bind: <errno>` on failure.
+pub fn listen_tcp(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, GoErr> {
+    let op = |e: &std::io::Error| GoErr::Op {
+        op: "listen",
+        net: "tcp",
+        source: None,
+        addr: Some(addr.to_string().into_bytes()),
+        err: Box::new(match e.raw_os_error() {
+            Some(errno) => GoErr::Syscall {
+                name: "bind",
+                errno,
+            },
+            None => GoErr::from_io(e),
+        }),
     };
-    // 11. SIGINT/SIGTERM: the first one closes the listener (and unlinks the socket, as Go's
+    let l = std::net::TcpListener::bind(addr).map_err(|e| op(&e))?;
+    l.set_nonblocking(true).map_err(|e| op(&e))?;
+    Ok(l)
+}
+
+/// Steps 11 to 13 for every role, until the first SIGINT/SIGTERM.
+async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
+    // 11. SIGINT/SIGTERM: the first one closes the listeners (and unlinks the socket, as Go's
     // UnixListener.Close does for a path it created); later ones are caught and ignored
     let (mut int, mut term) = match (
         signal(SignalKind::interrupt()),
@@ -414,9 +527,10 @@ async fn serve(
         (Ok(i), Ok(t)) => (i, t),
         (Err(e), _) | (_, Err(e)) => fatal(log, e.to_string().as_bytes()),
     };
-    let stop = Arc::new(Notify::new());
-    let stopper = Arc::clone(&stop);
-    let path = sock.to_vec();
+    let nloops = usize::from(local.is_some()) + network.as_ref().map_or(0, |n| n.listeners.len());
+    let stops: Vec<Arc<Notify>> = (0..nloops).map(|_| Arc::new(Notify::new())).collect();
+    let stoppers = stops.clone();
+    let path = local.as_ref().map(|l| l.sock.clone());
     tokio::spawn(async move {
         tokio::select! {
             _ = int.recv() => {}
@@ -424,21 +538,97 @@ async fn serve(
         }
         // Go's `UnixListener.close` skips a name starting with `@` on every OS, so on macOS,
         // where `@x` is an ordinary file, it stays until the next startup removes it
-        if path.first() != Some(&b'@') {
+        if let Some(path) = path
+            && path.first() != Some(&b'@')
+        {
             let _ = std::fs::remove_file(
                 crate::gofs::nul_free(&path).unwrap_or(std::path::Path::new("")),
             );
         }
-        stopper.notify_one();
+        for s in &stoppers {
+            s.notify_one();
+        }
         // keep the handlers installed: later signals are swallowed (Q-DAEMON-6)
         let _keep = (int, term);
         std::future::pending::<()>().await;
     });
-    // 12.
-    let mut msg = b"listening on ".to_vec();
-    msg.extend_from_slice(sock);
-    msg.extend_from_slice(format!(", {limit} slots, {}", ctx.store.stats()).as_bytes());
-    log.log(&msg);
+    let mut loops = tokio::task::JoinSet::new();
+    let mut stops = stops.into_iter();
+    if let Some(l) = local {
+        let listener = match tokio::net::UnixListener::from_std(l.listener) {
+            Ok(x) => x,
+            Err(e) => fatal(log, e.to_string().as_bytes()),
+        };
+        // 12.
+        let mut msg = b"listening on ".to_vec();
+        msg.extend_from_slice(&l.sock);
+        msg.extend_from_slice(format!(", {} slots, {}", l.limit, l.ctx.store.stats()).as_bytes());
+        log.log(&msg);
+        let stop = stops.next().unwrap_or_default();
+        loops.spawn(async move { server::accept_loop(&listener, &l.ctx, &stop).await });
+    }
+    if let Some(n) = network {
+        for (tcp, tls) in n.listeners {
+            let listener = match tokio::net::TcpListener::from_std(tcp) {
+                Ok(x) => x,
+                Err(e) => fatal(log, e.to_string().as_bytes()),
+            };
+            let addr = listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            log.log(
+                format!(
+                    "listening on tls {addr}, {} shards, {}",
+                    n.ctx.store.shard_count(),
+                    n.ctx.store.stats()
+                )
+                .as_bytes(),
+            );
+            let stop = stops.next().unwrap_or_default();
+            let ctx = Arc::clone(&n.ctx);
+            loops.spawn(async move { net::accept_loop(&listener, tls, &ctx, &stop).await });
+        }
+        tokio::spawn(reload_on_hup(n.ctx, n.config, n.path));
+    }
     // 13.
-    server::accept_loop(&listener, ctx, &stop).await;
+    while loops.join_next().await.is_some() {}
+}
+
+/// §Reload: SIGHUP reads the config again and swaps in its identities. Installed only with
+/// `EKACACHED_CONFIG` (and a listener), so that otherwise SIGHUP still terminates.
+async fn reload_on_hup(ctx: Arc<NetCtx>, running: Config, path: Vec<u8>) {
+    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+        return;
+    };
+    while hup.recv().await.is_some() {
+        reload(&ctx, &running, &path);
+    }
+}
+
+/// One reload; the log lines of `ecd-remote.md` §Reload.
+pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
+    let prefix = |msg: &[u8]| {
+        let mut line = b"reload ".to_vec();
+        line.extend_from_slice(path);
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(msg);
+        line
+    };
+    let new = match Config::load(path) {
+        Ok(c) => c,
+        Err(msg) => {
+            ctx.log.log(&prefix(&msg));
+            return;
+        }
+    };
+    let n = new.identities.len();
+    let restart =
+        new.listen != running.listen || new.store != running.store || new.limits != running.limits;
+    ctx.set_identities(new.identities);
+    ctx.log.log(&prefix(format!("{n} identities").as_bytes()));
+    if restart {
+        ctx.log
+            .log(&prefix(b"listen, store and limits need a restart"));
+    }
 }

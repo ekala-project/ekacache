@@ -37,7 +37,7 @@ use crate::store::{Body, SPOOL_MIN, Store, ValueReader, validate_put};
 use bufio::{GoBufWriter, LineError, LineReader};
 
 /// GET bodies and spooled PUT bodies move in chunks of this size.
-const CHUNK: usize = 256 << 10;
+pub(crate) const CHUNK: usize = 256 << 10;
 /// IDS paths already buffered are hashed together, up to this many per blocking call.
 const IDS_BATCH: usize = 256;
 
@@ -195,7 +195,9 @@ struct Conn<'a> {
 /// round trip took about 22 µs, against 15 µs for Go's ecd. `block_in_place` brings that to
 /// about 13 µs, and a pipelined GET from 12 µs to 4 µs (Go: 7 µs). Anywhere else (a
 /// current-thread runtime, where `block_in_place` panics), it is still `spawn_blocking`.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
         let f = std::panic::AssertUnwindSafe(|| tokio::task::block_in_place(f));
@@ -485,7 +487,7 @@ impl Conn<'_> {
 
 /// Fill `buf` with the next bytes of the value, up to `CHUNK`; empty at the end of the value or
 /// of the pack file.
-fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<()> {
     let want = usize::try_from(v.remaining())
         .unwrap_or(usize::MAX)
         .min(CHUNK);
