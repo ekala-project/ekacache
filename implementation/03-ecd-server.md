@@ -14,7 +14,7 @@ main (sync)
  ├─ socket: mkdir, remove, bind, listen(backlog = somaxconn), chmod 0666   (std, then into tokio)
  └─ tokio multi-thread runtime
       ├─ signal task: first SIGINT/SIGTERM → close listener (unlink socket)
-      ├─ accept loop: any non-retryable accept error ends it (Q-DAEMON-5 kept)
+      ├─ accept loop: accept errors are logged and retried with backoff (Q-DAEMON-5 adopted)
       │    └─ per connection: peer check → spawn conn task
       └─ on loop end: spawn_blocking(store.close()) → exit 0 (open conns are dropped)
 ```

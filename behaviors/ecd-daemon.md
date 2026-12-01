@@ -301,7 +301,7 @@ restarts only on failure will not restart it.
 5 ms to 1 s and logs `accept: <error>; retrying in <d>`. The daemon stops only on
 SIGINT/SIGTERM. Specified in [ecd-remote.md §Accept errors](ecd-remote.md#accept-errors-adopted-q-daemon-5-all-listeners).
 
-**Tests**: `crates/ekacached/tests/remote.rs` `accept_errors_are_retried`.
+**Tests**: `crates/ekacached/tests/accept_retry.rs` `accept_errors_are_retried`.
 
 ### Q-DAEMON-6: Only the first signal counts, and shutdown can be slow
 
