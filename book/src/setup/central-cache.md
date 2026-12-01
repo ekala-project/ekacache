@@ -114,6 +114,9 @@ On each build host, give the local `ecd` an `upstream` section in its own
 - **Reads through.** A local miss asks the central server. A hit is stored locally and
   served from there, so the next lookup for that key stays on the host. HAS misses are
   asked too, but nothing is stored for them.
+- **Reads ahead.** `ec` sends the lookups of a compile together (a C or C++ hit looks up
+  four entries at once). The misses among them go to the central server as one batch, so a
+  remote hit costs one round trip, not one per entry.
 - **Shares fetches.** Several compiles missing the same key at once cause one request.
 - **Uploads behind.** Each local store request is answered as soon as the local write is
   done; the key is then queued for upload. A full queue drops the upload. Values fetched
@@ -140,5 +143,29 @@ On each build host, give the local `ecd` an `upstream` section in its own
 | `breaker_failures` | `5` | consecutive failures before a server is skipped |
 
 The `upstream` section needs a local socket: in central-only mode it is a config error.
-One `ecd` can run the local role with an upstream and a central listener at once, but the
-local store and the central store stay separate. Changing `upstream` needs a restart.
+Changing `upstream` needs a restart.
+
+### One host as both
+
+A build host can also be the team's central server. Give its config both a listener and an
+`upstream` that points at that listener over loopback, with a token for an identity that
+writes the host's namespace:
+
+```json
+{
+  "listen": [{ "address": "0.0.0.0:7643",
+               "tls": { "cert": "/etc/ekacache/server.pem", "key": "/etc/ekacache/server.key" } }],
+  "store": { "dir": "/var/lib/ekacache/central", "size": "2T" },
+  "identities": [
+    { "name": "self", "token_sha256": "…", "read": ["ci"], "write": "ci" }
+  ],
+  "upstream": {
+    "servers": ["127.0.0.1:7643"],
+    "tls": { "ca": "/etc/ekacache/server-ca.pem", "server_name": "cache.example" },
+    "token_file": "/run/secrets/ekacache-self-token"
+  }
+}
+```
+
+`server_name` must be a name in the listener's certificate. The local store and the central
+store stay separate, so a value this host uses is kept in both.
