@@ -24,6 +24,19 @@ On Linux, the peer check applies, so run this as `ecd`'s user or as root.
 | `bytes` | bytes of pack files on disk |
 | `live` | bytes of values still referenced |
 
+With an [upstream](../setup/central-cache.md#connecting-build-hosts), seven more fields
+follow:
+
+| Field | Meaning |
+|---|---|
+| `up_gets` | local misses asked upstream |
+| `up_hits` | of those, the ones found upstream |
+| `up_fails` | upstream requests that failed (connection, TLS, auth, deadline) |
+| `up_queued` | keys waiting for upload right now |
+| `up_puts` | uploads done |
+| `up_dropped` | uploads dropped: queue full, server skipped, denied, or the value gone |
+| `up_open` | servers being skipped right now after repeated failures |
+
 `hits / gets` is a rough hit rate, but every compile makes more than one lookup (manifest,
 then results), so it is not the same as the fraction of compiles that hit. The counters
 reset when `ecd` restarts.
@@ -112,6 +125,10 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `removed empty pack 000012` | housekeeping |
 | `pack 000012: truncating torn tail at N (was M)` | recovery after a crash |
 | `put <key>: <error>` | a write failed, usually a full disk |
+| `upstream <addr>: unreachable (<error>); local only for <d>` | a central server failed repeatedly and is skipped for `<d>` |
+| `upstream <addr>: back` | the retry after that period worked |
+| `upstream <addr>: uploads denied` | the identity cannot write; uploads to that server stop |
+| `upstream fill <key>: <error>` | a value fetched upstream could not be stored locally |
 
 ## A quick end-to-end check
 
