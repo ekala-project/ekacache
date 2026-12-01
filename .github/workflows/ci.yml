@@ -81,6 +81,7 @@ jobs:
           quint test spec/ecd_protocol.qnt
           quint test spec/twokey.qnt
           quint test spec/builder_rpc.qnt
+          quint test spec/remote.qnt
       - name: quint run (safety invariants)
         run: |
           quint run --main=slots       --invariant=safety       --max-steps=60 --max-samples=5000  spec/slots.qnt
@@ -91,6 +92,7 @@ jobs:
           quint run --invariant=entriesSound --max-steps=30 --max-samples=20000 spec/twokey.qnt
           quint run --invariant=safety --max-steps=30 --max-samples=10000 spec/gocache.qnt
           quint run --invariant=safety --max-steps=40 --max-samples=20000 spec/builder_rpc.qnt
+          quint run --invariant=safety --max-steps=40 --max-samples=10000 spec/remote.qnt
       - name: generate ITF traces
         run: QUINT="$(command -v quint)" scripts/gen-itf.sh
       - name: replay traces
