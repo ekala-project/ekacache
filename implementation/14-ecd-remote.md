@@ -216,20 +216,26 @@ connection stays open (`denied`, `busy`, `badkey`, `internal`); errors that do n
 ### Upstream client (R3)
 
 What the local ecd does with a central server, following Bazel's disk+remote cache and
-bazel-remote's proxy:
+bazel-remote's proxy. R3 is split: R3a (`upstream.rs`, adopted 2026-11-30) is items 1 and
+3–6; R3b is item 2 and the in-process upstream. Where R3a differs from this outline, the
+behaviour doc wins; the differences are noted inline.
 
-1. **Read-through.** A local GET miss asks upstream. A hit streams to ec and, at the same
-   time, into a local PUT, so the next GET is local (T9). HAS misses ask upstream too.
+1. **Read-through.** A local GET miss asks upstream. A hit is read into memory (below 4 MiB)
+   or a spool file, stored with a local PUT, then served from the local store, so the next
+   GET is local (T9). Teeing to ec while writing was dropped: serving from the store keeps
+   one GET path and a failed fetch is still a plain `MISS`. HAS misses ask upstream too.
 2. **Read-ahead.** ec pipelines GETs (`o/` and `e/` together, the rustc pair, a cc manifest
    then its results). Misses already buffered on the connection go upstream as one `GETS`,
    and replies are kept in request order (T3).
 3. **Coalescing.** Identical keys in flight share one upstream request (T8).
 4. **Write-behind.** A local PUT is acknowledged after the local write, as today, then
    queued for upload. The queue is bounded in entries and bytes; a full queue drops the
-   upload and counts it (T7). Uploads are off unless the identity can write (the startup
-   `PING`/`AUTH` probe tells it, as Buck2 does).
+   upload and counts it (T7). R3a bounds the queue in entries only, since it queues keys
+   and the uploader reads values back from the local store. Uploads to a server stop after
+   its first `ERR denied`, rather than after a startup probe.
 5. **Deadlines and breaker.** Each upstream op has a deadline (default 2 s for GET/HAS
-   headers, scaled by size for bodies). After K consecutive failures the breaker opens for a
+   up to the reply line; a body fails after `deadline_ms` without progress rather than on a
+   size-scaled deadline). After K consecutive failures the breaker opens for a
    backoff period and every request is local-only; a half-open probe closes it (T6). ec sees
    only local behaviour: a miss is a miss.
 6. **Several servers.** Keys are spread by rendezvous hashing over the configured servers
@@ -272,7 +278,8 @@ Not written yet. What the model has to cover:
 |---|---|---|
 | **R1** | `EKACACHED_CONFIG`; sharded central store on v1 packs; TCP+TLS listener; protocol v2 GET/HAS/PUT/PING/STATS with AUTH; identities, namespaces, mTLS and token auth; network hardening (handshake/idle/IO timeouts, connection caps total and per identity, `max_put_memory` with `ERR busy`); accept-error retry everywhere (Q-DAEMON-5); streaming IDS hash (Q-ID-2); SIGHUP identity reload in config mode; book pages | tests for every rule in `ecd-remote.md` R1 sections pass; the local protocol tests are unchanged and pass; clippy clean |
 | R2 | v2 records (CRC32C, namespace, writer id, timestamp) for central stores; body writes outside the shard lock; `spec/store.qnt` extended (reservations, torn records); purge by namespace or writer; min-timestamp invalidation | Quint traces replay against the store; crash tests with torn reservations |
-| R3 | upstream client in the local ecd: pool, read-through and backfill, read-ahead, `GETS`/`HASS`, coalescing, write-behind, breaker, rendezvous hashing; in-process upstream for composed roles; `spec/remote.qnt` | a two-host test (two local ecds, one central) shows cross-host hits; killing the central server never fails or stalls a build |
+| **R3a** | upstream client in the local ecd: pool, read-through and backfill, coalescing, HAS forwarding, write-behind, breaker, rendezvous hashing, `up_*` STATS | a two-host test (two local ecds, one central) shows cross-host hits; killing the central server never fails or stalls a build |
+| R3b | read-ahead with `GETS`/`HASS`; in-process upstream for composed roles; `spec/remote.qnt` | Quint traces of `remote.qnt` replay against two local ecds and a central one |
 | R4 | operations: Prometheus `/metrics` and HTTP health on an admin listener, graceful drain, TLS certificate reload, token-bucket rate limits per identity, admin verbs (purge, per-namespace stats), NixOS module and deployment guide | load test: N clients pipelining GET/PUT at line rate with bounded RSS |
 | R5 (optional) | ed25519-signed entries (writer signs `(ns, key, BLAKE3(value))`, readers verify against trusted keys); object-storage cold tier | needs its own sign-off |
 

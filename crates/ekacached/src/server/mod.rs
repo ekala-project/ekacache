@@ -49,6 +49,8 @@ pub struct Ctx {
     pub slots: Slots,
     pub auth: Auth,
     pub log: Logger,
+    /// §Upstream (R3a): `None` without an `upstream` config section
+    pub upstream: Option<Arc<crate::upstream::Upstream>>,
     gets: AtomicI64,
     hits: AtomicI64,
     puts: AtomicI64,
@@ -62,6 +64,7 @@ impl Ctx {
             slots,
             auth,
             log,
+            upstream: None,
             gets: AtomicI64::new(0),
             hits: AtomicI64::new(0),
             puts: AtomicI64::new(0),
@@ -76,8 +79,14 @@ impl Ctx {
         let ids = self.idents.len();
         let (out, waiting) = self.slots.stats();
         let store = self.store.stats();
+        // ecd-remote.md §Upstream §STATS: seven fields more with an upstream
+        let up = self
+            .upstream
+            .as_ref()
+            .map(|u| u.stats_suffix())
+            .unwrap_or_default();
         format!(
-            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}\n"
+            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}{up}\n"
         )
         .into_bytes()
     }
@@ -246,9 +255,13 @@ impl Conn<'_> {
             Request::Has(key) => {
                 // Q-PROTO-1: the same recency side effect as a GET hit, no counters
                 let (c, k) = (Arc::clone(ctx), key.to_vec());
-                let found = blocking(move || c.store.get(&k).is_some())
+                let mut found = blocking(move || c.store.get(&k).is_some())
                     .await
                     .ok_or(Hangup)?;
+                // ecd-remote.md §Local HAS
+                if !found && let Some(up) = &ctx.upstream {
+                    found = up.has(key).await;
+                }
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
             Request::Put(key, size) => {
@@ -262,6 +275,10 @@ impl Conn<'_> {
                     msg.extend_from_slice(&e.text());
                     ctx.log.log(&msg);
                     return Err(Hangup);
+                }
+                // ecd-remote.md §Write-behind
+                if let Some(up) = &ctx.upstream {
+                    up.enqueue(key);
                 }
                 self.wr.write(b"OK\n").await?;
             }
@@ -298,17 +315,14 @@ impl Conn<'_> {
     async fn get(&mut self, key: &[u8]) -> Result<(), Hangup> {
         let ctx = self.ctx;
         ctx.gets.fetch_add(1, Ordering::Relaxed);
-        let (c, k) = (Arc::clone(ctx), key.to_vec());
-        // the lookup and the first chunk in one blocking call
-        let found = blocking(move || {
-            c.store.get(&k).map(|mut v| {
-                let mut buf = Vec::new();
-                let res = read_chunk(&mut v, &mut buf);
-                (v, buf, res)
-            })
-        })
-        .await
-        .ok_or(Hangup)?;
+        let mut found = Self::lookup(ctx, key).await?;
+        // ecd-remote.md §Local GET: a miss reads through, then the local store answers
+        if found.is_none()
+            && let Some(up) = &ctx.upstream
+        {
+            up.fill(ctx, key).await;
+            found = Self::lookup(ctx, key).await?;
+        }
         let Some((mut val, mut buf, mut res)) = found else {
             self.wr.write(b"MISS\n").await?;
             return Ok(());
@@ -338,6 +352,24 @@ impl Conn<'_> {
             .await
             .ok_or(Hangup)?;
         }
+    }
+
+    /// The lookup and the first chunk in one blocking call.
+    #[allow(clippy::type_complexity)]
+    async fn lookup(
+        ctx: &Arc<Ctx>,
+        key: &[u8],
+    ) -> Result<Option<(ValueReader, Vec<u8>, io::Result<()>)>, Hangup> {
+        let (c, k) = (Arc::clone(ctx), key.to_vec());
+        blocking(move || {
+            c.store.get(&k).map(|mut v| {
+                let mut buf = Vec::new();
+                let res = read_chunk(&mut v, &mut buf);
+                (v, buf, res)
+            })
+        })
+        .await
+        .ok_or(Hangup)
     }
 
     /// `Store.Put` from the connection: validate, read the body (memory below 4 MiB, else an

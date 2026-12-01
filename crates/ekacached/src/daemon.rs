@@ -40,6 +40,7 @@ use crate::peer::Auth;
 use crate::server::{self, Ctx};
 use crate::slots::Slots;
 use crate::store::{Store, StoreConfig, Tier};
+use crate::upstream::Upstream;
 
 /// `usage`, byte for byte (`main.go:162-173`).
 pub const USAGE: &str = "usage: ecd <socket>
@@ -331,7 +332,21 @@ pub fn main() -> ! {
         })
         .collect();
 
-    let local = args.first().map(|a| open_local(a.as_bytes(), &log));
+    // §Upstream §Config: needs the local role; its files are config errors too
+    let upstream = config.as_ref().and_then(|c| c.upstream.as_ref()).map(|u| {
+        let path = config_path.as_deref().unwrap_or_default();
+        if args.is_empty() {
+            config_error(path, b"upstream needs the local role");
+        }
+        match Upstream::new(u, log.clone()) {
+            Ok(up) => Arc::new(up),
+            Err(msg) => config_error(path, msg.as_bytes()),
+        }
+    });
+
+    let local = args
+        .first()
+        .map(|a| open_local(a.as_bytes(), &log, upstream));
 
     let network = config.filter(|c| !c.listen.is_empty()).map(|c| {
         // `listen needs a store` was checked with the config
@@ -428,7 +443,7 @@ struct Network {
     path: Vec<u8>,
 }
 
-fn open_local(sock: &[u8], log: &Logger) -> Local {
+fn open_local(sock: &[u8], log: &Logger, upstream: Option<Arc<Upstream>>) -> Local {
     let sock = sock.to_vec();
     let cache = match env("XDG_CACHE_HOME") {
         Some(c) => c,
@@ -481,13 +496,9 @@ fn open_local(sock: &[u8], log: &Logger) -> Local {
     if let Err(e) = chmod(&sock, 0o666) {
         fatal(log, &e.text());
     }
-    let ctx = Arc::new(Ctx::new(
-        store,
-        idents,
-        slots,
-        Auth::from_system(),
-        log.clone(),
-    ));
+    let mut ctx = Ctx::new(store, idents, slots, Auth::from_system(), log.clone());
+    ctx.upstream = upstream;
+    let ctx = Arc::new(ctx);
     Local {
         listener,
         sock,
@@ -565,6 +576,9 @@ async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
         msg.extend_from_slice(format!(", {} slots, {}", l.limit, l.ctx.store.stats()).as_bytes());
         log.log(&msg);
         let stop = stops.next().unwrap_or_default();
+        if let Some(up) = &l.ctx.upstream {
+            tokio::spawn(Arc::clone(up).uploader(Arc::downgrade(&l.ctx)));
+        }
         loops.spawn(async move { server::accept_loop(&listener, &l.ctx, &stop).await });
     }
     if let Some(n) = network {
@@ -623,8 +637,10 @@ pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
         }
     };
     let n = new.identities.len();
-    let restart =
-        new.listen != running.listen || new.store != running.store || new.limits != running.limits;
+    let restart = new.listen != running.listen
+        || new.store != running.store
+        || new.limits != running.limits
+        || new.upstream != running.upstream;
     ctx.set_identities(new.identities);
     ctx.log.log(&prefix(format!("{n} identities").as_bytes()));
     if restart {
