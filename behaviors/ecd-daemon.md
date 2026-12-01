@@ -191,7 +191,7 @@ accept iff any of:
   (SIGQUIT also dumps the goroutine stacks and exits 2). SIGPIPE is ignored for socket writes,
   which return `EPIPE`, and the Rust daemon MUST NOT die from SIGPIPE either. A SIGTERM that
   arrives before step 11 kills the process with the default action, without sealing. An
-  unsealed active pack is recovered by scanning at the next start. (With `EKACACHED_CONFIG` set, SIGHUP reloads the config instead: [ecd-remote.md §Signals](ecd-remote.md#signals), adopted 2026-11-30.)
+  unsealed active pack is recovered by scanning at the next start. (With `EKACACHED_CONFIG` set and a network listener, SIGHUP reloads the config instead: [ecd-remote.md §Signals](ecd-remote.md#signals), adopted 2026-11-30.)
 
 ## Exit codes
 
