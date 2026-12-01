@@ -1,10 +1,5 @@
 # A central cache server
 
-> **Preview.** This release ships the server side only: an `ecd` can serve a shared, sharded
-> store over TLS to authenticated clients. The local `ecd` does not forward to it yet, so
-> `ec` on a build host does not use it on its own. Read-through and write-back from the local
-> daemon come in a later release.
-
 A central `ecd` listens on TCP with TLS 1.3. It holds one store for many hosts and keeps each
 writer's entries apart in **namespaces**. Clients prove who they are with a client
 certificate, a bearer token, or both.
@@ -98,3 +93,52 @@ The central store is split into `shards` independent pack stores under `store.di
 an equal share of the budget. The shard count is written to `store.dir/SHARDS` when the store
 is created and cannot change afterwards: to use a different count, start with an empty
 directory.
+
+## Connecting build hosts
+
+On each build host, give the local `ecd` an `upstream` section in its own
+`EKACACHED_CONFIG` file and start it with its socket as usual:
+
+```json
+{
+  "upstream": {
+    "servers": ["10.0.0.5:7643", "10.0.0.6:7643"],
+    "tls": { "ca": "/etc/ekacache/server-ca.pem" },
+    "token_file": "/run/secrets/ekacache-token"
+  }
+}
+```
+
+`ec` keeps talking to the local socket and needs no changes. The local `ecd` then:
+
+- **Reads through.** A local miss asks the central server. A hit is stored locally and
+  served from there, so the next lookup for that key stays on the host. HAS misses are
+  asked too, but nothing is stored for them.
+- **Shares fetches.** Several compiles missing the same key at once cause one request.
+- **Uploads behind.** Each local store request is answered as soon as the local write is
+  done; the key is then queued for upload. A full queue drops the upload. Values fetched
+  from upstream are not uploaded again. After the first `ERR denied` (a read-only identity),
+  the host stops uploading to that server. Set `"upload": false` to never upload.
+- **Spreads keys.** With several servers, each key goes to one of them, chosen by
+  rendezvous hashing, so adding or removing a server moves only that server's share. The
+  servers do not talk to each other; each holds its own part of the cache.
+- **Never stalls a build.** Every upstream step has a deadline. Any failure is a miss or a
+  dropped upload. After `breaker_failures` failures in a row, a server is skipped for 1 s,
+  then 2 s, 4 s and so on up to 60 s, and then tried once again.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `servers` | required | 1 to 16 central servers, as `ip:port` |
+| `tls.ca` | required | CA that signed the servers' certificates |
+| `tls.cert`, `tls.key` | none | client certificate, for a server with `client_ca` |
+| `tls.server_name` | the IP | name to check the server's certificate against |
+| `token_file` | none | file holding the bearer token; one trailing newline is removed |
+| `upload` | `true` | upload local writes |
+| `queue_entries` | `10000` | most keys waiting for upload |
+| `connections` | `4` | most read connections per server (1 to 64) |
+| `deadline_ms` | `2000` | time for one upstream step |
+| `breaker_failures` | `5` | consecutive failures before a server is skipped |
+
+The `upstream` section needs a local socket: in central-only mode it is a config error.
+One `ecd` can run the local role with an upstream and a central listener at once, but the
+local store and the central store stay separate. Changing `upstream` needs a restart.

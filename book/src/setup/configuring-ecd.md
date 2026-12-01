@@ -2,7 +2,7 @@
 
 `ecd` has no flags besides the socket path. You configure the local daemon with environment
 variables, which it reads once at startup. An empty variable counts as unset. A
-[central cache server](central-cache.md) also takes a JSON file, named by `EKACACHED_CONFIG`.
+[central cache server](central-cache.md), and a local daemon that [forwards to one](central-cache.md#connecting-build-hosts), also take a JSON file, named by `EKACACHED_CONFIG`.
 
 | Variable | Meaning | Default |
 |---|---|---|
