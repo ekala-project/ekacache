@@ -83,7 +83,8 @@ The Rust port MUST implement these instead of the current behaviour:
 ## Adopted changes (signed off 2026-11-30)
 
 The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sections of
-`ecd-remote.md` marked R2 or R3 are drafts and are not part of this sign-off.
+`ecd-remote.md` marked R2 or R3b are drafts and are not part of this sign-off. R3a (§Upstream) was
+adopted with the go-ahead for R3 on the same day.
 
 | Change | Specified in | Compatibility |
 |---|---|---|
@@ -93,6 +94,7 @@ The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sec
 | Accept errors are retried with backoff and logged, on every listener (Q-DAEMON-5) | ecd-remote.md §Accept errors, ecd-daemon.md Q-DAEMON-5 | `EMFILE` no longer stops the daemon; one new log line |
 | IDS hashes the file while streaming instead of reading it into memory (Q-ID-2) | ecd-identities.md §Algorithm, Q-ID-2 | identities unchanged |
 | SIGHUP reloads the identities when `EKACACHED_CONFIG` is set and has a listener | ecd-remote.md §Signals | without the variable SIGHUP still terminates |
+| Upstream (R3a): local misses read through to central servers, local PUTs uploaded in the background, breaker, rendezvous hashing; seven `up_*` STATS fields | ecd-remote.md §Upstream | only with `upstream` configured; ec sees local replies |
 
 ## Proposed changes awaiting sign-off
 

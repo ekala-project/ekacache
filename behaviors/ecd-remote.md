@@ -5,7 +5,7 @@ TCP+TLS listener, protocol version 2, identities and namespaces, the central sto
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
 adopted on 2026-11-30 (decisions D1 to D7 there), except the sections marked **R2** or
-**R3**, which are drafts and are not implemented yet.
+**R3b**, which are drafts and are not implemented yet.
 
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
@@ -24,9 +24,9 @@ An ecd process has up to three roles, chosen by its arguments and its config:
 |---|---|---|
 | local | the `<socket>` argument | protocol v0/v1 on a Unix socket: GET HAS PUT IDS SLOT DONE STATS HELLO, peer auth, local packs |
 | central | one or more entries in `listen` | protocol v2 on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS, identities, the central store |
-| upstream (**R3**) | `upstream` | nothing to clients: the local role's link to a central server |
+| upstream | `upstream` (needs the local role) | nothing to clients: the local role's link to central servers (§Upstream) |
 
-Roles combine freely. In R1 the local and central roles use separate stores.
+Roles combine freely. The local and central roles use separate stores.
 
 ## Command line and environment
 
@@ -361,8 +361,8 @@ On SIGHUP ecd reads and validates the whole file again.
 - If it is invalid, ecd logs `reload <path>: <message>` (the messages of §Config errors) and
   keeps the old config.
 - If it is valid, the new `identities` replace the old ones and ecd logs
-  `reload <path>: <n> identities`. Only `identities` are reloaded. If `listen`, `store` or
-  `limits` differ from the running config, ecd also logs
+  `reload <path>: <n> identities`. Only `identities` are reloaded. If `listen`, `store`,
+  `limits` or `upstream` differ from the running config, ecd also logs
   `reload <path>: listen, store and limits need a restart` and keeps the old ones.
 - A connection that is already authenticated looks its identity up again **by name** before
   each request. If the name is gone, the request gets `ERR auth\n` and the connection is
@@ -380,6 +380,9 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 | bad AUTH token | `auth <peer>: denied` |
 | PUT refused by the store | `put <ns>/<key>: <error>` |
 | SIGHUP | `reload <path>: <n> identities`, or `reload <path>: <message>` |
+| upstream breaker opens / closes | `upstream <addr>: unreachable (<error>); local only for <d>` / `upstream <addr>: back` |
+| upstream refuses uploads | `upstream <addr>: uploads denied` |
+| upstream value cannot be stored locally | `upstream fill <key>: <error>` |
 | accept error (every listener, Unix included) | `accept: <error>; retrying in <d>` (adopted Q-DAEMON-5) |
 
 `<d>` is printed like Go's `time.Duration` (`5ms`, `10ms`, …, `1s`).
@@ -424,28 +427,152 @@ The daemon now stops only on SIGINT/SIGTERM.
 - Admin verbs on the network, for an identity with `"admin": true`: `PURGE NS <ns>`,
   `PURGE WRITER <name>`, `CUTOFF <unix-ns>` (entries written earlier are misses).
 
-## R3 (draft, not implemented): upstream
+## Upstream (R3a, adopted 2026-11-30)
+
+The `upstream` section links the local role to one or more central servers: local misses
+are looked up upstream (read-through) and local PUTs are uploaded in the background
+(write-behind). ec sees only the local protocol. An upstream hit looks like a local hit,
+and every upstream problem looks like a miss. The Unix socket's bytes are unchanged, except
+for the STATS fields added below.
+
+### Config
 
 ```json
 "upstream": {
-  "servers": ["10.0.0.5:7420", "10.0.0.6:7420"],
-  "tls": { "ca": "/etc/ekacache/ca.pem", "cert": "...", "key": "...", "server_name": "cache.example" },
-  "token_file": "/run/secrets/ekacache-token",
-  "upload": true,
-  "queue_entries": 10000,
-  "queue_bytes": "2G",
-  "deadline_ms": 2000
+  "servers": ["10.0.0.5:7643", "10.0.0.6:7643"],
+  "tls": { "ca": "/etc/ekacache/ca.pem", "cert": "/etc/ekacache/host.pem",
+           "key": "/etc/ekacache/host.key", "server_name": "cache.example" },
+  "token_file": "/run/secrets/ekacache-token"
 }
 ```
 
-- The local role sends a local GET or HAS miss upstream (keys spread over `servers` by
-  rendezvous hashing on BLAKE3 of the key) and copies an upstream hit into the local store.
-  ec sees the same replies as from a local hit.
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `servers` | array of string, **required** | | 1 to 16 central servers, each `ip:port` as in `listen` (no name resolution) |
+| `tls` | object, **required** | | `ca` (**required**): PEM file of the CA certificates the servers are verified against; `cert`, `key` (optional, both or neither): the client certificate; `server_name` (optional): the DNS name every server's certificate must be valid for. Without it, the certificate must be valid for the server's IP address. |
+| `token_file` | string | none | file holding the bearer token sent with `AUTH`; one trailing `\n` or `\r\n` is removed. Read once at startup. |
+| `upload` | bool | `true` | upload local PUTs |
+| `queue_entries` | integer | `10000` | most keys waiting for upload |
+| `connections` | integer | `4` | most read connections per server, `1 ..= 64` |
+| `deadline_ms` | integer | `2000` | the time budget of one upstream step (below) |
+| `breaker_failures` | integer | `5` | consecutive failures that open a server's breaker |
+
+Integers are as in §Limits. `upstream` needs the local role: in central-only mode
+(§Command line and environment: `listen` set, no socket argument) with `upstream` set, ecd
+prints `ecd: config <path>: upstream needs the local role` and exits 2. With neither a socket
+argument nor `listen`, the usage error comes first. New config errors, in the format of
+§Config errors:
+
+| Problem | `<message>` |
+|---|---|
+| `servers` empty or longer than 16 | `upstream servers: want 1..16 entries` |
+| bad server address | `upstream server "<a>": want ip:port` |
+| only one of `cert` and `key` | `upstream tls: cert and key go together` |
+| bad `server_name` | `upstream tls server_name "<v>": not a DNS name` |
+| integer out of range | `upstream <field>: out of range` |
+| `token_file` unreadable | `upstream token_file <file>: <error>` |
+| `token_file` empty (after the newline is removed), or has a space or `\n` | `upstream token_file <file>: bad token` |
+| `ca`, `cert` or `key` unreadable or not PEM | `upstream tls <field> <file>: <error>` |
+
+The upstream section is not reloaded on SIGHUP. A reload whose `upstream` differs from the
+running one logs the restart line of §Reload.
+
+### Choosing a server
+
+A key's server is chosen by **rendezvous hashing**: for each server `i`, compute
+`BLAKE3(address_i || 0x00 || key)`, where `address_i` is the configured string, and read its first 8
+bytes as a little-endian u64. The server with the highest score is used; on a tie, the
+earliest in `servers` wins. Only that server is asked; there is no fallback to the next
+one, since it would not have the key.
+
+### Connections
+
+- A connection is TCP, then TLS 1.3 with ALPN `ekacache/2`, then `HELLO 2` (reply `OK 2`),
+  then `AUTH <token>` (reply `OK <name>`) if `token_file` is set. Any other reply, or a
+  failure, is a **failure** (§Breaker).
+- Each server has a pool of at most `connections` read connections, opened when needed and
+  kept open between requests, and one upload connection. Reads never wait for an upload.
+- A request on a reused pooled connection that fails before its reply line is complete is
+  retried once on a new connection: the server may have closed an idle connection.
+- **Deadlines.** Getting a connection (opening it included) plus sending the request plus
+  reading the reply line must finish within `deadline_ms`. Reading a value or writing a PUT
+  body fails if a read or write makes no progress for `deadline_ms`.
+
+### Local GET
+
+On a local miss for a key the local store accepts (§validate_put rules of ecd-store.md):
+
+1. If the server's breaker is open, the reply is `MISS`.
+2. If the same key is already being fetched by this process, wait for that fetch to finish
+   (that fetch is bounded by the deadlines of §Connections), then look the key up locally again; the
+   result is the reply.
+3. Otherwise send `GET <key>`. `MISS` is a local `MISS`. `OK <n>`: read the `n` bytes (into
+   memory below 4 MiB, else into an unlinked spool file in tier 0, as a local PUT body), store
+   them with a local PUT, then reply as for a local hit, from the local store.
+4. A failure at any step is `MISS`. A local PUT that fails is logged as
+   `upstream fill <key>: <error>` and is `MISS`.
+
+The local `gets` counter counts the GET once, and `hits` counts it if it is answered `OK`.
+Values fetched this way are not uploaded again.
+
+### Local HAS
+
+On a local miss, if the server's breaker is closed, send `HAS <key>` and reply `1` if the
+answer is `1`. Nothing is stored. Any other answer or a failure is `0`. Concurrent HASes are
+not merged.
+
+### Write-behind
+
+- After a local PUT replied `OK`, its key is added to the upload queue if `upload` is true,
+  the server's uploads are not disabled, and the key is not already queued. A full queue
+  (`queue_entries`) drops the key, counted in `up_dropped`.
+- One uploader takes keys in order. For each key it reads the value from the local store
+  (a key no longer there is skipped and counted in `up_dropped`), and sends
+  `PUT <key> <n>` and the bytes on the server's upload connection. A key whose server's
+  breaker is open is dropped and counted.
+- Replies: `OK` counts in `up_puts`. `ERR denied` logs `upstream <addr>: uploads denied`
+  and disables uploads to that server until the process restarts. `ERR busy`, `ERR badkey`
+  and `ERR internal` drop the key and keep the connection, and are not failures. Anything
+  else is a failure and drops the key.
+- At shutdown the queue is dropped, not drained.
+
+### Breaker
+
+Each server has a breaker, closed at start.
+
+- A **failure** is: a connect, TLS, HELLO or AUTH failure; a deadline passing; an I/O
+  error; an unexpected reply; an `ERR` reply other than `busy`, `denied`, `badkey` and
+  `internal`. Any other reply resets the server's count of consecutive failures. On GET and
+  HAS, those four `ERR` replies are `MISS` and `0`, and the connection is kept.
+- When the count reaches `breaker_failures`, the breaker **opens**: ecd logs
+  `upstream <addr>: unreachable (<error>); local only for <d>` (`<error>` the last failure,
+  informative; `<d>` printed as in §Accept errors) and asks nothing of that server for `<d>`.
+  `<d>` is 1s the first time and doubles at each reopening, up to 60s.
+- After `<d>`, the next request to the server is a **probe**. Requests that arrive while a
+  probe is running treat the breaker as open. If the probe succeeds, the breaker closes,
+  `<d>` resets to 1s and ecd logs `upstream <addr>: back`. If it fails, the breaker opens
+  again with the next `<d>`.
+
+### STATS
+
+With `upstream` configured, the local STATS line has these fields after the store's, before
+the `\n`:
+
+```
+ up_gets=%d up_hits=%d up_fails=%d up_queued=%d up_puts=%d up_dropped=%d up_open=%d
+```
+
+`up_gets`/`up_hits`: GETs sent upstream and `OK` replies. `up_fails`: failures. `up_queued`:
+keys waiting now. `up_puts`, `up_dropped`: as above. `up_open`: servers whose breaker is
+open now. Without `upstream` the line is unchanged.
+
+## R3b (draft, not implemented)
+
 - `GETS <n>\n<key>\n…` / `HASS <n>\n<key>\n…` (v2 batch verbs): the replies of n GETs or
-  HASes in order.
-- Local PUTs are queued for upload after the local `OK`; a full queue drops the upload.
-- Every upstream failure is a local miss; a circuit breaker stops upstream traffic for a
-  backoff period after consecutive failures.
+  HASes in order. The local role sends the misses already buffered on a connection as one
+  batch (read-ahead).
+- `"upstream": {"local": "<identity>"}`: the local role uses the in-process central store
+  as that identity, without TLS.
 
 ---
 
