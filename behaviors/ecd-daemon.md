@@ -32,10 +32,11 @@ ecd --help | -h
 |---|---|---|---|
 | exactly `--help` or exactly `-h` | print the usage text | stdout | 0 |
 | exactly one other argument | that argument is the socket path, even if it starts with `-` (Q-DAEMON-2) | | runs |
-| zero arguments, or two or more | print the usage text | stderr | 2 |
+| zero arguments, `EKACACHED_CONFIG` set with at least one listener (adopted 2026-11-30) | central role only, no Unix socket ([ecd-remote.md](ecd-remote.md#command-line-and-environment)) | | runs |
+| zero arguments otherwise, or two or more | print the usage text | stderr | 2 |
 
-The usage text, byte for byte (`main.go:162-173`), ends with a single `\n` after the
-`EKACACHED_SLOTS` line:
+The usage text, byte for byte (`main.go:162-173`, plus the `EKACACHED_CONFIG` line adopted
+2026-11-30), ends with a single `\n` after the `EKACACHED_CONFIG` line:
 
 ```
 usage: ecd <socket>
@@ -49,6 +50,7 @@ sandbox-paths /nix/var/nix/ekacache/socket=<socket>.
   EKACACHED_COLD       a second, slower pack directory that takes what EKACACHED_SIZE pushes out
   EKACACHED_COLD_SIZE  its budget in GiB (default 0: unbounded)
   EKACACHED_SLOTS      concurrent compile slots (default: number of CPUs)
+  EKACACHED_CONFIG     JSON file with network listeners, the central store and identities
 ```
 
 `ecd -h foo` has two arguments, so it prints the usage to stderr and exits 2.
@@ -64,6 +66,7 @@ All variables are read once, at startup. "Empty" and "unset" are treated the sam
 | `EKACACHED_COLD` | verbatim. A non-empty value adds tier 1 | no tier 1 | tier-1 directory |
 | `EKACACHED_COLD_SIZE` | `gib()`. Read only if `EKACACHED_COLD` is non-empty | 0 (unbounded) | tier-1 budget |
 | `EKACACHED_SLOTS` | `strconv.Atoi`, used only if it parses and is greater than 0. Anything else falls back **silently** | `runtime.NumCPU()` | slot limit |
+| `EKACACHED_CONFIG` | path, used as given (new, 2026-11-30; [ecd-remote.md](ecd-remote.md)) | no config | network listeners, central store, identities |
 | `NIX_STORE_DIR` | verbatim | `/nix/store` | IDS root ([ecd-identities.md](ecd-identities.md#configuration)) |
 
 ### Budget parsing: `gib(env, def)`
@@ -188,7 +191,7 @@ accept iff any of:
   (SIGQUIT also dumps the goroutine stacks and exits 2). SIGPIPE is ignored for socket writes,
   which return `EPIPE`, and the Rust daemon MUST NOT die from SIGPIPE either. A SIGTERM that
   arrives before step 11 kills the process with the default action, without sealing. An
-  unsealed active pack is recovered by scanning at the next start.
+  unsealed active pack is recovered by scanning at the next start. (With `EKACACHED_CONFIG` set, SIGHUP reloads the config instead: [ecd-remote.md §Signals](ecd-remote.md#signals), adopted 2026-11-30.)
 
 ## Exit codes
 
@@ -285,7 +288,7 @@ A chmod failure is fatal, although the socket is already bound.
 
 **Recommendation**: keep as-is.
 
-### Q-DAEMON-5: Any accept error shuts the daemon down cleanly
+### Q-DAEMON-5: Any accept error shuts the daemon down cleanly (adopted 2026-11-30)
 
 **Current behavior**: The accept loop `break`s on any error. If the process runs out of file
 descriptors (`EMFILE`), which is reachable through unbounded idle connections (Q-PROTO-9), the
@@ -294,8 +297,11 @@ daemon seals its pack, removes the socket and **exits 0**.
 **Impact**: A local user who passes `allowed()` can stop the daemon, and a supervisor that
 restarts only on failure will not restart it.
 
-**Recommendation**: change, needs sign-off: retry temporary accept errors with backoff. Until
-then the Rust daemon MUST also exit 0.
+**Adopted behavior** (2026-11-30): the accept loop retries every error with a backoff from
+5 ms to 1 s and logs `accept: <error>; retrying in <d>`. The daemon stops only on
+SIGINT/SIGTERM. Specified in [ecd-remote.md §Accept errors](ecd-remote.md#accept-errors-adopted-q-daemon-5-all-listeners).
+
+**Tests**: `crates/ekacached/tests/remote.rs` `accept_errors_are_retried`.
 
 ### Q-DAEMON-6: Only the first signal counts, and shutdown can be slow
 

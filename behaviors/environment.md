@@ -79,6 +79,7 @@ All read once at startup in `main` (`jigd/main.go:175-214`).
 | `EKACACHED_COLD` | `main.go:200` | directory of a second, cold tier | unset = no cold tier | non-empty → tier added | n/a |
 | `EKACACHED_COLD_SIZE` | `main.go:201` | cold tier budget in GiB | 0 = unbounded | as `EKACACHED_SIZE`. Read only when `EKACACHED_COLD` is non-empty | n/a |
 | `EKACACHED_SLOTS` | `main.go:204` | host-wide concurrent compiler slots | `runtime.NumCPU()` | `strconv.Atoi`, used only if it parses and is > 0 | n/a |
+| `EKACACHED_CONFIG` | (new, 2026-11-30) | JSON config: network listeners, central store, identities ([ecd-remote.md](ecd-remote.md)) | unset: no network role | path used as given; read at startup and on SIGHUP; errors exit 2 | n/a |
 | `NIX_STORE_DIR` | `main.go:210` | the only tree `IDS` answers for | `/nix/store` | empty = unset. Cleaned, and also resolved through symlinks | n/a |
 
 A budget ≤ 0 means unbounded for **any** tier (`store.go:324`, `store.go:363`), including the hot

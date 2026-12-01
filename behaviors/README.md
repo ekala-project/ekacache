@@ -38,6 +38,7 @@ that source; ec and ecd behave the same.
 | [ecd-store.md](ecd-store.md) | bitcask packs and hints, index, tiers, budgets, demotion, eviction, recovery | Q-STORE-1..15 |
 | [ecd-identities.md](ecd-identities.md) | IDS: store-file identities and the memo | Q-ID-1..6 |
 | [ecd-slots.md](ecd-slots.md) | host-wide compile slots, fairness, hang-up release | Q-SLOT-1..5 |
+| [ecd-remote.md](ecd-remote.md) | `EKACACHED_CONFIG`, the TCP+TLS listener, protocol v2, identities and namespaces, the central store | Q-REMOTE-1..6 |
 | **ec** | | |
 | [ec-dispatch.md](ec-dispatch.md) | mode selection (argv[0]/argv[1], launcher), usage, process spawning, exit status | Q-DISPATCH-1..8 |
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
@@ -79,6 +80,20 @@ The Rust port MUST implement these instead of the current behaviour:
 | rustc hit fetches `o/<k2>` and `e/<k2>` pipelined in one round trip (2026-11-21) | ec-rustc-mode.md §Lookup | ecd unchanged; `GET e/` also sent on a miss |
 | gocacheprog: a bad `put` line with integer `BodySize > 0` consumes its body line before the `Err` reply (2026-11-21) | ec-gocacheprog.md §Adopted: JSON handling | identical for Go's output |
 
+## Adopted changes (signed off 2026-11-30)
+
+The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sections of
+`ecd-remote.md` marked R2 or R3 are drafts and are not part of this sign-off.
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| `EKACACHED_CONFIG` JSON config; `ecd` with no argument runs the central role only when the config has a listener | ecd-remote.md §Command line and environment, §The config file | without the variable nothing changes; `ecd` with no argument and no config still prints the usage and exits 2 |
+| Network listeners: TCP + TLS 1.3, protocol v2 (HELLO 2, AUTH, `ERR` replies, PING), identities with mTLS or bearer tokens, namespaces, the sharded central store | ecd-remote.md | new; the Unix socket's protocol and its highest version (1) are unchanged |
+| Network hardening: handshake, idle and I/O timeouts, connection caps, `max_put_memory` (Q-PROTO-9 for network listeners only) | ecd-remote.md §Limits and timeouts | Unix socket unchanged |
+| Accept errors are retried with backoff and logged, on every listener (Q-DAEMON-5) | ecd-remote.md §Accept errors, ecd-daemon.md Q-DAEMON-5 | `EMFILE` no longer stops the daemon; one new log line |
+| IDS hashes the file while streaming instead of reading it into memory (Q-ID-2) | ecd-identities.md §Algorithm, Q-ID-2 | identities unchanged |
+| SIGHUP reloads the identities when `EKACACHED_CONFIG` is set | ecd-remote.md §Signals | without the variable SIGHUP still terminates |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps
@@ -88,7 +103,7 @@ the current behaviour.
 |---|---|---|---|
 | store | Q-STORE-3, -4, -9, -11 | strict pack-name parsing, ids > 999999, load-failure state | none |
 | store | Q-STORE-6 | record checksums | pack format change |
-| daemon | Q-PROTO-2, -9, Q-DAEMON-5, Q-ID-2 | correct `puts`, timeouts and connection limits, accept-error handling, streaming hash | none |
+| daemon | Q-PROTO-2, -9 | correct `puts`, timeouts and connection limits on the Unix socket (network listeners have both, 2026-11-30) | none |
 | keys | Q-KEY-6, Q-CC-3 | absent tracking inside the store and for GCC | fewer hits, more soundness |
 | keys | Q-RS-2, -4 | rustc: MaskOut, empty blobs | rustc keys change |
 | keys | Q-CC-6 | narrower build-system depfile detection | cc behaviour change |
