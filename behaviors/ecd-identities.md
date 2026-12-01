@@ -70,6 +70,7 @@ or with `/nix/store` if that is unset or empty (`main.go:210-214`). It computes:
 5. stamp = (st_ino, st_size, mtime in unix ns)     # taken from the fstat of the opened fd
 6. if memo[path] exists and memo[path].stamp == stamp: return memo[path].id
 7. data = read exactly st_size bytes from f        # short read / error -> return ""
+                                                   # (streamed into the hasher: Q-ID-2, adopted)
 8. id = "C:" + hex(blake3(data)[:16])
 9. memo[path] = (stamp, id)                        # overwrites any older entry for this path
 10. return id
@@ -132,7 +133,7 @@ build host this can reach millions of entries, a few hundred MB.
 **Recommendation**: keep as-is. A bound (LRU, or pruning entries whose path no longer
 exists) changes `ids=` semantics and needs sign-off.
 
-### Q-ID-2: The whole file is read into memory
+### Q-ID-2: The whole file is read into memory (adopted 2026-11-30)
 
 **Current behavior**: On a miss the daemon allocates `st_size` bytes and reads the whole file
 before hashing it. Nothing limits the size.
@@ -140,9 +141,11 @@ before hashing it. Nothing limits the size.
 **Impact**: Any sandboxed build can ask for the identity of a multi-GB store file and make
 the daemon allocate that much, many times over in parallel.
 
-**Recommendation**: change, needs sign-off: hash in streaming fashion. The identity is the
-same, so this changes no visible bytes and could arguably be done silently. It is listed
-here because it changes memory behavior.
+**Adopted behavior** (2026-11-30): step 7 reads the file in 64 KiB pieces and feeds each to
+the hasher, stopping after `st_size` bytes. A read error, or EOF before `st_size` bytes, is
+still `""`. The identity is unchanged; memory per request is bounded.
+
+**Tests**: `crates/ekacached/tests/identity.rs` `large_file_hashes_while_streaming`.
 
 ### Q-ID-3: The stamp ignores the device and ctime
 
