@@ -18,6 +18,7 @@ pub mod gofs;
 pub mod gopath;
 pub mod identity;
 pub mod log;
+pub mod net;
 pub mod peer;
 pub mod server;
 pub mod slots;
