@@ -4,8 +4,8 @@ This document specifies the multi-client, networked side of ecd: the configurati
 TCP+TLS listener, protocol version 2, identities and namespaces, the central store's on-disk
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
-adopted on 2026-11-30 (decisions D1 to D7 there), except the sections marked **R2** or
-**R3b**, which are drafts and are not implemented yet.
+adopted on 2026-11-30 (decisions D1 to D7 there), and §Read-ahead on 2026-12-01, except the
+section marked **R2**, which is a draft and is not implemented yet.
 
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
@@ -566,13 +566,70 @@ the `\n`:
 keys waiting now. `up_puts`, `up_dropped`: as above. `up_open`: servers whose breaker is
 open now. Without `upstream` the line is unchanged.
 
-## R3b (draft, not implemented)
+### Read-ahead (R3b, adopted 2026-12-01)
 
-- `GETS <n>\n<key>\n…` / `HASS <n>\n<key>\n…` (v2 batch verbs): the replies of n GETs or
-  HASes in order. The local role sends the misses already buffered on a connection as one
-  batch (read-ahead).
-- `"upstream": {"local": "<identity>"}`: the local role uses the in-process central store
-  as that identity, without TLS.
+ec pipelines lookups: a C or C++ hit sends `GET r/… o/… d/… e/…` at once, rustc sends
+`o/` and `e/`, and `ec cache` sends 256 at a time. Read-ahead asks upstream for the misses
+of such a run in one round trip instead of one each. Protocol v2 has no batch verb: a batch
+is pipelined requests on one connection.
+
+When a local GET misses and §Local GET would ask upstream (step 3: not waiting for another
+fetch of the key), ecd first builds the **batch**:
+
+1. The **trigger** is the GET's key. The **candidates** are the keys of the requests that
+   follow it and are already complete in the connection's input buffer (ecd reads nothing
+   more to find them), in order, while each is exactly `GET <key>` by the local protocol's
+   field-count rule ([ecd-protocol.md](ecd-protocol.md)). The first line that is anything
+   else ends the candidates, and so do 63 candidates, and so does a candidate that would
+   bring the batch's requests (`GET <key>\n` each, the trigger's included) over 32 KiB. The
+   cap keeps a batch well inside the socket buffers, so a server busy writing a large value
+   never waits for the rest of the batch to be read.
+2. A candidate is dropped if the local store would refuse it as a PUT key, if it repeats an
+   earlier key of the batch, if the local store already holds it (checked with no recency
+   effect), or if this process is already fetching it.
+3. The trigger and the remaining candidates are grouped by server (§Choosing a server),
+   keeping their order. A server whose breaker is open drops its keys; a server whose
+   breaker admits a probe sends its whole group as the probe.
+4. Each group goes to its server on one read connection: `GET <key>\n` for every key,
+   written at once, then the replies are read in order. Groups for different servers run
+   at the same time. Each reply is handled as in §Local GET step 3 (a value is stored
+   locally before the next reply is read) and each key counts in `up_gets` and, on `OK`,
+   in `up_hits`. `ERR busy`, `ERR denied`, `ERR badkey` and `ERR internal` are a miss for
+   that key.
+5. Deadlines (§Connections): getting the connection, sending the group and reading the
+   first reply line must finish within `deadline_ms`; after that, every read makes progress
+   within `deadline_ms`. The retry on a reused connection applies to the whole group, before
+   its first reply line is complete.
+6. A failure ends that server's group: it counts as one failure (§Breaker), the connection
+   is closed, and the keys not yet answered get no value.
+7. While a key of the batch is being fetched, it is "being fetched by this process" for
+   §Local GET step 2, so other connections wait for it instead of asking again.
+
+When every group is done, the trigger GET is answered from the local store. Every candidate
+that was sent upstream is remembered on the connection: when its own GET arrives and the
+local store misses, the reply is `MISS` without asking upstream again. The memory is
+cleared by the first request that is not a GET.
+
+**HAS** does the same on a local HAS miss, with these differences. The candidates are the
+following `HAS <key>` lines (step 1, with `HAS <key>\n` counted against the cap). Step 2
+drops only repeats and keys the local store holds, and step 7 does not apply: there is no
+"being fetched" for HAS. The batch is pipelined `HAS <key>\n`, and `ERR busy`,
+`ERR denied`, `ERR badkey` and `ERR internal` answer `0`. A candidate's
+answer (`1`, or `0` for anything else, a failure included) is remembered until its own HAS
+arrives, which replies `1` if the local store has the key or the remembered answer is `1`.
+The local store's recency effect (Q-PROTO-1) applies when each HAS is answered, as without
+read-ahead. The memory is cleared by the first request that is not a HAS. Concurrent HAS
+batches from different connections are not merged.
+
+The local `gets`, `hits` and every other local counter count each request when it is
+answered, as without read-ahead.
+
+### One host as both
+
+There is no in-process upstream. A host that runs the central role and builds too points
+its local role's `upstream` at its own listener (`127.0.0.1:<port>`, with `server_name` set
+to a name in the listener's certificate). The local and central stores stay separate, so a
+value fetched this way is held twice on that host.
 
 ---
 

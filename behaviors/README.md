@@ -83,8 +83,8 @@ The Rust port MUST implement these instead of the current behaviour:
 ## Adopted changes (signed off 2026-11-30)
 
 The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sections of
-`ecd-remote.md` marked R2 or R3b are drafts and are not part of this sign-off. R3a (§Upstream) was
-adopted with the go-ahead for R3 on the same day.
+`ecd-remote.md` marked R2 are drafts and are not part of this sign-off. R3a (§Upstream) was
+adopted with the go-ahead for R3 on the same day, and R3b (§Read-ahead) on 2026-12-01.
 
 | Change | Specified in | Compatibility |
 |---|---|---|
@@ -95,6 +95,7 @@ adopted with the go-ahead for R3 on the same day.
 | IDS hashes the file while streaming instead of reading it into memory (Q-ID-2) | ecd-identities.md §Algorithm, Q-ID-2 | identities unchanged |
 | SIGHUP reloads the identities when `EKACACHED_CONFIG` is set and has a listener | ecd-remote.md §Signals | without the variable SIGHUP still terminates |
 | Upstream (R3a): local misses read through to central servers, local PUTs uploaded in the background, breaker, rendezvous hashing; seven `up_*` STATS fields | ecd-remote.md §Upstream | only with `upstream` configured; ec sees local replies |
+| Read-ahead (R3b, 2026-12-01): the GET or HAS misses already pipelined behind a local miss go upstream as one pipelined batch per server; no in-process upstream | ecd-remote.md §Read-ahead, §One host as both | only with `upstream` configured; replies and their order unchanged |
 
 ## Proposed changes awaiting sign-off
 
