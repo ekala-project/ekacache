@@ -5,7 +5,8 @@
 //! [`Config`], whose fields are ready to use: addresses parsed, budgets in bytes, hashes as
 //! bytes, timeouts as `Duration`s. Every problem is one message, which the caller prints as
 //! `ecd: config <path>: <message>` (startup, exit 2) or logs as `reload <path>: <message>`.
-//! Paths in the file are JSON strings, so they are UTF-8 (Q-REMOTE-6).
+//! Paths in the file are JSON strings, so they are UTF-8 (Q-REMOTE-6). The `upstream` section is
+//! §Upstream §Config (R3a).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -30,7 +31,30 @@ pub struct Config {
     pub store: Option<StoreCfg>,
     pub identities: Vec<Identity>,
     pub limits: Limits,
+    pub upstream: Option<UpstreamCfg>,
 }
+
+/// The local role's link to central servers (§Upstream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamCfg {
+    /// 1 to [`MAX_UPSTREAMS`] servers, with the configured spelling (rendezvous hashing uses it)
+    pub servers: Vec<(String, SocketAddr)>,
+    pub ca: String,
+    /// the client certificate and key
+    pub cert: Option<(String, String)>,
+    pub server_name: Option<String>,
+    pub token_file: Option<String>,
+    pub upload: bool,
+    pub queue_entries: u32,
+    pub connections: u32,
+    pub deadline: Duration,
+    pub breaker_failures: u32,
+}
+
+/// Most `upstream.servers`.
+pub const MAX_UPSTREAMS: usize = 16;
+/// Most `upstream.connections`.
+pub const MAX_UPSTREAM_CONNECTIONS: u64 = 64;
 
 /// One network listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +129,29 @@ struct RawConfig {
     #[serde(default)]
     identities: Vec<RawIdentity>,
     limits: Option<RawLimits>,
+    upstream: Option<RawUpstream>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUpstream {
+    servers: Vec<String>,
+    tls: RawUpstreamTls,
+    token_file: Option<String>,
+    upload: Option<bool>,
+    queue_entries: Option<u64>,
+    connections: Option<u64>,
+    deadline_ms: Option<u64>,
+    breaker_failures: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUpstreamTls {
+    ca: String,
+    cert: Option<String>,
+    key: Option<String>,
+    server_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,11 +256,61 @@ fn check(raw: RawConfig) -> Result<Config, String> {
         .limits
         .as_ref()
         .map_or(Ok(Limits::default()), check_limits)?;
+    let upstream = raw.upstream.map(check_upstream).transpose()?;
     Ok(Config {
         listen,
         store,
         identities,
         limits,
+        upstream,
+    })
+}
+
+fn check_upstream(u: RawUpstream) -> Result<UpstreamCfg, String> {
+    if u.servers.is_empty() || u.servers.len() > MAX_UPSTREAMS {
+        return Err(format!("upstream servers: want 1..{MAX_UPSTREAMS} entries"));
+    }
+    let servers = u
+        .servers
+        .into_iter()
+        .map(|a| match a.parse::<SocketAddr>() {
+            Ok(addr) => Ok((a, addr)),
+            Err(_) => Err(format!("upstream server \"{a}\": want ip:port")),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let cert = match (u.tls.cert, u.tls.key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => return Err("upstream tls: cert and key go together".into()),
+    };
+    if let Some(n) = &u.tls.server_name
+        && rustls::pki_types::DnsName::try_from(n.as_str()).is_err()
+    {
+        return Err(format!("upstream tls server_name \"{n}\": not a DNS name"));
+    }
+    let int = |field: &str, v: Option<u64>, default: u64, max: u64| -> Result<u32, String> {
+        match v {
+            None => Ok(default as u32),
+            Some(n) if (1..=max).contains(&n) => Ok(n as u32),
+            Some(_) => Err(format!("upstream {field}: out of range")),
+        }
+    };
+    Ok(UpstreamCfg {
+        servers,
+        ca: u.tls.ca,
+        cert,
+        server_name: u.tls.server_name,
+        token_file: u.token_file,
+        upload: u.upload.unwrap_or(true),
+        queue_entries: int("queue_entries", u.queue_entries, 10_000, MAX_INT)?,
+        connections: int("connections", u.connections, 4, MAX_UPSTREAM_CONNECTIONS)?,
+        deadline: Duration::from_millis(u64::from(int(
+            "deadline_ms",
+            u.deadline_ms,
+            2000,
+            MAX_INT,
+        )?)),
+        breaker_failures: int("breaker_failures", u.breaker_failures, 5, MAX_INT)?,
     })
 }
 
@@ -517,6 +614,60 @@ mod tests {
         // serde's own messages for the rest (informative)
         assert!(err(r#"{"listen": [], "bogus": 1}"#).starts_with("unknown field `bogus`"));
         assert!(err("{").contains("EOF"));
+    }
+
+    #[test]
+    fn upstream_section() {
+        let c = Config::parse(
+            br#"{"upstream": {"servers": ["10.0.0.5:7643", "[::1]:1"],
+                 "tls": {"ca": "ca.pem", "cert": "c.pem", "key": "k.pem", "server_name": "cache.example"},
+                 "token_file": "t", "upload": false, "connections": 64}}"#,
+        )
+        .unwrap();
+        let u = c.upstream.unwrap();
+        assert_eq!(u.servers[0].0, "10.0.0.5:7643");
+        assert_eq!(u.servers[1].1, "[::1]:1".parse().unwrap());
+        assert_eq!(u.cert, Some(("c.pem".into(), "k.pem".into())));
+        assert!(!u.upload);
+        assert_eq!(
+            (
+                u.queue_entries,
+                u.connections,
+                u.deadline,
+                u.breaker_failures
+            ),
+            (10_000, 64, Duration::from_millis(2000), 5)
+        );
+        let up = |body: &str| err(&format!(r#"{{"upstream": {{{body}}}}}"#));
+        assert_eq!(
+            up(r#""servers": [], "tls": {"ca": "c"}"#),
+            "upstream servers: want 1..16 entries"
+        );
+        let many = vec!["\"1.1.1.1:1\""; 17].join(",");
+        assert_eq!(
+            up(&format!(r#""servers": [{many}], "tls": {{"ca": "c"}}"#)),
+            "upstream servers: want 1..16 entries"
+        );
+        assert_eq!(
+            up(r#""servers": ["cache:1"], "tls": {"ca": "c"}"#),
+            "upstream server \"cache:1\": want ip:port"
+        );
+        assert_eq!(
+            up(r#""servers": ["1.1.1.1:1"], "tls": {"ca": "c", "cert": "x"}"#),
+            "upstream tls: cert and key go together"
+        );
+        assert_eq!(
+            up(r#""servers": ["1.1.1.1:1"], "tls": {"ca": "c", "server_name": "a b"}"#),
+            "upstream tls server_name \"a b\": not a DNS name"
+        );
+        assert_eq!(
+            up(r#""servers": ["1.1.1.1:1"], "tls": {"ca": "c"}, "connections": 65"#),
+            "upstream connections: out of range"
+        );
+        assert_eq!(
+            up(r#""servers": ["1.1.1.1:1"], "tls": {"ca": "c"}, "deadline_ms": 0"#),
+            "upstream deadline_ms: out of range"
+        );
     }
 
     #[test]
