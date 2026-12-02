@@ -86,7 +86,7 @@ module remote {
   pure def without(m: str -> Val, k: str): str -> Val =
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
 
-  // §Requests of protocol v2: the first namespace in the read list holding the key
+  // §Requests of the network protocol: the first namespace in the read list holding the key
   pure def firstHit(c: str -> (str -> Entry), reads: List[str], k: str): MaybeVal =
     reads.foldl(None, (acc, ns) => match acc {
       | Some(_v) => acc
