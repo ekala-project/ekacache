@@ -84,7 +84,7 @@ The Rust port MUST implement these instead of the current behaviour:
 
 The networked ecd (decisions D1 to D7 in `implementation/14-ecd-remote.md`). Sections of
 R3a (§Upstream) was adopted with the go-ahead for R3 on the same day; R3b (§Read-ahead) and R2
-(§Central store) on 2026-12-01.
+(§Central store) on 2026-12-01; R4 (§Operations) on 2026-12-02.
 
 | Change | Specified in | Compatibility |
 |---|---|---|
@@ -98,6 +98,10 @@ R3a (§Upstream) was adopted with the go-ahead for R3 on the same day; R3b (§Re
 | Read-ahead (R3b, 2026-12-01): the GET or HAS misses already pipelined behind a local miss go upstream as one pipelined batch per server; no in-process upstream | ecd-remote.md §Read-ahead, §One host as both | only with `upstream` configured; replies and their order unchanged |
 | Record checksums and unlocked writes (R2, 2026-12-01; Q-STORE-6, Q-STORE-16): every record has a CRC32C, write time and writer; PUT bodies written outside the store lock with deferred seals; scans skip torn records; GET checks the CRC while streaming; `crc_errors` in the central STATS | ecd-store.md §Pack file format, §Put, §Integrity; ecd-remote.md §Central store; `spec/store.qnt` | local and central stores alike; packs of the old format are not readable: empty the store directory |
 | Admin purge verbs (`PURGE NS`, `PURGE WRITER`, `CUTOFF`) and the `PURGES` file (R2, 2026-12-01) | ecd-remote.md §Purges | central role only |
+| Admin HTTP endpoint (`admin_listen`: `/metrics`, `/healthz`, `/readyz`) (R4, 2026-12-02) | ecd-remote.md §Admin endpoint, §Metrics | only with `admin_listen` configured |
+| Per-identity rate limits (`requests_per_second`, `bytes_per_second`, `throttle_max_ms`): throttle, then `ERR busy` (R4, 2026-12-02) | ecd-remote.md §Rate limits | only for identities with a rate |
+| Graceful drain on SIGINT/SIGTERM (`drain_timeout_ms`), including the upload queue (R4, 2026-12-02) | ecd-remote.md §Drain, ecd-daemon.md §Signals and shutdown | only with `EKACACHED_CONFIG`; without it shutdown is unchanged |
+| SIGHUP also reloads TLS files and `limits` (R4, 2026-12-02) | ecd-remote.md §Reload | the "need a restart" log line is reworded |
 
 ## Proposed changes awaiting sign-off
 

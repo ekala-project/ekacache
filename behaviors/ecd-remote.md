@@ -4,8 +4,8 @@ This document specifies the multi-client, networked side of ecd: the configurati
 TCP+TLS listener, the network protocol, identities and namespaces, the central store's on-disk
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
-adopted on 2026-11-30 (decisions D1 to D7 there), and §Read-ahead and §Central store (R2) on
-2026-12-01.
+adopted on 2026-11-30 (decisions D1 to D7 there), §Read-ahead and §Central store (R2) on
+2026-12-01, and §Operations (R4) on 2026-12-02.
 
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
@@ -66,6 +66,8 @@ otherwise.
 | `store` | Store | none | the central store; **required** when `listen` is not empty |
 | `identities` | array of Identity | `[]` | who may connect and what they may do |
 | `limits` | Limits | all defaults | timeouts and caps for every listener |
+| `upstream` | Upstream | none | the local role's central servers (§Upstream) |
+| `admin_listen` | string | none | `ip:port` of the plain HTTP endpoint for metrics and health checks (§Admin endpoint) |
 
 ### Listener
 
@@ -103,6 +105,8 @@ of the cold one. A non-zero budget that divides to 0 is 1 byte.
 | `write` | namespace or `null` | `null`: the one namespace PUT writes; `null` makes the identity read-only |
 | `max_connections` | integer | `0` = only the global cap; else at most this many authenticated connections at once |
 | `admin` | boolean | `false`: may send the purge verbs (§Purges) |
+| `requests_per_second` | integer | `0` = unlimited; else the rate of GET, HAS and PUT requests (§Rate limits) |
+| `bytes_per_second` | string | `"0"` = unlimited; else the rate of value bytes sent and received, `<n>[M\|G\|T]` as `size` (§Rate limits) |
 
 At least one of `token_sha256`, `cert_dns`, `cert_sha256` MUST be present. No two identities
 may have the same `token_sha256` or the same `cert_sha256`. `write` need not appear in `read`:
@@ -120,9 +124,11 @@ Namespaces are not declared: any name used in an identity exists.
 | `idle_timeout_ms` | integer | `300000` | waiting for the next request line |
 | `io_timeout_ms` | integer | `30000` | one read or write inside a request (a body, a reply) making no progress |
 | `max_put_memory` | string | `"1G"` | PUT bodies held in memory, all connections together, same syntax as `size` (`"0"` = unlimited) |
+| `throttle_max_ms` | integer | `1000` | the longest a request waits for its identity's rate limit before it gets `ERR busy` (§Rate limits) |
+| `drain_timeout_ms` | integer | `10000` | the longest shutdown waits for connections and uploads (§Drain) |
 
-Integers are JSON integers in `1 ..= 2^31-1` (`max_connections` per identity also allows
-`0`). A timeout of `0` is an error.
+Integers are JSON integers in `1 ..= 2^31-1` (`max_connections` and `requests_per_second` per
+identity also allow `0`). A timeout of `0` is an error.
 
 ### Config errors
 
@@ -152,6 +158,9 @@ ecd: config <path>: <message>\n
 | a timeout of 0 or an integer out of range | `limits <field>: out of range` |
 | PEM file unreadable or empty | `tls <field> <file>: <error>` |
 | `cert_dns` not a DNS name | `identity "<n>": bad cert_dns "<v>"` |
+| bad `admin_listen` | `admin_listen address "<a>": want ip:port` |
+| `requests_per_second` out of range | `identity "<n>": requests_per_second out of range` |
+| bad `bytes_per_second` | `identity "<n>" bytes_per_second "<v>": want <n>[M\|G\|T], 0 = unbounded` |
 
 ## Central store layout
 
@@ -298,7 +307,7 @@ do not count against `max_put_memory`.
 | `denied` | AUTH token unknown | closed |
 | `denied` | GET/HAS with an empty `read`, PUT with no `write`, a purge verb from an identity that is not an admin | open |
 | `busy` | identity connection cap (at AUTH) | closed |
-| `busy` | `max_put_memory` reached (PUT) | open |
+| `busy` | `max_put_memory` reached (PUT), or the identity's rate limit would make the request wait longer than `throttle_max_ms` (GET, HAS, PUT) | open |
 | `badreq` | malformed line, wrong field count, unknown or host-local verb, misplaced AUTH | closed |
 | `badkey` | PUT key too long with its namespace | open |
 | `toolarge` | PUT size above `2<<30` | closed |
@@ -362,23 +371,41 @@ In addition to [ecd-daemon.md §Signals and shutdown](ecd-daemon.md#signals-and-
   (§Reload) instead of terminating. Otherwise (no `EKACACHED_CONFIG`, or a config with no
   `listen` entries, where there are no identities to reload) SIGHUP keeps its old behaviour:
   the process terminates by the signal.
-- **SIGINT/SIGTERM** stop every accept loop (the Unix one and every network listener), then
-  close the local store and every central shard, each sealing its active pack, then exit 0.
-  Open network connections are not drained (**R4**).
+- **SIGINT/SIGTERM** with `EKACACHED_CONFIG` set: the drain of §Drain, then close the local
+  store and every central shard, each sealing its active pack, then exit 0. Without
+  `EKACACHED_CONFIG`, shutdown is exactly ecd-daemon.md's: stop accepting, close the store,
+  exit.
 
 ### Reload
 
-On SIGHUP ecd reads and validates the whole file again.
+On SIGHUP ecd reads and validates the whole file again (amended 2026-12-02, R4).
 
-- If it is invalid, ecd logs `reload <path>: <message>` (the messages of §Config errors) and
-  keeps the old config.
-- If it is valid, the new `identities` replace the old ones and ecd logs
-  `reload <path>: <n> identities`. Only `identities` are reloaded. If `listen`, `store`,
-  `limits` or `upstream` differ from the running config, ecd also logs
-  `reload <path>: listen, store and limits need a restart` and keeps the old ones.
-- A connection that is already authenticated looks its identity up again **by name** before
-  each request. If the name is gone, the request gets `ERR auth\n` and the connection is
-  closed. Otherwise the request uses the new permissions (Q-REMOTE-3).
+1. If it is invalid, ecd logs `reload <path>: <message>` (the messages of §Config errors) and
+   keeps the old config.
+2. If the new `listen` has the same addresses in the same order as the running one, ecd reads
+   each listener's `tls` files again, even where the paths did not change (a rotated
+   certificate is a new file under the old name). If any of them fails, ecd logs
+   `reload <path>: tls <field> <file>: <error>` and keeps the old config: nothing below
+   happens.
+3. The new `identities`, the new `limits` and (from step 2) the new TLS configurations replace
+   the old ones, and ecd logs `reload <path>: <n> identities`.
+4. If the `listen` addresses, `store`, `upstream` or `admin_listen` differ from the running
+   config, ecd also logs `reload <path>: listen addresses, store, upstream and admin_listen
+   need a restart` and keeps the old ones.
+
+What changes when:
+
+- **Identities.** A connection that is already authenticated looks its identity up again **by
+  name** before each request. If the name is gone, the request gets `ERR auth\n` and the
+  connection is closed. Otherwise the request uses the new permissions and rates (Q-REMOTE-3).
+  An identity whose `requests_per_second` or `bytes_per_second` changed gets full buckets at
+  the new rates; the others keep their buckets.
+- **TLS.** New handshakes use the new certificate, key and `client_ca`. Open connections keep
+  their session.
+- **Limits.** `max_connections` applies to the next accept, `handshake_timeout_ms` to new
+  connections, `idle_timeout_ms` and `io_timeout_ms` from a connection's next request,
+  `max_put_memory` to the next PUT, and `throttle_max_ms` and `drain_timeout_ms` the next time
+  they are used. Connections over a lowered cap are not closed.
 
 ## Logging
 
@@ -396,6 +423,9 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 | upstream refuses uploads | `upstream <addr>: uploads denied` |
 | upstream value cannot be stored locally | `upstream fill <key>: <error>` |
 | accept error (every listener, Unix included) | `accept: <error>; retrying in <d>` (adopted Q-DAEMON-5) |
+| startup, the admin endpoint is listening | `admin listening on http <addr>` |
+| startup, the admin endpoint cannot bind (fatal, exit 1) | `listen tcp <addr>: bind: <errno text>` |
+| SIGINT/SIGTERM with a config | `draining for up to <d>`, then `drained` or `drain timed out: <n> connections, <m> uploads left` (§Drain) |
 | the central store (R2) | the lines in §STATS and logging under §Central store |
 
 `<d>` is printed like Go's `time.Duration` (`5ms`, `10ms`, …, `1s`).
@@ -597,7 +627,8 @@ not merged.
   and disables uploads to that server until the process restarts. `ERR busy`, `ERR badkey`
   and `ERR internal` drop the key and keep the connection, and are not failures. Anything
   else is a failure and drops the key.
-- At shutdown the queue is dropped, not drained.
+- At shutdown, with a config, the uploader keeps going during the drain (§Drain); what is
+  left when it ends is dropped.
 
 ### Breaker
 
@@ -695,6 +726,181 @@ to a name in the listener's certificate). The local and central stores stay sepa
 value fetched this way is held twice on that host.
 
 ---
+
+## Operations (R4, adopted 2026-12-02)
+
+Metrics and health checks over plain HTTP, graceful drain on shutdown, per-identity rate
+limits, and the reload of TLS files and limits (§Reload). Decisions are in
+`implementation/14-ecd-remote.md` §R4 decisions.
+
+### Admin endpoint
+
+With `admin_listen` set, ecd serves plain HTTP on that address, in any role. It has no TLS
+and no authentication: bind it to loopback or a private network. It is bound after the stores
+open and the other listeners are bound (a bind error is fatal, exit 1, logged as
+`listen tcp <addr>: bind: <errno text>`), logs `admin listening on http <addr>`, and serves
+until the process exits, through the drain.
+
+- One request per connection. ecd reads the request head, up to and including the first empty
+  line (`\r\n\r\n` or `\n\n`), within 5 s of the accept; it reads no body. A head over 8 192
+  bytes, or one whose first line is not `<method> <target> HTTP/1.<digit>` (single spaces),
+  gets `400`. A head that does not arrive within 5 s, or a connection closed first, is closed
+  with no reply.
+- At most 16 admin connections are open at once; more are closed at accept with no reply.
+  Accept errors are retried as in §Accept errors.
+- The method must be `GET` or `HEAD` (`HEAD` gets the headers of a `GET` and no body); any
+  other gets `405` with an `Allow: GET, HEAD` header. The target's path is the part before
+  the first `?`.
+- Every reply is `HTTP/1.1 <code> <reason>\r\n`, then `Content-Type: <type>\r\n`,
+  `Content-Length: <n>\r\n`, `Connection: close\r\n`, any extra header, `\r\n` and the body;
+  then the connection is closed.
+
+| Path | Code and body | Content-Type |
+|---|---|---|
+| `/metrics` | `200 OK`, §Metrics | `text/plain; version=0.0.4; charset=utf-8` |
+| `/healthz` | `200 OK`, `ok\n` | `text/plain; charset=utf-8` |
+| `/readyz` | `200 OK`, `ready\n`; during the drain `503 Service Unavailable`, `draining\n` | `text/plain; charset=utf-8` |
+| anything else | `404 Not Found`, `not found\n` | `text/plain; charset=utf-8` |
+
+The other replies are `400 Bad Request` with `bad request\n` and `405 Method Not Allowed`
+with `method not allowed\n`, both `text/plain; charset=utf-8`.
+
+### Metrics
+
+The Prometheus text format, version 0.0.4. Each family is `# HELP <name> <help>\n`,
+`# TYPE <name> <type>\n`, then one line per series, `<name>{<labels>} <value>\n` (no braces
+without labels). Families come in the order of the tables below; a family whose role is not
+running is left out entirely. Within a family, series are sorted by their label values, bytes
+compared. Label values are escaped as the format says (`\\`, `\"`, `\n`). Values are decimal
+integers, except `_seconds` values, printed with exactly three decimals. Counters start at 0
+when the process starts, as STATS does.
+
+Every process:
+
+| Name | Type | Labels | Value |
+|---|---|---|---|
+| `ekacache_build_info` | gauge | `version` | 1; `version` the package version, e.g. `0.2.0` |
+| `ekacache_start_time_seconds` | gauge | | the unix time the process started |
+| `ekacache_draining` | gauge | | 1 during the drain, else 0 |
+
+Each running store, with `role` `local` or `central` (a central value sums its shards):
+
+| Name | Type | Labels | Value |
+|---|---|---|---|
+| `ekacache_store_keys` | gauge | `role` | STATS `keys` |
+| `ekacache_store_packs` | gauge | `role` | STATS `packs` |
+| `ekacache_store_bytes` | gauge | `role`, `tier` | bytes of packs in tier `tier` (`0`, `1`) |
+| `ekacache_store_budget_bytes` | gauge | `role`, `tier` | that tier's budget, 0 = unbounded |
+| `ekacache_store_live_bytes` | gauge | `role` | STATS `live` |
+| `ekacache_store_crc_errors_total` | counter | `role` | GETs that found a bad record (ecd-store.md §Integrity) |
+| `ekacache_store_namespace_keys` | gauge | `role`, `namespace` | index entries whose key's prefix is `namespace` |
+| `ekacache_store_namespace_live_bytes` | gauge | `role`, `namespace` | their value bytes |
+
+A key's **prefix** is its bytes before the first `/`: the namespace in a central store, the
+entry kind (`o`, `r`, `m`, …) in a local one. A prefix that is not 1 to 64 bytes of
+`[A-Za-z0-9._-]`, a key with no `/`, and every prefix after the first 256 distinct ones a
+store has indexed since it opened count under `namespace="_other"`. A prefix stays listed (with
+0) once its entries are gone.
+
+The local role:
+
+| Name | Type | Labels | Value |
+|---|---|---|---|
+| `ekacache_local_gets_total` | counter | | STATS `gets` |
+| `ekacache_local_hits_total` | counter | | STATS `hits` |
+| `ekacache_local_puts_total` | counter | | STATS `puts` |
+| `ekacache_local_ids` | gauge | | STATS `ids` |
+| `ekacache_local_slots` | gauge | | STATS `slots` |
+| `ekacache_local_slots_waiting` | gauge | | STATS `waiting` |
+| `ekacache_local_slots_limit` | gauge | | the slot limit |
+| `ekacache_upstream_gets_total` | counter | | `up_gets` (only with `upstream`, as are the next six) |
+| `ekacache_upstream_hits_total` | counter | | `up_hits` |
+| `ekacache_upstream_failures_total` | counter | | `up_fails` |
+| `ekacache_upstream_queued` | gauge | | `up_queued` |
+| `ekacache_upstream_puts_total` | counter | | `up_puts` |
+| `ekacache_upstream_dropped_total` | counter | | `up_dropped` |
+| `ekacache_upstream_open_servers` | gauge | | `up_open` |
+
+The central role:
+
+| Name | Type | Labels | Value |
+|---|---|---|---|
+| `ekacache_net_connections` | gauge | | STATS `conns` |
+| `ekacache_net_refused_total` | counter | | STATS `refused` |
+| `ekacache_net_tls_errors_total` | counter | | STATS `tls_errors` |
+| `ekacache_net_denied_total` | counter | | STATS `denied` |
+| `ekacache_net_busy_total` | counter | | STATS `busy` |
+| `ekacache_net_put_memory_bytes` | gauge | | PUT body bytes held in memory now |
+| `ekacache_net_requests_total` | counter | `identity`, `verb` | GET, HAS and PUT requests read from authenticated connections, `verb` `get`, `has`, `put`, whatever the reply |
+| `ekacache_net_hits_total` | counter | `identity` | GETs answered `OK` |
+| `ekacache_net_received_bytes_total` | counter | `identity` | PUT body bytes read, stored or not |
+| `ekacache_net_sent_bytes_total` | counter | `identity` | GET value bytes written |
+| `ekacache_net_rate_busy_total` | counter | `identity` | `ERR busy` from the rate limit |
+| `ekacache_net_throttled_seconds_total` | counter | `identity` | time requests waited for the rate limit |
+
+Per-identity series exist for every identity that has authenticated since the process
+started, including identities a reload removed. The help texts are the Value column's first
+clause, as in the example; they are informative.
+
+```
+# HELP ekacache_draining 1 during the drain, else 0
+# TYPE ekacache_draining gauge
+ekacache_draining 0
+# HELP ekacache_net_requests_total GET, HAS and PUT requests read from authenticated connections
+# TYPE ekacache_net_requests_total counter
+ekacache_net_requests_total{identity="ci",verb="get"} 12
+ekacache_net_requests_total{identity="ci",verb="put"} 3
+```
+
+Series with a value of 0 are printed, except per-identity `verb` series never used.
+
+### Rate limits
+
+An identity with `requests_per_second` (R) or `bytes_per_second` (B) has token buckets, shared
+by all its connections. Each bucket starts full, holds at most one second's worth (R requests,
+B bytes) and refills continuously at its rate.
+
+- A GET, HAS or PUT costs one request token. The value bytes a GET sends and the body bytes a
+  PUT reads cost byte tokens, taken once the request is done; the byte bucket may go negative
+  (a debt that later requests wait for). PING, STATS and the purge verbs cost nothing.
+- After a GET, HAS or PUT line is read and the identity looked up (§Reload), ecd computes the
+  wait: until the request bucket holds 1 token and the byte bucket is not negative.
+  - No wait: the request runs and takes its token.
+  - A wait up to `throttle_max_ms`: the connection sleeps (no timeout runs meanwhile), then
+    the request runs and takes its token. The wait is added to
+    `ekacache_net_throttled_seconds_total`.
+  - A longer wait: the reply is `ERR busy\n` and the connection stays open; a PUT's body is
+    read and discarded first, and costs nothing. No tokens are taken. Counted in STATS
+    `busy` and `ekacache_net_rate_busy_total`.
+- Requests on one connection run in order, so a throttled request delays the ones pipelined
+  behind it.
+
+The local role's upstream sees a throttled request as a slow server: a wait past its
+`deadline_ms` is a failure (§Breaker). Keep `throttle_max_ms` below the clients' deadline.
+
+### Drain
+
+On the first SIGINT or SIGTERM, with `EKACACHED_CONFIG` set:
+
+1. ecd logs `draining for up to <d>` (`<d>` is `drain_timeout_ms`, printed as in §Accept
+   errors), `/readyz` answers `503` and `ekacache_draining` is 1.
+2. Every accept loop stops, the Unix one included (its socket is removed as before). The
+   admin endpoint keeps serving.
+3. Network connections that are not authenticated yet are closed. An authenticated connection
+   finishes the request it is in, and the requests whose whole line it has already received;
+   at the next point where it would wait for request bytes, it closes (with a TLS
+   `close_notify`). A connection waiting for its next request closes at once.
+4. The local role's uploader keeps uploading the queue. Open Unix socket connections keep being
+   served, and their PUTs are still queued.
+5. The drain ends when no network connection is open and the upload queue is empty with no
+   upload in flight; ecd logs `drained`. Or it ends when `drain_timeout_ms` has passed since
+   step 1; ecd logs `drain timed out: <n> connections, <m> uploads left` (network connections
+   open, keys queued or in flight).
+6. Then the stores close as before (ecd-daemon.md §Signals and shutdown) and ecd exits 0.
+   Unix socket connections still open are cut, as before.
+
+Later SIGINT/SIGTERM signals are ignored, during the drain too (Q-DAEMON-6). Without
+`EKACACHED_CONFIG` nothing changes: no drain, no new log lines.
 
 ## Quirks
 

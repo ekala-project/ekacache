@@ -184,6 +184,8 @@ accept iff any of:
 - `store.Close()`: refuse further Puts, wait for the demoter to finish all pending work, and
   seal the active pack ([ecd-store.md §Close](ecd-store.md#close)). An error is fatal
   (exit 1).
+- With `EKACACHED_CONFIG` set, a drain runs between closing the listeners and closing the
+  store ([ecd-remote.md §Drain](ecd-remote.md#drain), adopted 2026-12-02).
 - `main` returns, and the process exits 0. Connections still open are cut off without a
   reply, including GETs in the middle of a body and goroutines blocked in `SLOT`. Their deferred
   releases do not run, which does not matter at exit.
