@@ -34,7 +34,7 @@ use crate::identity::Identities;
 use crate::log::Logger;
 use crate::peer::Auth;
 use crate::slots::{Acquire, Slots};
-use crate::store::{Body, SPOOL_MIN, Store, ValueReader, validate_put};
+use crate::store::{Body, SPOOL_MIN, Store, ValueReader, is_crc_error, validate_put};
 use crate::upstream::Upstream;
 use bufio::{GoBufWriter, LineError, LineReader};
 
@@ -394,6 +394,10 @@ impl Conn<'_> {
         self.wr.flush().await?;
         let sock = self.wr.get_mut();
         loop {
+            // ecd-store.md §Integrity: the chunk that failed the check is not sent
+            if res.as_ref().is_err_and(is_crc_error) {
+                return Err(Hangup);
+            }
             sock.write_all(&buf).await?;
             if res.is_err() {
                 return Err(Hangup);
@@ -436,7 +440,8 @@ impl Conn<'_> {
         out
     }
 
-    /// The lookup and the first chunk in one blocking call.
+    /// The lookup and the first chunk in one blocking call. A record that fails its check in
+    /// the first chunk is a miss (ecd-store.md §Integrity).
     #[allow(clippy::type_complexity)]
     async fn lookup(
         ctx: &Arc<Ctx>,
@@ -444,10 +449,13 @@ impl Conn<'_> {
     ) -> Result<Option<(ValueReader, Vec<u8>, io::Result<()>)>, Hangup> {
         let (c, k) = (Arc::clone(ctx), key.to_vec());
         blocking(move || {
-            c.store.get(&k).map(|mut v| {
+            c.store.get(&k).and_then(|mut v| {
                 let mut buf = Vec::new();
                 let res = read_chunk(&mut v, &mut buf);
-                (v, buf, res)
+                if res.as_ref().is_err_and(is_crc_error) {
+                    return None;
+                }
+                Some((v, buf, res))
             })
         })
         .await
@@ -606,6 +614,10 @@ pub(crate) fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<(
         .unwrap_or(usize::MAX)
         .min(CHUNK);
     buf.resize(want, 0);
+    if want == 0 {
+        // an empty value (or the end of one): the reader still checks the record
+        return v.read(&mut []).map(|_| ());
+    }
     let mut done = 0;
     while done < want {
         match v.read(&mut buf[done..]) {

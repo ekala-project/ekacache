@@ -6,14 +6,111 @@
 //! budget, so PUTs to different shards run in parallel and a GET waits only for PUTs to its own
 //! shard. An entry written under namespace `ns` and wire key `k` is stored under `ns/k`, in shard
 //! `FNV-1a-64(ns/k) mod N`. N is fixed when the store is created and recorded in `<dir>/SHARDS`.
-//! Records are v1 records (R1); v2 records are R2.
+//!
+//! Purges (`behaviors/ecd-remote.md` §Purges): the rules live in `<dir>/PURGES`, are loaded
+//! before the shards open (each shard filters its entries with them once loaded) and checked by
+//! every publish; a purge appends its rule, activates it, then walks every shard's index.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::config::StoreCfg;
+use crate::goerr::GoErr;
 use crate::gofs;
 use crate::log::Logger;
-use crate::store::{MAX_KEY, Stats, Store, StoreConfig, Tier, ValueReader};
+use crate::store::{
+    Body, Clock, Filter, MAX_KEY, Stats, Store, StoreConfig, SystemClock, Tier, ValueReader,
+};
+
+/// What a purge rule matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Purge {
+    /// entries stored under `<ns>/`
+    Ns(String),
+    /// entries written by this identity
+    Writer(String),
+    /// every entry
+    Cutoff,
+}
+
+/// A purge rule: it matches entries written strictly before `time`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub time: i64,
+    pub what: Purge,
+}
+
+impl Rule {
+    pub fn matches(&self, key: &[u8], writer: &[u8], time: i64) -> bool {
+        time < self.time
+            && match &self.what {
+                Purge::Ns(ns) => namespace(key) == Some(ns.as_bytes()),
+                Purge::Writer(w) => writer == w.as_bytes(),
+                Purge::Cutoff => true,
+            }
+    }
+
+    /// The line in `PURGES`.
+    pub fn line(&self) -> Vec<u8> {
+        match &self.what {
+            Purge::Ns(ns) => format!("{} ns {ns}\n", self.time),
+            Purge::Writer(w) => format!("{} writer {w}\n", self.time),
+            Purge::Cutoff => format!("{} cutoff\n", self.time),
+        }
+        .into_bytes()
+    }
+
+    /// A `PURGES` line without its `\n`.
+    pub fn parse(line: &[u8]) -> Option<Rule> {
+        let line = std::str::from_utf8(line).ok()?;
+        let f: Vec<&str> = line.split(' ').collect();
+        let time = match crate::net::proto::num(f.first()?.as_bytes()) {
+            crate::net::proto::Num::Ok(t) => i64::try_from(t).ok()?,
+            _ => return None,
+        };
+        let what = match f[1..] {
+            ["ns", ns] if crate::config::good_namespace(ns) => Purge::Ns(ns.to_owned()),
+            ["writer", w] if crate::config::good_name(w) => Purge::Writer(w.to_owned()),
+            ["cutoff"] => Purge::Cutoff,
+            _ => return None,
+        };
+        Some(Rule { time, what })
+    }
+}
+
+/// The namespace of a stored key: the bytes before its first `/`.
+fn namespace(key: &[u8]) -> Option<&[u8]> {
+    key.iter().position(|&b| b == b'/').map(|i| &key[..i])
+}
+
+/// The active rules, reduced to the latest time per namespace, per writer and for the cutoff.
+#[derive(Debug, Default)]
+struct Rules {
+    cutoff: Option<i64>,
+    ns: HashMap<Vec<u8>, i64>,
+    writer: HashMap<Vec<u8>, i64>,
+}
+
+impl Rules {
+    fn add(&mut self, r: &Rule) {
+        let slot = match &r.what {
+            Purge::Ns(ns) => self.ns.entry(ns.as_bytes().to_vec()).or_insert(i64::MIN),
+            Purge::Writer(w) => self.writer.entry(w.as_bytes().to_vec()).or_insert(i64::MIN),
+            Purge::Cutoff => self.cutoff.get_or_insert(i64::MIN),
+        };
+        *slot = (*slot).max(r.time);
+    }
+
+    fn purged(&self, key: &[u8], writer: &[u8], time: i64) -> bool {
+        self.cutoff.is_some_and(|t| time < t)
+            || namespace(key)
+                .and_then(|ns| self.ns.get(ns))
+                .is_some_and(|t| time < *t)
+            || self.writer.get(writer).is_some_and(|t| time < *t)
+    }
+}
 
 /// FNV-1a, 64 bits.
 pub fn fnv1a64(b: &[u8]) -> u64 {
@@ -40,9 +137,21 @@ pub fn stored_key(ns: &str, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The shards of the central store.
-#[derive(Debug)]
 pub struct CentralStore {
     shards: Vec<Store>,
+    rules: Arc<RwLock<Rules>>,
+    /// `<dir>/PURGES`; held while a purge appends, so rules are written in order
+    purges: Mutex<Vec<u8>>,
+    root: Vec<u8>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for CentralStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CentralStore")
+            .field("shards", &self.shards.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `size / n`, but a non-zero budget never divides to 0 (which would mean unbounded).
@@ -63,7 +172,32 @@ impl CentralStore {
     /// Check or create `<dir>/SHARDS`, then open every shard in order. The error is the text to
     /// log before exiting 1.
     pub fn open(cfg: &StoreCfg, log: &Logger) -> Result<CentralStore, Vec<u8>> {
+        Self::open_with_clock(cfg, log, Arc::new(SystemClock))
+    }
+
+    /// `open` with a clock for write times and purges (tests).
+    pub fn open_with_clock(
+        cfg: &StoreCfg,
+        log: &Logger,
+        clock: Arc<dyn Clock>,
+    ) -> Result<CentralStore, Vec<u8>> {
         check_shards_file(cfg)?;
+        let mut purges = cfg.dir.clone();
+        purges.extend_from_slice(b"/PURGES");
+        let mut rules = Rules::default();
+        for r in load_purges(&cfg.dir, &purges, log)? {
+            rules.add(&r);
+        }
+        let rules = Arc::new(RwLock::new(rules));
+        let filter: Filter = {
+            let rules = Arc::clone(&rules);
+            Arc::new(move |k: &[u8], w: &[u8], t: i64| {
+                rules
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .purged(k, w, t)
+            })
+        };
         let mut shards = Vec::with_capacity(cfg.shards as usize);
         for i in 0..cfg.shards {
             let mut tiers = vec![Tier {
@@ -78,9 +212,17 @@ impl CentralStore {
             }
             let mut sc = StoreConfig::new(tiers);
             sc.logger = log.clone();
+            sc.clock = Arc::clone(&clock);
+            sc.filter = Some(Arc::clone(&filter));
             shards.push(Store::open(sc).map_err(|e| e.text())?);
         }
-        Ok(CentralStore { shards })
+        Ok(CentralStore {
+            shards,
+            rules,
+            purges: Mutex::new(purges),
+            root: cfg.dir.clone(),
+            clock,
+        })
     }
 
     /// The per-shard tiers as `(root dir, budget per shard)`, for the startup log.
@@ -123,6 +265,40 @@ impl CentralStore {
         })
     }
 
+    /// PUT `stored` written by identity `writer`.
+    pub fn put(&self, stored: &[u8], size: i64, body: Body, writer: &str) -> Result<(), GoErr> {
+        self.shard(stored)
+            .put_as(stored, size, body, writer.as_bytes())
+    }
+
+    /// The server's clock, unix ns (purge times, the CUTOFF bound).
+    pub fn now(&self) -> i64 {
+        self.clock.now_ns()
+    }
+
+    /// §Purges steps 1 to 3: append the rule to `PURGES` and fsync, activate it, drop the
+    /// entries it matches from every shard. The number dropped, or the error to log.
+    pub fn purge(&self, rule: &Rule) -> Result<usize, GoErr> {
+        {
+            let path = self.purges.lock().unwrap_or_else(PoisonError::into_inner);
+            append_rule(&self.root, &path, rule)?;
+            self.rules
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .add(rule);
+        }
+        Ok(self
+            .shards
+            .iter()
+            .map(|s| s.purge(|k, w, t| rule.matches(k, w, t)))
+            .sum())
+    }
+
+    /// GETs that found a bad record, all shards.
+    pub fn crc_errors(&self) -> i64 {
+        self.shards.iter().map(Store::crc_errors).sum()
+    }
+
     /// The figures of every shard, summed.
     pub fn stats(&self) -> Stats {
         self.shards.iter().fold(Stats::default(), |mut acc, s| {
@@ -146,6 +322,53 @@ impl CentralStore {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// Read `PURGES` (missing = no rules). A last line without `\n` is truncated away and logged;
+/// any other bad line is the fatal error.
+fn load_purges(root: &[u8], path: &[u8], log: &Logger) -> Result<Vec<Rule>, Vec<u8>> {
+    let mut f = match gofs::open_rdwr(path) {
+        Ok(f) => f,
+        Err(e) if e.errno() == Some(libc::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(e.text()),
+    };
+    let mut b = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut b).map_err(|e| GoErr::path("read", path, &e).text())?;
+    let whole = b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    if whole < b.len() {
+        gofs::truncate(&f, path, whole as i64).map_err(|e| e.text())?;
+        gofs::fsync(&f, path).map_err(|e| e.text())?;
+        log.log(b"PURGES: dropped torn last line");
+    }
+    let mut out = Vec::new();
+    for (i, line) in b[..whole].split_inclusive(|&c| c == b'\n').enumerate() {
+        let Some(r) = Rule::parse(&line[..line.len() - 1]) else {
+            let mut msg = b"central store ".to_vec();
+            msg.extend_from_slice(root);
+            msg.extend_from_slice(format!(": PURGES line {}: bad rule", i + 1).as_bytes());
+            return Err(msg);
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// Append one rule and fsync (and the directory, when the file is new).
+fn append_rule(root: &[u8], path: &[u8], rule: &Rule) -> Result<(), GoErr> {
+    let existed = gofs::open(path).is_ok();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o644)
+        .open(ekacache_core::bytes::os_path(path))
+        .map_err(|e| GoErr::path("open", path, &e))?;
+    f.write_all(&rule.line())
+        .map_err(|e| GoErr::path("write", path, &e))?;
+    gofs::fsync(&f, path)?;
+    if !existed {
+        gofs::fsync_dir(root)?;
+    }
+    Ok(())
 }
 
 fn check_shards_file(cfg: &StoreCfg) -> Result<(), Vec<u8>> {

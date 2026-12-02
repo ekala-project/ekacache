@@ -7,6 +7,7 @@
 pub mod backoff;
 pub mod central;
 pub mod config;
+pub mod crc32c;
 pub mod daemon;
 pub mod goerr;
 #[cfg(target_os = "linux")]

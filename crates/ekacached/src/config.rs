@@ -95,6 +95,8 @@ pub struct Identity {
     pub write: Option<String>,
     /// `0` = only the global cap
     pub max_connections: u32,
+    /// may send the purge verbs (`ecd-remote.md` §Purges)
+    pub admin: bool,
 }
 
 /// Timeouts and caps for every listener.
@@ -190,6 +192,8 @@ struct RawIdentity {
     read: Vec<String>,
     write: Option<String>,
     max_connections: Option<u64>,
+    #[serde(default)]
+    admin: bool,
 }
 
 #[derive(Deserialize)]
@@ -371,7 +375,7 @@ fn check_limits(l: &RawLimits) -> Result<Limits, String> {
 }
 
 /// `[A-Za-z0-9._-]{1,64}`.
-fn good_name(n: &str) -> bool {
+pub fn good_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -465,6 +469,7 @@ fn check_identities(raw: Vec<RawIdentity>) -> Result<Vec<Identity>, String> {
             read: r.read,
             write: r.write,
             max_connections,
+            admin: r.admin,
         });
     }
     Ok(out)

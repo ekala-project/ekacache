@@ -2,7 +2,7 @@
 //! from a certificate).
 //!
 //! TLS 1.3 only, with rustls' ring provider and its default suites and groups, and ALPN
-//! `ekacache/2`. With `client_ca`, a client certificate is optional but, if sent, must verify.
+//! `ekacache/1`. With `client_ca`, a client certificate is optional but, if sent, must verify.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Identity, TlsFiles};
 
-/// The ALPN protocol id of protocol v2.
-pub const ALPN: &[u8] = b"ekacache/2";
+/// The ALPN protocol id of the network protocol.
+pub const ALPN: &[u8] = b"ekacache/1";
 
 fn certs(field: &str, file: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let fail = |e: &dyn std::fmt::Display| format!("tls {field} {file}: {e}");

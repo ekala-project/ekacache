@@ -1,5 +1,5 @@
-//! Network listeners: TCP + TLS, protocol v2, identities and namespaces, limits
-//! (`behaviors/ecd-remote.md` §Protocol version 2, §Connection opening, §Requests, §Error codes,
+//! Network listeners: TCP + TLS, the network protocol, identities and namespaces, limits
+//! (`behaviors/ecd-remote.md` §Network protocol, §Connection opening, §Requests, §Error codes,
 //! §Limits and timeouts, §STATS, §Reload, §Accept errors; `implementation/14-ecd-remote.md`).
 //!
 //! One task per connection, as on the Unix socket, with the same buffers ([`LineReader`],
@@ -28,13 +28,13 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 use crate::backoff::{self, Backoff};
-use crate::central::{CentralStore, stored_key};
+use crate::central::{CentralStore, Purge, Rule, stored_key};
 use crate::config::{Identity, Limits};
 use crate::goerr::GoErr;
 use crate::log::Logger;
 use crate::server::bufio::{GoBufWriter, LineError, LineReader};
 use crate::server::{CHUNK, blocking, read_chunk};
-use crate::store::{Body, MAX_VALUE, SPOOL_MIN};
+use crate::store::{Body, MAX_VALUE, SPOOL_MIN, is_crc_error};
 use proto::{Num, Req};
 use timed::{ReadTimeout, Timed};
 
@@ -116,7 +116,7 @@ impl NetCtx {
     pub fn stats_line(&self) -> Vec<u8> {
         let l = |a: &AtomicI64| a.load(Ordering::Relaxed);
         format!(
-            "gets={} hits={} puts={} conns={} refused={} tls_errors={} busy={} denied={} {}\n",
+            "gets={} hits={} puts={} conns={} refused={} tls_errors={} busy={} denied={} crc_errors={} {}\n",
             l(&self.gets),
             l(&self.hits),
             l(&self.puts),
@@ -125,6 +125,7 @@ impl NetCtx {
             l(&self.tls_errors),
             l(&self.busy),
             l(&self.denied),
+            self.store.crc_errors(),
             self.store.stats()
         )
         .into_bytes()
@@ -362,10 +363,10 @@ impl Conn {
         let line = self.line_or_badreq(read).await?;
         match proto::parse(&line) {
             Some(Req::Hello(Num::Ok(n))) if (proto::VERSION..=MAX_HELLO).contains(&n) => {
-                self.wr.write(b"OK 2\n").await?;
+                self.wr.write(b"OK 1\n").await?;
                 self.wr.flush().await?;
             }
-            Some(Req::Hello(Num::Ok(0 | 1))) => return Err(self.fail("version").await),
+            Some(Req::Hello(Num::Ok(0))) => return Err(self.fail("version").await),
             _ => return Err(self.fail("hello").await),
         }
         if let Some(i) = cert_ident {
@@ -515,6 +516,47 @@ impl Conn {
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
             Req::Put(key, size) => self.put(key, size).await?,
+            Req::Purge(..) | Req::Cutoff(_) => self.purge(req).await?,
+        }
+        Ok(())
+    }
+
+    /// §Purges: admin only; the rule is checked, written, applied, then `OK <n>`.
+    async fn purge(&mut self, req: Req<'_>) -> Result<(), Close> {
+        if !self.ident.as_ref().is_some_and(|i| i.admin) {
+            return self.reply_err("denied").await;
+        }
+        let now = self.ctx.store.now();
+        let text = |b: &[u8]| std::str::from_utf8(b).ok().map(str::to_owned);
+        let what = match req {
+            Req::Purge(b"NS", ns) => text(ns)
+                .filter(|n| crate::config::good_namespace(n))
+                .map(|n| (Purge::Ns(n), now)),
+            Req::Purge(b"WRITER", w) => text(w)
+                .filter(|n| crate::config::good_name(n))
+                .map(|n| (Purge::Writer(n), now)),
+            Req::Cutoff(Num::Ok(t)) => i64::try_from(t)
+                .ok()
+                .filter(|t| *t <= now)
+                .map(|t| (Purge::Cutoff, t)),
+            _ => None,
+        };
+        let Some((what, time)) = what else {
+            return Err(self.fail("badreq").await);
+        };
+        let rule = Rule { time, what };
+        let c = Arc::clone(&self.ctx);
+        let res = blocking(move || c.store.purge(&rule))
+            .await
+            .unwrap_or_else(|| Err(GoErr::msg("purge panicked")));
+        match res {
+            Ok(n) => self.wr.write(format!("OK {n}\n").as_bytes()).await?,
+            Err(e) => {
+                let mut msg = b"purge: ".to_vec();
+                msg.extend_from_slice(&e.text());
+                self.ctx.log.log(&msg);
+                self.reply_err("internal").await?;
+            }
         }
         Ok(())
     }
@@ -526,10 +568,14 @@ impl Conn {
         ctx.gets.fetch_add(1, Ordering::Relaxed);
         let (c, k) = (Arc::clone(&ctx), key.to_vec());
         let found = blocking(move || {
-            c.store.get(&read, &k).map(|mut v| {
+            c.store.get(&read, &k).and_then(|mut v| {
                 let mut buf = Vec::new();
                 let res = read_chunk(&mut v, &mut buf);
-                (v, buf, res)
+                // ecd-store.md §Integrity: a bad record found before the header is a miss
+                if res.as_ref().is_err_and(is_crc_error) {
+                    return None;
+                }
+                Some((v, buf, res))
             })
         })
         .await
@@ -545,6 +591,10 @@ impl Conn {
         self.wr.flush().await?;
         let sock = self.wr.get_mut();
         loop {
+            // the chunk that failed the check is not sent
+            if res.as_ref().is_err_and(is_crc_error) {
+                return Err(Close);
+            }
             sock.write_all(&buf).await?;
             if res.is_err() || (buf.is_empty() && val.remaining() > 0) {
                 return Err(Close);
@@ -591,7 +641,12 @@ impl Conn {
         let body = self.read_body(&stored, size).await?;
         let (c, k) = (Arc::clone(&self.ctx), stored.clone());
         // Q-REMOTE-2: a second PUT of the key in this namespace replaces the first
-        let res = blocking(move || c.store.shard(&k).put(&k, size, body))
+        let writer = self
+            .ident
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let res = blocking(move || c.store.put(&k, size, body, &writer))
             .await
             .unwrap_or_else(|| Err(GoErr::msg("put panicked")));
         drop(reservation);
