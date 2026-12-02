@@ -576,6 +576,14 @@ impl Conn {
         }
     }
 
+    /// Flush the reply buffer, then the TLS stream: tokio-rustls may take plaintext while the
+    /// socket would block and keep the records until the next write or flush, which for the
+    /// end of a GET body never comes.
+    async fn flush(&mut self) -> io::Result<()> {
+        self.wr.flush().await?;
+        self.wr.get_mut().flush().await
+    }
+
     /// The reply, then a close.
     async fn fail(&mut self, code: &str) -> Close {
         if self
@@ -584,7 +592,7 @@ impl Conn {
             .await
             .is_ok()
         {
-            let _ = self.wr.flush().await;
+            let _ = self.flush().await;
         }
         Close
     }
@@ -617,14 +625,14 @@ impl Conn {
         match proto::parse(&line) {
             Some(Req::Hello(Num::Ok(n))) if (proto::VERSION..=MAX_HELLO).contains(&n) => {
                 self.wr.write(b"OK 1\n").await?;
-                self.wr.flush().await?;
+                self.flush().await?;
             }
             Some(Req::Hello(Num::Ok(0))) => return Err(self.fail("version").await),
             _ => return Err(self.fail("hello").await),
         }
         if let Some(i) = cert_ident {
             self.authenticate(i).await?;
-            self.wr.flush().await?;
+            self.flush().await?;
         }
         Ok(())
     }
@@ -735,7 +743,7 @@ impl Conn {
             let name = i.name.clone();
             self.authenticate(i).await?;
             self.wr.write(format!("OK {name}\n").as_bytes()).await?;
-            self.wr.flush().await?;
+            self.flush().await?;
             return Ok(());
         }
         if self.ident.is_none() {
@@ -753,7 +761,7 @@ impl Conn {
                 st.requests[v as usize].fetch_add(1, Ordering::Relaxed);
             }
             if !self.throttle(&req).await? {
-                self.wr.flush().await?;
+                self.flush().await?;
                 return Ok(());
             }
         }
@@ -770,7 +778,7 @@ impl Conn {
             st.charge(i.requests_per_second, i.bytes_per_second, n);
         }
         res?;
-        self.wr.flush().await?;
+        self.flush().await?;
         Ok(())
     }
 
@@ -947,7 +955,7 @@ impl Conn {
         self.wr
             .write(format!("OK {}\n", val.len()).as_bytes())
             .await?;
-        self.wr.flush().await?;
+        self.flush().await?;
         let sock = self.wr.get_mut();
         loop {
             // the chunk that failed the check is not sent
@@ -1065,7 +1073,7 @@ impl Conn {
                 self.ctx.log.log(&msg);
                 self.discard(size).await?;
                 self.reply_err("internal").await?;
-                self.wr.flush().await?;
+                self.flush().await?;
                 // the reply is sent; the caller must not reply again
                 return Err(Close);
             }

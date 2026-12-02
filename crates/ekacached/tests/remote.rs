@@ -1124,3 +1124,23 @@ fn reload_swaps_tls_files_and_limits() {
         "{logs:?}"
     );
 }
+
+/// A GET body sent while the client is not reading fills the socket; tokio-rustls then holds
+/// the last records until the stream is flushed. Found by the R4 load test: without the flush
+/// of the TLS stream after each request, the client waits for the tail forever.
+#[test]
+fn a_large_get_to_a_slow_reader_is_flushed_to_the_end() {
+    let srv = Central::start(IDENTITIES);
+    let mut ci = srv.session(CI);
+    let value: Vec<u8> = (0..24u32 << 20).map(|i| (i % 251) as u8).collect();
+    assert_eq!(ci.put("o/big", &value), "OK\n");
+    for _ in 0..3 {
+        ci.send(b"GET o/big\n");
+        std::thread::sleep(Duration::from_millis(300));
+        ci.s.sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(ci.line(), format!("OK {}\n", value.len()));
+        assert!(ci.exact(value.len()) == value);
+    }
+}
