@@ -121,7 +121,16 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
         // all under the lock: drop the index entries (a walk of the whole index, Q-STORE-12;
         // older records of these keys are not re-indexed, Q-STORE-8), the files, the pack
         let mut inner = s.write();
-        inner.index.retain(|_, l| l.pack != id);
+        let live = inner.packs.get(&id).map_or(0, |p| p.live);
+        let gone: Vec<Box<[u8]>> = inner
+            .index
+            .iter()
+            .filter(|(_, l)| l.pack == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &gone {
+            inner.unindex(k);
+        }
         let _ = gofs::remove(&s.name(from, id, "pack"));
         let _ = gofs::remove(&s.name(from, id, "hint"));
         if let Some(p) = inner.packs.remove(&id) {
@@ -129,7 +138,7 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
             s.log.logf(format_args!(
                 "evicted pack {id:06} ({} MiB, {} MiB live)",
                 p.size >> 20,
-                p.live >> 20
+                live >> 20
             ));
         }
         return Ok(Begun::Evicted);

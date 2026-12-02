@@ -151,7 +151,7 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
             writer: inner.intern(&writer),
             time: h.time,
         };
-        add(inner, id, key, loc);
+        add(inner, id, &key, loc);
     }
 }
 
@@ -215,7 +215,7 @@ fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
                 writer: inner.intern(writer),
                 time: h.time,
             };
-            add(inner, id, key.to_vec(), loc);
+            add(inner, id, key, loc);
         } else {
             skipped += 1;
         }
@@ -236,17 +236,12 @@ fn read_bytes(r: &mut impl Read, n: u32) -> Option<Vec<u8>> {
 
 /// load()'s add: the later record wins (pack id, then offset) whatever the load order;
 /// replaced bytes leave the old pack's `live`.
-fn add(inner: &mut Inner, id: u32, key: Vec<u8>, l: Loc) {
-    if let Some(old) = inner.index.get(key.as_slice()).copied() {
-        if (old.pack, old.off) > (l.pack, l.off) {
-            return;
-        }
-        if let Some(p) = inner.packs.get_mut(&old.pack) {
-            p.live -= i64::from(old.len);
-        }
+fn add(inner: &mut Inner, id: u32, key: &[u8], l: Loc) {
+    if let Some(old) = inner.index.get(key)
+        && (old.pack, old.off) > (l.pack, l.off)
+    {
+        return;
     }
-    inner.index.insert(key.into_boxed_slice(), l);
-    if let Some(p) = inner.packs.get_mut(&id) {
-        p.live += i64::from(l.len);
-    }
+    debug_assert_eq!(l.pack, id);
+    inner.index_insert(key, l);
 }
