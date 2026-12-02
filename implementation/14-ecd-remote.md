@@ -233,6 +233,29 @@ store. R2 added the new records, unlocked writes and the `spec/store.qnt` change
   (`witnessPowerLossFallback`), even with fsync on seal; the value is still a complete one for
   that key (`indexSound`).
 
+### R4 decisions (2026-12-02)
+
+- **Admin endpoint: a separate plain HTTP listener** (`admin_listen`) with `/metrics`
+  (Prometheus text 0.0.4), `/healthz` and `/readyz`, hand-written (one request per
+  connection, no hyper). It works in any role, so a build host's local ecd can be scraped too.
+  Rejected: HTTP inside the TLS port by ALPN (scrapers would need TLS config, and the network
+  code a second protocol); a bearer token on `/metrics` (more scraper setup; bind to loopback
+  instead).
+- **Rate limits throttle, then reject.** Token buckets per identity for requests and bytes;
+  a request waits up to `throttle_max_ms` (default 1 s, below the upstream's 2 s deadline),
+  past that it gets `ERR busy`. Rejecting at once would turn every GET over the rate into a
+  miss and a wasted compile; throttling alone could hold a client near its timeouts.
+- **Drain covers network connections and the upload queue.** `/readyz` turns 503, accept
+  loops stop, connections finish what they have received and close at the next request
+  boundary, and a local ecd keeps uploading its queue, all within `drain_timeout_ms`. The Unix
+  socket keeps Go's shutdown (cut at exit): ec treats a cut connection as a miss.
+- **SIGHUP reloads TLS files and limits** as well as identities. Listener addresses, the
+  store, the upstream and the admin address still need a restart.
+- **Per-namespace stats are metrics,** not a wire verb: each store keeps keys and live bytes
+  per key prefix (namespace centrally, entry kind locally), capped at 256 prefixes.
+- **No Quint model for R4.** Drain, throttling and reload are timing behaviour without new
+  shared-state invariants; they are covered by integration tests.
+
 ### The network protocol in one paragraph
 
 After the TLS handshake the client sends `HELLO 1`, then `AUTH <token>` unless its client
