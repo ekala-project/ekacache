@@ -87,6 +87,15 @@ impl Ctx {
         }
     }
 
+    /// STATS `gets`, `hits` and `puts` (for `ecd-remote.md` §Metrics).
+    pub fn counts(&self) -> (i64, i64, i64) {
+        (
+            self.gets.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+            self.puts.load(Ordering::Relaxed),
+        )
+    }
+
     /// The STATS reply: each part read separately, not a snapshot (Q-PROTO-10).
     pub fn stats_line(&self) -> Vec<u8> {
         let gets = self.gets.load(Ordering::Relaxed);

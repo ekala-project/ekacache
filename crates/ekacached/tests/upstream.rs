@@ -96,7 +96,13 @@ impl Central {
         let store = CentralStore::open(cfg.store.as_ref().unwrap(), &log).unwrap();
         let tcp = ekacached::daemon::listen_tcp(cfg.listen[0].address).unwrap();
         let addr = tcp.local_addr().unwrap();
-        let ctx = Arc::new(NetCtx::new(store, cfg.identities, cfg.limits, log));
+        let ctx = Arc::new(NetCtx::new(
+            store,
+            cfg.identities,
+            cfg.limits,
+            vec![tls],
+            log,
+        ));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -108,7 +114,7 @@ impl Central {
         };
         let stop = Arc::new(Notify::new());
         let (c, s) = (Arc::clone(&ctx), Arc::clone(&stop));
-        rt.spawn(async move { net::accept_loop(&listener, tls, &c, &s).await });
+        rt.spawn(async move { net::accept_loop(&listener, 0, &c, &s).await });
         Central {
             rt: Some(rt),
             addr,
@@ -186,6 +192,9 @@ fn a_put_on_one_host_is_a_hit_on_another() {
         "{}",
         ca.stats()
     );
+    // §Drain: nothing queued and nothing in flight once both are uploaded
+    let up = a.ctx.upstream.as_ref().unwrap();
+    assert!(eventually(|| up.pending() == 0));
     assert_eq!(field(&central.stats(), "keys"), 2);
 
     let mut cb = b.connect();
@@ -356,6 +365,8 @@ fn a_full_queue_drops_uploads() {
     for i in 0..20 {
         c.put(format!("o/{i}").as_bytes(), b"v");
     }
+    // the drain would wait for these: queued or being uploaded
+    assert!(a.ctx.upstream.as_ref().unwrap().pending() > 0);
     // the same key twice is queued once
     assert!(eventually(|| {
         let s = c.stats();

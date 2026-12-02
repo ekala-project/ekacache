@@ -32,6 +32,8 @@ pub struct Config {
     pub identities: Vec<Identity>,
     pub limits: Limits,
     pub upstream: Option<UpstreamCfg>,
+    /// the plain HTTP endpoint for metrics and health checks (§Admin endpoint, R4)
+    pub admin_listen: Option<SocketAddr>,
 }
 
 /// The local role's link to central servers (§Upstream).
@@ -97,6 +99,10 @@ pub struct Identity {
     pub max_connections: u32,
     /// may send the purge verbs (`ecd-remote.md` §Purges)
     pub admin: bool,
+    /// GET, HAS and PUT requests per second, `0` = unlimited (§Rate limits)
+    pub requests_per_second: u32,
+    /// value bytes per second, `0` = unlimited (§Rate limits)
+    pub bytes_per_second: i64,
 }
 
 /// Timeouts and caps for every listener.
@@ -108,6 +114,10 @@ pub struct Limits {
     pub io_timeout: Duration,
     /// bytes, `0` = unlimited
     pub max_put_memory: i64,
+    /// the longest wait for a rate limit before `ERR busy` (§Rate limits)
+    pub throttle_max: Duration,
+    /// the longest shutdown waits for connections and uploads (§Drain)
+    pub drain_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -118,6 +128,8 @@ impl Default for Limits {
             idle_timeout: Duration::from_millis(300_000),
             io_timeout: Duration::from_millis(30_000),
             max_put_memory: 1 << 30,
+            throttle_max: Duration::from_millis(1000),
+            drain_timeout: Duration::from_millis(10_000),
         }
     }
 }
@@ -132,6 +144,7 @@ struct RawConfig {
     identities: Vec<RawIdentity>,
     limits: Option<RawLimits>,
     upstream: Option<RawUpstream>,
+    admin_listen: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +207,8 @@ struct RawIdentity {
     max_connections: Option<u64>,
     #[serde(default)]
     admin: bool,
+    requests_per_second: Option<u64>,
+    bytes_per_second: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +219,8 @@ struct RawLimits {
     idle_timeout_ms: Option<u64>,
     io_timeout_ms: Option<u64>,
     max_put_memory: Option<String>,
+    throttle_max_ms: Option<u64>,
+    drain_timeout_ms: Option<u64>,
 }
 
 impl Config {
@@ -261,12 +278,20 @@ fn check(raw: RawConfig) -> Result<Config, String> {
         .as_ref()
         .map_or(Ok(Limits::default()), check_limits)?;
     let upstream = raw.upstream.map(check_upstream).transpose()?;
+    let admin_listen = raw
+        .admin_listen
+        .map(|a| {
+            a.parse::<SocketAddr>()
+                .map_err(|_| format!("admin_listen address \"{a}\": want ip:port"))
+        })
+        .transpose()?;
     Ok(Config {
         listen,
         store,
         identities,
         limits,
         upstream,
+        admin_listen,
     })
 }
 
@@ -371,6 +396,8 @@ fn check_limits(l: &RawLimits) -> Result<Limits, String> {
             l.max_put_memory.as_deref(),
             d.max_put_memory,
         )?,
+        throttle_max: ms("throttle_max_ms", l.throttle_max_ms, d.throttle_max)?,
+        drain_timeout: ms("drain_timeout_ms", l.drain_timeout_ms, d.drain_timeout)?,
     })
 }
 
@@ -461,6 +488,21 @@ fn check_identities(raw: Vec<RawIdentity>) -> Result<Vec<Identity>, String> {
             Some(m) if m <= MAX_INT => m as u32,
             Some(_) => return Err(format!("identity \"{n}\": max_connections out of range")),
         };
+        let requests_per_second = match r.requests_per_second {
+            None => 0,
+            Some(m) if m <= MAX_INT => m as u32,
+            Some(_) => {
+                return Err(format!(
+                    "identity \"{n}\": requests_per_second out of range"
+                ));
+            }
+        };
+        let bytes_per_second = budget(
+            &format!("identity \"{n}\""),
+            "bytes_per_second",
+            r.bytes_per_second.as_deref(),
+            0,
+        )?;
         out.push(Identity {
             name: n,
             token_sha256,
@@ -470,6 +512,8 @@ fn check_identities(raw: Vec<RawIdentity>) -> Result<Vec<Identity>, String> {
             write: r.write,
             max_connections,
             admin: r.admin,
+            requests_per_second,
+            bytes_per_second,
         });
     }
     Ok(out)
@@ -487,6 +531,43 @@ mod tests {
 
     fn ident(fields: &str) -> String {
         format!(r#"{{"identities": [{{"name": "a", {fields}}}]}}"#)
+    }
+
+    #[test]
+    fn r4_fields() {
+        let c = Config::parse(
+            br#"{"admin_listen": "127.0.0.1:9643",
+                 "limits": {"throttle_max_ms": 250, "drain_timeout_ms": 5000},
+                 "identities": [{"name": "a", "cert_dns": "a.example",
+                                 "requests_per_second": 100, "bytes_per_second": "10M"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.admin_listen, Some("127.0.0.1:9643".parse().unwrap()));
+        assert_eq!(c.limits.throttle_max, Duration::from_millis(250));
+        assert_eq!(c.limits.drain_timeout, Duration::from_millis(5000));
+        assert_eq!(c.identities[0].requests_per_second, 100);
+        assert_eq!(c.identities[0].bytes_per_second, 10 << 20);
+        assert_eq!(Limits::default().drain_timeout, Duration::from_secs(10));
+        assert_eq!(
+            err(r#"{"admin_listen": "localhost:1"}"#),
+            r#"admin_listen address "localhost:1": want ip:port"#
+        );
+        assert_eq!(
+            err(&ident(
+                r#""token_sha256": "a8572351faaa77afbb7861be9a42c2b1e3c25d90eb62e11a46fb865148977525", "requests_per_second": 2147483648"#
+            )),
+            r#"identity "a": requests_per_second out of range"#
+        );
+        assert_eq!(
+            err(&ident(
+                r#""cert_dns": "a.example", "bytes_per_second": "1K""#
+            )),
+            r#"identity "a" bytes_per_second "1K": want <n>[M|G|T], 0 = unbounded"#
+        );
+        assert_eq!(
+            err(r#"{"limits": {"drain_timeout_ms": 0}}"#),
+            "limits drain_timeout_ms: out of range"
+        );
     }
 
     #[test]
