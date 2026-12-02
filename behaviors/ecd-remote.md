@@ -1,11 +1,11 @@
-# ecd remote: the network listener, protocol v2 and the central store
+# ecd remote: the network listener, the network protocol and the central store
 
 This document specifies the multi-client, networked side of ecd: the configuration file, the
-TCP+TLS listener, protocol version 2, identities and namespaces, the central store's on-disk
+TCP+TLS listener, the network protocol, identities and namespaces, the central store's on-disk
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
-adopted on 2026-11-30 (decisions D1 to D7 there), and §Read-ahead on 2026-12-01, except the
-section marked **R2**, which is a draft and is not implemented yet.
+adopted on 2026-11-30 (decisions D1 to D7 there), and §Read-ahead and §Central store (R2) on
+2026-12-01.
 
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
@@ -23,7 +23,7 @@ An ecd process has up to three roles, chosen by its arguments and its config:
 | Role | Enabled by | Serves |
 |---|---|---|
 | local | the `<socket>` argument | protocol v0/v1 on a Unix socket: GET HAS PUT IDS SLOT DONE STATS HELLO, peer auth, local packs |
-| central | one or more entries in `listen` | protocol v2 on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS, identities, the central store |
+| central | one or more entries in `listen` | the network protocol (version 1) on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS PURGE CUTOFF, identities, the central store |
 | upstream | `upstream` (needs the local role) | nothing to clients: the local role's link to central servers (§Upstream) |
 
 Roles combine freely. The local and central roles use separate stores.
@@ -102,6 +102,7 @@ of the cold one. A non-zero budget that divides to 0 is 1 byte.
 | `read` | array of namespace | `[]`: namespaces GET and HAS search, in this order |
 | `write` | namespace or `null` | `null`: the one namespace PUT writes; `null` makes the identity read-only |
 | `max_connections` | integer | `0` = only the global cap; else at most this many authenticated connections at once |
+| `admin` | boolean | `false`: may send the purge verbs (§Purges) |
 
 At least one of `token_sha256`, `cert_dns`, `cert_sha256` MUST be present. No two identities
 may have the same `token_sha256` or the same `cert_sha256`. `write` need not appear in `read`:
@@ -156,7 +157,8 @@ ecd: config <path>: <message>\n
 
 ```
 <dir>/SHARDS            # "<n>\n", written when the store is created
-<dir>/shard-000/        # a v1 pack store (ecd-store.md), one per shard
+<dir>/PURGES            # the purge rules, if any purge was sent (§Purges)
+<dir>/shard-000/        # a pack store (ecd-store.md), one per shard
 <dir>/shard-001/
 ...
 <cold_dir>/shard-000/   # the cold tier of shard 0, if cold_dir is set
@@ -180,42 +182,47 @@ ecd: config <path>: <message>\n
   | `ci/o/abc` | `0xa4314d3d3ac76c90` | 0 |
   | `a/k` | `0xe620ba190468c016` | 6 |
 
-- Records are v1 records in R1. **R2** makes new central packs v2 (§R2: v2 records).
+- Records carry the identity that wrote them (ecd-store.md §Pack file format). Stores
+  written before 2026-12-01 are not readable and must be started again empty.
 
-## Protocol version 2
+## Network protocol
 
-Protocol v2 is spoken only on network listeners, inside TLS. A Unix socket client that sends
-`HELLO 2` still gets `OK 1`: the local daemon's highest version stays 1.
+The network protocol is spoken only on network listeners, inside TLS. Its version is 1, like
+the Unix socket protocol's, and it reuses that protocol's framing and replies; the verbs
+differ (§Requests). Below, "the Unix socket" means
+[ecd-protocol.md](ecd-protocol.md). (Until 2026-12-01 this was called protocol v2, with
+`HELLO 2`, `OK 2` and ALPN `ekacache/2`; no release used it.)
 
 ### TLS
 
 - TLS 1.3 only, with rustls' default cipher suites and key exchange groups. ALPN is
-  `ekacache/2`: a client that offers ALPN without it fails the handshake; a client that
+  `ekacache/1`: a client that offers ALPN without it fails the handshake; a client that
   offers no ALPN is accepted.
 - The handshake counts against `handshake_timeout_ms`. A handshake that fails or times out
   closes the connection with nothing logged; STATS counts it in `tls_errors`.
 
 ### Framing
 
-- A request is a line ending in `\n`. A line is at most 65 535 bytes plus the `\n` (the v1
-  limit); a longer line is `ERR badreq` and a close.
+- A request is a line ending in `\n`. A line is at most 65 535 bytes plus the `\n` (the Unix
+  socket's limit); a longer line is `ERR badreq` and a close.
 - Fields are separated by **exactly one** space (0x20). There is no other white space:
   tab, `\r` and non-ASCII spaces are ordinary bytes. An empty field (leading, trailing or
   double space) is `ERR badreq`. A field may contain any byte except space and `\n`, which
-  is also the set of bytes a v1 key may contain, so every key ec can store can be sent.
+  is also the set of bytes a Unix socket key may contain, so every key ec can store can be sent.
 - Numbers are ASCII decimal with no sign and no leading zeros (`0` itself is allowed).
-- Replies are as in v1 plus `ERR <code>\n`. The server flushes after each reply, as in v1.
+- Replies are as on the Unix socket plus `ERR <code>\n`. The server flushes after each reply,
+  as there.
   Pipelining is allowed: replies come in request order.
 
 ### Connection opening
 
 ```
--> HELLO <maxver>\n           <- OK 2\n
+-> HELLO <maxver>\n           <- OK 1\n
 -> AUTH <token>\n             <- OK <identity-name>\n           (unless a certificate identified the client)
 ```
 
-1. The **first** request MUST be `HELLO <maxver>` with `<maxver>` a number in `2 ..= 2^31-1`.
-   The reply is `OK 2\n`. `HELLO` with `0` or `1` gets `ERR version\n` and a close; any other
+1. The **first** request MUST be `HELLO <maxver>` with `<maxver>` a number in `1 ..= 2^31-1`.
+   The reply is `OK 1\n`. `HELLO 0` gets `ERR version\n` and a close; any other
    first line gets `ERR hello\n` and a close, except a line over 65 535 bytes, which is
    `ERR badreq\n` and a close (§Framing).
 2. If the client presented a certificate that maps to an identity (§Identity resolution), the
@@ -248,17 +255,19 @@ After authentication:
 | Request | Reply | Notes |
 |---|---|---|
 | `GET <key>` | `OK <len>\n<bytes>` or `MISS\n` | the first namespace in `read` holding `<ns>/<key>`; `ERR denied\n` if `read` is empty |
-| `HAS <key>` | `1\n` or `0\n` | same search; same recency side effect as v1 (Q-PROTO-1); `ERR denied\n` if `read` is empty |
+| `HAS <key>` | `1\n` or `0\n` | same search; same recency side effect as on the Unix socket (Q-PROTO-1); `ERR denied\n` if `read` is empty |
 | `PUT <key> <size>\n<body>` | `OK\n` | stored under `<write>/<key>`; see below |
 | `PING` | `OK\n` | for health checks; no side effects |
 | `STATS` | one line, §STATS | |
+| `PURGE NS <ns>`, `PURGE WRITER <name>`, `CUTOFF <unix-ns>` | `OK <n>\n` | admin identities only (§Purges) |
 
 `SLOT`, `DONE`, `IDS` and any other verb are `ERR badreq` and a close.
 
 **GET and HAS** search the namespaces in `read` order and stop at the first hit. A hit is
-sent exactly like a v1 GET: the header is flushed, then the value is copied from the pack.
-A copy that fails or comes up short closes the connection after the partial body (as v1,
-Q-PROTO-8): the client sees EOF before `<len>` bytes. A key longer than 4 096 bytes, or one
+sent exactly like a GET on the Unix socket: the header is flushed, then the value is copied
+from the pack, checked as ecd-store.md §Integrity says (a bad record is a miss before the
+header and a hang-up after it). A copy that fails or comes up short closes the connection
+after the partial body (Q-PROTO-8): the client sees EOF before `<len>` bytes. A key longer than 4 096 bytes, or one
 that would be longer than 4 096 bytes with the namespace prefix, simply misses.
 
 **PUT** is checked in this order:
@@ -275,7 +284,8 @@ that would be longer than 4 096 bytes with the namespace prefix, simply misses.
 | 6b | writing the spool file fails | none | closed |
 | — | otherwise | `OK\n` | open |
 
-Bodies of 4 MiB and more are spooled to a temp file in the shard's hot tier, as in v1, and
+Bodies of 4 MiB and more are spooled to a temp file in the shard's hot tier, as on the Unix
+socket, and
 do not count against `max_put_memory`.
 
 ### Error codes
@@ -283,24 +293,24 @@ do not count against `max_put_memory`.
 | Code | Meaning | Connection after it |
 |---|---|---|
 | `hello` | first request was not HELLO | closed |
-| `version` | HELLO asked for a version below 2 | closed |
+| `version` | HELLO asked for version 0 | closed |
 | `auth` | request before authentication | closed |
 | `denied` | AUTH token unknown | closed |
-| `denied` | GET/HAS with an empty `read`, PUT with no `write` | open |
+| `denied` | GET/HAS with an empty `read`, PUT with no `write`, a purge verb from an identity that is not an admin | open |
 | `busy` | identity connection cap (at AUTH) | closed |
 | `busy` | `max_put_memory` reached (PUT) | open |
 | `badreq` | malformed line, wrong field count, unknown or host-local verb, misplaced AUTH | closed |
 | `badkey` | PUT key too long with its namespace | open |
 | `toolarge` | PUT size above `2<<30` | closed |
-| `internal` | the store failed the PUT | open |
+| `internal` | the store failed the PUT, or a purge rule could not be written | open |
 
 A client MUST treat any `ERR` reply to GET or HAS as a miss and to PUT as a failed upload.
-A future version MAY add codes; a v2 client MUST treat an unknown code as `internal`.
+A future version MAY add codes; a client MUST treat an unknown code as `internal`.
 
 ### Field counts
 
 Dispatch is on the verb and the exact field count: `HELLO` 2, `AUTH` 2, `GET` 2, `HAS` 2,
-`PUT` 3, `PING` 1, `STATS` 1. Anything else is `ERR badreq` and a close.
+`PUT` 3, `PING` 1, `STATS` 1, `PURGE` 3, `CUTOFF` 2. Anything else is `ERR badreq` and a close.
 
 ### Limits and timeouts
 
@@ -320,21 +330,23 @@ Dispatch is on the verb and the exact field count: `HELLO` 2, `AUTH` 2, `GET` 2,
 ### STATS
 
 ```
-gets=%d hits=%d puts=%d conns=%d refused=%d tls_errors=%d busy=%d denied=%d keys=%d packs=%d bytes=%d live=%d\n
+gets=%d hits=%d puts=%d conns=%d refused=%d tls_errors=%d busy=%d denied=%d crc_errors=%d keys=%d packs=%d bytes=%d live=%d\n
 ```
 
 - `gets`, `hits`: GET requests and GET hits on network connections (HAS counts neither).
-- `puts`: PUTs that were stored (`OK`). Unlike v1 (Q-PROTO-2) failures are not counted.
+- `puts`: PUTs that were stored (`OK`). Unlike the Unix socket (Q-PROTO-2) failures are not
+  counted.
 - `conns`: network connections open now. `refused`: closed by the connection cap.
   `tls_errors`: failed or timed-out handshakes. `busy`, `denied`: `ERR busy` and
-  `ERR denied` replies sent.
+  `ERR denied` replies sent. `crc_errors`: GETs that found a bad record, summed over every
+  shard (ecd-store.md §Integrity).
 - `keys packs bytes live`: the store's figures summed over every shard.
 - Each part is read separately: the line is not a snapshot (as Q-PROTO-10).
 
 ### Wire example
 
 ```
--> HELLO 2\n                       <- OK 2\n
+-> HELLO 1\n                       <- OK 1\n
 -> AUTH s3cr3t-token-of-ci\n       <- OK ci\n
 -> PUT o/abc 3\nxyz                <- OK\n
 -> GET o/abc\n                     <- OK 3\nxyz
@@ -384,6 +396,7 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 | upstream refuses uploads | `upstream <addr>: uploads denied` |
 | upstream value cannot be stored locally | `upstream fill <key>: <error>` |
 | accept error (every listener, Unix included) | `accept: <error>; retrying in <d>` (adopted Q-DAEMON-5) |
+| the central store (R2) | the lines in §STATS and logging under §Central store |
 
 `<d>` is printed like Go's `time.Duration` (`5ms`, `10ms`, …, `1s`).
 
@@ -397,35 +410,85 @@ The daemon now stops only on SIGINT/SIGTERM.
 
 ---
 
-## R2 (draft, not implemented): v2 records and unlocked writes
+## Central store (R2, adopted 2026-12-01)
 
-- New packs in a central shard are v2 packs, named `%06d.pack2` with `%06d.hint2` hints.
-  v1 packs in the shard stay readable and are demoted and evicted as before.
-- A v2 record:
+R2 made the store fit for many concurrent clients. These changes are in
+[ecd-store.md](ecd-store.md) and apply to the local store and to every central shard alike:
 
-  | Offset | Size | Field |
-  |---|---|---|
-  | 0 | 4 | magic `EKR2` |
-  | 4 | 4 | u32 LE CRC32C of bytes 8 .. end of record |
-  | 8 | 4 | u32 LE key length (stored key, namespace included) |
-  | 12 | 4 | u32 LE value length |
-  | 16 | 8 | i64 LE write time, unix ns |
-  | 24 | 1 | u8 writer-name length `w` |
-  | 25 | w | writer identity name |
-  | 25+w | klen | stored key |
-  | … | vlen | value |
+- Each record carries a CRC32C, its write time and its writer: the identity name of the PUT in
+  a central shard, empty in the local store (ecd-store.md §Pack file format, adopted
+  Q-STORE-6). The stored key `<ns>/<key>` is the record's key.
+- A PUT writes its body without holding the shard lock; a pack with PUTs in flight is sealed by
+  the last of them and is never a victim (ecd-store.md §Put, adopted Q-STORE-16).
+- A scan skips records whose CRC does not match, and a GET checks the CRC as it streams
+  (ecd-store.md §Integrity).
 
-- PUT reserves its record's range in the active pack under the shard lock, writes the
-  bytes with the lock released, and publishes the index entry under the lock. A pack is
-  sealed only when no reservation in it is outstanding.
-- A scan of an unsealed v2 pack skips a record whose CRC fails (it was torn or never
-  finished) and continues at the next record by its lengths. A missing magic ends the scan
-  and the pack is truncated there, as in v1.
-- A GET verifies the CRC of the value before the reply header only for values below 4 MiB;
-  larger values are checked by the demoter's background scrub. A mismatch is a miss and the
-  log line `crc <ns>/<key>: mismatch in pack %06d`.
-- Admin verbs on the network, for an identity with `"admin": true`: `PURGE NS <ns>`,
-  `PURGE WRITER <name>`, `CUTOFF <unix-ns>` (entries written earlier are misses).
+What is particular to the central store is purges and the STATS and log lines below.
+
+### Purges
+
+An identity with `"admin": true` may send:
+
+| Request | Reply | Effect |
+|---|---|---|
+| `PURGE NS <ns>` | `OK <n>\n` | entries stored under `<ns>/` and written before now become misses |
+| `PURGE WRITER <name>` | `OK <n>\n` | entries written by identity `<name>` before now become misses |
+| `CUTOFF <unix-ns>` | `OK <n>\n` | entries written before `<unix-ns>` become misses |
+
+`<n>` is the number of entries the purge dropped from the indexes. Field counts: `PURGE` 3,
+`CUTOFF` 2. They are checked in this order:
+
+| # | Check | Reply | Connection |
+|---|---|---|---|
+| 1 | the identity is not an admin | `ERR denied\n` | open |
+| 2 | `PURGE` with a second field other than `NS` or `WRITER`; `<ns>` not a namespace; `<name>` not an identity name (it need not be configured); `<unix-ns>` not a number, or later than the server's clock | `ERR badreq\n` | closed |
+| 3 | the rule cannot be appended to `PURGES` | `ERR internal\n`, log `purge: <error>` | open |
+| — | otherwise | `OK <n>\n` | open |
+
+A purge is a **rule** with a time: the server's clock when the request is handled, or for
+`CUTOFF` its argument. A rule matches a record written strictly before the rule's time: for
+`NS` when the stored key starts with `<ns>/`, for `WRITER` when the record's writer is
+`<name>`, for `CUTOFF` always. A purge:
+
+1. appends the rule to `<dir>/PURGES` and fsyncs the file (and `<dir>` when the file was
+   created);
+2. makes the rule active, so a PUT that publishes from now on is not indexed if the rule
+   matches it (a PUT that reserved before the purge and publishes after it is purged);
+3. walks the index of every shard, one shard at a time under its lock, and drops every entry
+   the rule matches, lowering its pack's `live`;
+4. replies.
+
+The records stay in their packs as dead bytes, which the demoter reclaims as with any dead
+record. At startup, once every pack of a shard is loaded (the later record wins), every entry a rule
+matches is dropped, so a purged entry stays purged after a restart and an older record of the
+same key does not come back. Local caches that already hold a purged value keep it.
+
+**`PURGES`** holds one rule per line:
+
+```
+<time> ns <ns>\n
+<time> writer <name>\n
+<time> cutoff\n
+```
+
+`<time>` is decimal unix ns. At startup ecd reads the file (a missing file means no rules). A
+last line without `\n` is the remains of an append that was not acknowledged: ecd truncates
+the file before it and logs `PURGES: dropped torn last line`. Any other line that is not one
+of the three forms is fatal: ecd logs `central store <dir>: PURGES line <n>: bad rule` (lines
+counted from 1) and exits 1. Rules are never removed: the file grows by one line per purge.
+
+### STATS and logging
+
+The central STATS line has `crc_errors=%d` after `denied=%d` (§STATS). Log lines:
+
+| When | Line |
+|---|---|
+| startup, a bad PURGES line (fatal, exit 1) | `central store <dir>: PURGES line <n>: bad rule` |
+| startup, a torn last PURGES line | `PURGES: dropped torn last line` |
+| startup, records skipped for their CRC | `pack %06d: skipped <n> torn records` |
+| a deferred seal failed | `pack %06d: <error>` |
+| a GET found a bad record | `crc <stored key>: mismatch in pack %06d` |
+| a purge rule could not be written | `purge: <error>` |
 
 ## Upstream (R3a, adopted 2026-11-30)
 
@@ -487,7 +550,7 @@ one, since it would not have the key.
 
 ### Connections
 
-- A connection is TCP, then TLS 1.3 with ALPN `ekacache/2`, then `HELLO 2` (reply `OK 2`),
+- A connection is TCP, then TLS 1.3 with ALPN `ekacache/1`, then `HELLO 1` (reply `OK 1`),
   then `AUTH <token>` (reply `OK <name>`) if `token_file` is set. Any other reply, or a
   failure, is a **failure** (§Breaker).
 - Each server has a pool of at most `connections` read connections, opened when needed and
@@ -570,7 +633,7 @@ open now. Without `upstream` the line is unchanged.
 
 ec pipelines lookups: a C or C++ hit sends `GET r/… o/… d/… e/…` at once, rustc sends
 `o/` and `e/`, and `ec cache` sends 256 at a time. Read-ahead asks upstream for the misses
-of such a run in one round trip instead of one each. Protocol v2 has no batch verb: a batch
+of such a run in one round trip instead of one each. The network protocol has no batch verb: a batch
 is pipelined requests on one connection.
 
 When a local GET misses and §Local GET would ask upstream (step 3: not waiting for another
@@ -638,7 +701,7 @@ value fetched this way is held twice on that host.
 ### Q-REMOTE-1: HAS moves recency on the central server too
 
 **Current behavior**: HAS on a network connection has the same side effect as a GET hit
-(the pack's `used` and, at most once a minute, its mtime), as v1 HAS does (Q-PROTO-1).
+(the pack's `used` and, at most once a minute, its mtime), as HAS on the Unix socket does (Q-PROTO-1).
 
 **Impact**: A client that probes with HAS keeps entries alive that nobody reads.
 
@@ -647,13 +710,14 @@ value fetched this way is held twice on that host.
 ### Q-REMOTE-2: Last write wins inside a namespace
 
 **Current behavior**: Two identities that write the same namespace overwrite each other's
-entries; the newest PUT of a stored key wins (the v1 store rule). Nothing records which
-identity wrote an entry before R2.
+entries; the newest PUT of a stored key wins (the store rule; with R2's unlocked writes,
+"newest" is the record that reserved later, ecd-store.md §Put). Since R2 each record names its writer,
+and an admin can purge one writer's entries (§Purges).
 
 **Impact**: Within one namespace, every writer is trusted equally. That is the trust model
 (D2): give writers that do not trust each other different namespaces.
 
-**Recommendation**: keep as-is. R2 records the writer.
+**Recommendation**: keep as-is.
 
 ### Q-REMOTE-3: Rotating a token does not cut live connections
 
