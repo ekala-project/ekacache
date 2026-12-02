@@ -116,7 +116,13 @@ impl Central {
         let store = CentralStore::open(cfg.store.as_ref().unwrap(), &log).unwrap();
         let tcp = ekacached::daemon::listen_tcp(cfg.listen[0].address).unwrap();
         let addr = tcp.local_addr().unwrap();
-        let ctx = Arc::new(NetCtx::new(store, cfg.identities, cfg.limits, log));
+        let ctx = Arc::new(NetCtx::new(
+            store,
+            cfg.identities,
+            cfg.limits,
+            vec![tls],
+            log,
+        ));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -128,7 +134,7 @@ impl Central {
         };
         let stop = Arc::new(Notify::new());
         let (c, s) = (Arc::clone(&ctx), Arc::clone(&stop));
-        rt.spawn(async move { net::accept_loop(&listener, tls, &c, &s).await });
+        rt.spawn(async move { net::accept_loop(&listener, 0, &c, &s).await });
         Central {
             rt: Some(rt),
             addr,
@@ -603,7 +609,7 @@ fn reload_updates_and_revokes_identities() {
     );
     assert!(
         logs.contains(&format!(
-            "reload {p}: listen, store and limits need a restart"
+            "reload {p}: listen addresses, store, upstream and admin_listen need a restart"
         )),
         "{logs:?}"
     );
@@ -786,5 +792,335 @@ fn purges_persist_and_filter_records_on_load() {
     assert_eq!(
         String::from_utf8_lossy(&e),
         format!("central store {}: PURGES line 2: bad rule", d.display())
+    );
+}
+
+// ---- R4: §Operations ----
+
+fn metrics_of(srv: &Central) -> String {
+    let src = ekacached::metrics::Sources {
+        start_ms: 1_700_000_000_123,
+        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        local: None,
+        net: Some(Arc::clone(&srv.ctx)),
+    };
+    String::from_utf8(ekacached::metrics::render(&src)).unwrap()
+}
+
+fn ident_figures(srv: &Central, name: &str) -> net::IdentFigures {
+    srv.ctx
+        .figures()
+        .identities
+        .into_iter()
+        .find(|i| i.name == name)
+        .unwrap()
+}
+
+#[test]
+fn rate_limit_throttles_then_answers_busy() {
+    let srv = Central::start(
+        r#""identities": [
+            {"name": "slow", "token_sha256": "{CI}", "read": ["ci"], "write": "ci",
+             "requests_per_second": 4},
+            {"name": "tight", "token_sha256": "{RO}", "read": ["ci"], "write": "ci",
+             "requests_per_second": 2}
+        ], "limits": {"throttle_max_ms": 400}"#,
+    );
+    // 4 tokens, then a wait of 250 ms: throttled, not refused
+    let mut s = srv.session(CI);
+    let start = Instant::now();
+    for _ in 0..4 {
+        assert_eq!(s.get("o/x"), None);
+    }
+    assert!(start.elapsed() < Duration::from_millis(200));
+    assert_eq!(s.get("o/x"), None);
+    assert!(start.elapsed() >= Duration::from_millis(150));
+    // PING and STATS are free
+    s.send(b"PING\n");
+    assert_eq!(s.line(), "OK\n");
+    let f = ident_figures(&srv, "slow");
+    assert_eq!(f.requests, [5, 0, 0]);
+    assert!(f.throttled_ns > 100_000_000, "{f:?}");
+    assert_eq!(f.rate_busy, 0);
+
+    // 2 tokens, then a wait of 500 ms > 400: busy, the PUT body is skipped, and the
+    // connection stays open
+    let mut t = srv.session(RO);
+    assert_eq!(t.put("o/a", b"1"), "OK\n");
+    t.send(b"HAS o/a\n");
+    assert_eq!(t.line(), "1\n");
+    assert_eq!(t.put("o/b", b"body"), "ERR busy\n");
+    t.send(b"HAS o/a\n");
+    assert_eq!(t.line(), "ERR busy\n");
+    t.send(b"PING\n");
+    assert_eq!(t.line(), "OK\n");
+    let f = ident_figures(&srv, "tight");
+    assert_eq!(f.requests, [0, 2, 2]);
+    assert_eq!(f.rate_busy, 2);
+    assert_eq!(f.received, 5);
+    let stats = String::from_utf8_lossy(&srv.ctx.stats_line()).into_owned();
+    assert!(stats.contains(" busy=2 "), "{stats}");
+}
+
+#[test]
+fn byte_rate_debt_delays_the_next_request() {
+    let srv = Central::start(
+        r#""identities": [
+            {"name": "ci", "token_sha256": "{CI}", "read": ["ci"], "write": "ci",
+             "bytes_per_second": "1M"}
+        ], "limits": {"throttle_max_ms": 100}"#,
+    );
+    let mut s = srv.session(CI);
+    // a full bucket of 1 MiB; 2 MiB leaves a debt of a second
+    let big = vec![7u8; 2 << 20];
+    assert_eq!(s.put("o/big", &big), "OK\n");
+    s.send(b"GET o/big\n");
+    assert_eq!(s.line(), "ERR busy\n");
+    let f = ident_figures(&srv, "ci");
+    assert_eq!(f.received, 2 << 20);
+    assert_eq!(f.rate_busy, 1);
+}
+
+#[test]
+fn metrics_page_lists_central_families() {
+    let srv = Central::start(IDENTITIES);
+    let mut ci = srv.session(CI);
+    assert_eq!(ci.put("o/a", b"hello"), "OK\n");
+    assert_eq!(ci.get("o/a").unwrap(), b"hello");
+    assert_eq!(ci.get("o/missing"), None);
+    let mut pr = srv.session(PR);
+    assert_eq!(pr.put("o/b", b"x"), "OK\n");
+    let m = metrics_of(&srv);
+    for want in [
+        "# TYPE ekacache_build_info gauge\n",
+        &format!(
+            "ekacache_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+        "ekacache_start_time_seconds 1700000000.123\n",
+        "ekacache_draining 0\n",
+        "ekacache_store_keys{role=\"central\"} 2\n",
+        "ekacache_store_bytes{role=\"central\",tier=\"0\"} ",
+        "ekacache_store_budget_bytes{role=\"central\",tier=\"0\"} 1073741824\n",
+        "ekacache_store_namespace_keys{role=\"central\",namespace=\"ci\"} 1\n",
+        "ekacache_store_namespace_live_bytes{role=\"central\",namespace=\"ci\"} 5\n",
+        "ekacache_store_namespace_keys{role=\"central\",namespace=\"pr1\"} 1\n",
+        "ekacache_net_connections 2\n",
+        "ekacache_net_requests_total{identity=\"ci\",verb=\"get\"} 2\n",
+        "ekacache_net_requests_total{identity=\"ci\",verb=\"put\"} 1\n",
+        "ekacache_net_requests_total{identity=\"pr1\",verb=\"put\"} 1\n",
+        "ekacache_net_hits_total{identity=\"ci\"} 1\n",
+        "ekacache_net_hits_total{identity=\"pr1\"} 0\n",
+        "ekacache_net_received_bytes_total{identity=\"ci\"} 5\n",
+        "ekacache_net_sent_bytes_total{identity=\"ci\"} 5\n",
+        "ekacache_net_throttled_seconds_total{identity=\"ci\"} 0.000\n",
+    ] {
+        assert!(m.contains(want), "missing {want:?} in\n{m}");
+    }
+    // never-used verbs are left out; the local role is not running
+    assert!(!m.contains("verb=\"has\""), "{m}");
+    assert!(!m.contains("ekacache_local_"), "{m}");
+    // families in table order
+    let at = |s: &str| m.find(s).unwrap();
+    assert!(at("ekacache_build_info") < at("ekacache_store_keys"));
+    assert!(at("ekacache_store_keys") < at("ekacache_store_namespace_keys"));
+    assert!(at("ekacache_store_namespace_live_bytes") < at("ekacache_net_connections"));
+    assert!(at("ekacache_net_requests_total") < at("ekacache_net_hits_total"));
+}
+
+#[test]
+fn namespace_prefixes_follow_puts_and_purges() {
+    use ekacached::central::{Purge, Rule};
+    let dir = tempfile::tempdir().unwrap();
+    let (log, _) = Logger::capture();
+    let s = CentralStore::open(&central_cfg(&dir.path().join("c")), &log).unwrap();
+    put(&s, b"ci/a", b"12345", "ci");
+    put(&s, b"ci/b", b"1", "ci");
+    put(&s, b"ci/b", b"123", "ci");
+    put(&s, b"pr1/c", b"xy", "pr1");
+    // a prefix over 64 bytes
+    let long = format!("{}/d", "a".repeat(65));
+    put(&s, long.as_bytes(), b"z", "ci");
+    let find = |s: &CentralStore, p: &[u8]| {
+        s.figures()
+            .prefixes
+            .into_iter()
+            .find(|e| e.0 == p)
+            .map(|e| (e.1, e.2))
+    };
+    assert_eq!(find(&s, b"ci"), Some((2, 8)));
+    assert_eq!(find(&s, b"pr1"), Some((1, 2)));
+    assert_eq!(find(&s, b"_other"), Some((1, 1)));
+    let rule = Rule {
+        time: s.now(),
+        what: Purge::Ns("pr1".into()),
+    };
+    assert_eq!(s.purge(&rule).unwrap(), 1);
+    // listed with 0 once its entries are gone
+    assert_eq!(find(&s, b"pr1"), Some((0, 0)));
+    s.close().unwrap();
+}
+
+/// One HTTP exchange with the admin endpoint.
+fn http(addr: SocketAddr, req: &[u8]) -> String {
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(PATIENCE)).unwrap();
+    c.write_all(req).unwrap();
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn admin_endpoint_replies() {
+    let srv = Central::start(IDENTITIES);
+    let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let src = Arc::new(ekacached::metrics::Sources {
+        start_ms: 0,
+        draining: Arc::clone(&draining),
+        local: None,
+        net: Some(Arc::clone(&srv.ctx)),
+    });
+    let rt = srv.rt.as_ref().unwrap();
+    let listener = {
+        let _g = rt.enter();
+        let tcp = ekacached::daemon::listen_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        tokio::net::TcpListener::from_std(tcp).unwrap()
+    };
+    let addr = listener.local_addr().unwrap();
+    let (log, _) = Logger::capture();
+    rt.spawn(ekacached::admin::serve(listener, src, log));
+
+    let text = |code: &str, body: &str| {
+        format!(
+            "HTTP/1.1 {code}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    assert_eq!(
+        http(addr, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"),
+        text("200 OK", "ok\n")
+    );
+    assert_eq!(
+        http(addr, b"GET /readyz?probe=1 HTTP/1.0\n\n"),
+        text("200 OK", "ready\n")
+    );
+    assert_eq!(
+        http(addr, b"GET /nope HTTP/1.1\r\n\r\n"),
+        text("404 Not Found", "not found\n")
+    );
+    assert_eq!(
+        http(addr, b"GET  / HTTP/1.1\r\n\r\n"),
+        text("400 Bad Request", "bad request\n")
+    );
+    let mut long = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    long.extend(std::iter::repeat_n(b'a', 9000));
+    assert_eq!(http(addr, &long), text("400 Bad Request", "bad request\n"));
+    assert_eq!(
+        http(addr, b"POST /metrics HTTP/1.1\r\n\r\n"),
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\nAllow: GET, HEAD\r\n\r\nmethod not allowed\n"
+    );
+    let head = http(addr, b"HEAD /healthz HTTP/1.1\r\n\r\n");
+    assert_eq!(head, text("200 OK", "ok\n").replace("ok\n", ""));
+    let m = http(addr, b"GET /metrics HTTP/1.1\r\n\r\n");
+    assert!(
+        m.starts_with(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+        ),
+        "{m}"
+    );
+    assert!(m.contains("\r\n\r\n# HELP ekacache_build_info "), "{m}");
+    draining.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        http(addr, b"GET /readyz HTTP/1.1\r\n\r\n"),
+        text("503 Service Unavailable", "draining\n")
+    );
+    // a connection that sends nothing is closed with no reply (after 5 s; not waited for here)
+}
+
+#[test]
+fn drain_closes_idle_and_finishes_buffered_requests() {
+    let srv = Central::start(
+        r#""identities": [
+            {"name": "ci", "token_sha256": "{CI}", "read": ["ci"], "write": "ci",
+             "requests_per_second": 2},
+            {"name": "ro", "token_sha256": "{RO}", "read": ["ci"]}
+        ], "limits": {"throttle_max_ms": 2000}"#,
+    );
+    let mut idle = srv.session(RO);
+    let mut hello = srv.connect();
+    hello.send(b"HELLO 1\n");
+    assert_eq!(hello.line(), "OK 1\n");
+    // three pipelined GETs: two run at once, the third waits ~500 ms for a token; the drain
+    // starts meanwhile, and all three lines were already received
+    let mut busy = srv.session(CI);
+    busy.send(b"GET o/1\nGET o/2\nGET o/3\n");
+    assert_eq!(busy.line(), "MISS\n");
+    srv.ctx.start_drain();
+    assert!(srv.ctx.draining());
+    assert!(idle.closed());
+    assert!(hello.closed());
+    assert_eq!(busy.line(), "MISS\n");
+    assert_eq!(busy.line(), "MISS\n");
+    assert!(busy.closed());
+    let start = Instant::now();
+    while srv.ctx.conns() != 0 {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn reload_swaps_tls_files_and_limits() {
+    let srv = Central::start(IDENTITIES);
+    let path = srv.dir.path().join("ekacache.json");
+    let pathb = path.as_os_str().as_encoded_bytes().to_vec();
+    let running = Config::load(&pathb).unwrap();
+    let json = std::fs::read_to_string(&path).unwrap();
+    let peer = |c: &Client| c.s.conn.peer_certificates().unwrap()[0].to_vec();
+    let old = peer(&srv.connect());
+
+    // a broken certificate: nothing changes, not even the limits
+    let cert = srv.dir.path().join("cert.pem");
+    let good = std::fs::read(&cert).unwrap();
+    std::fs::write(&cert, b"junk").unwrap();
+    let limited = json.replacen(
+        "\"identities\"",
+        "\"limits\": {\"max_connections\": 7, \"throttle_max_ms\": 5}, \"identities\"",
+        1,
+    );
+    std::fs::write(&path, &limited).unwrap();
+    ekacached::daemon::reload(&srv.ctx, &running, &pathb);
+    let p = path.display();
+    let c = cert.display();
+    let logs = srv.logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with(&format!("reload {p}: tls cert {c}: "))),
+        "{logs:?}"
+    );
+    assert_eq!(srv.ctx.limits().max_connections, 1024);
+    std::fs::write(&cert, &good).unwrap();
+
+    // a rotated certificate under the same name, and new limits
+    let leaf = srv
+        .pki
+        .leaf("localhost", ExtendedKeyUsagePurpose::ServerAuth);
+    std::fs::write(&cert, leaf.cert.pem()).unwrap();
+    std::fs::write(srv.dir.path().join("key.pem"), leaf.key.serialize_pem()).unwrap();
+    ekacached::daemon::reload(&srv.ctx, &running, &pathb);
+    assert_eq!(srv.ctx.limits().max_connections, 7);
+    assert_eq!(srv.ctx.limits().throttle_max, Duration::from_millis(5));
+    let new = peer(&srv.connect());
+    assert_ne!(old, new);
+    assert_eq!(new, leaf.cert.der().to_vec());
+    let logs = srv.logs();
+    assert!(
+        logs.contains(&format!("reload {p}: 3 identities")),
+        "{logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|l| l.contains("need a restart")),
+        "{logs:?}"
     );
 }

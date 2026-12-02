@@ -15,7 +15,9 @@
 //! Adopted 2026-11-30 (`ecd-remote.md` §Command line and environment, §Signals): with
 //! `EKACACHED_CONFIG`, the network listeners and the central store start next to the socket (or
 //! instead of it, with no argument), and SIGHUP reloads the identities. Q-DAEMON-5: accept
-//! errors are retried, in the accept loops.
+//! errors are retried, in the accept loops. Adopted 2026-12-02 (`ecd-remote.md` §Operations,
+//! §Reload): the admin endpoint is bound last, SIGINT/SIGTERM with a config drain first, and
+//! SIGHUP also reloads TLS files and limits.
 //!
 //! SIGQUIT keeps the Rust default (terminate with a core), where Go dumps goroutines and exits 2.
 
@@ -24,6 +26,8 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
@@ -35,6 +39,7 @@ use crate::gofs;
 use crate::gopath;
 use crate::identity::Identities;
 use crate::log::Logger;
+use crate::metrics::Sources;
 use crate::net::{self, NetCtx};
 use crate::peer::Auth;
 use crate::server::{self, Ctx};
@@ -322,6 +327,9 @@ pub fn main() -> ! {
         std::process::exit(2);
     }
     let log = Logger::stderr();
+    let start_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     // TLS material is part of the config: a bad file is a config error (exit 2)
     let tls: Vec<_> = config
         .iter()
@@ -348,6 +356,8 @@ pub fn main() -> ! {
         .first()
         .map(|a| open_local(a.as_bytes(), &log, upstream));
 
+    let admin_addr = config.as_ref().and_then(|c| c.admin_listen);
+    let limits = config.as_ref().map(|c| c.limits).unwrap_or_default();
     let network = config.filter(|c| !c.listen.is_empty()).map(|c| {
         // `listen needs a store` was checked with the config
         let Some(store_cfg) = c.store.clone() else {
@@ -366,9 +376,8 @@ pub fn main() -> ! {
         let listeners: Vec<_> = c
             .listen
             .iter()
-            .zip(tls)
-            .map(|(l, t)| match listen_tcp(l.address) {
-                Ok(tcp) => (tcp, t),
+            .map(|l| match listen_tcp(l.address) {
+                Ok(tcp) => tcp,
                 Err(e) => fatal(&log, &e.text()),
             })
             .collect();
@@ -376,6 +385,7 @@ pub fn main() -> ! {
             store,
             c.identities.clone(),
             c.limits,
+            tls,
             log.clone(),
         ));
         Network {
@@ -385,6 +395,23 @@ pub fn main() -> ! {
             path: config_path.clone().unwrap_or_default(),
         }
     });
+
+    // §Admin endpoint: bound after the stores opened and the other listeners are bound
+    let admin = admin_addr.map(|a| match listen_tcp(a) {
+        Ok(l) => l,
+        Err(e) => fatal(&log, &e.text()),
+    });
+    let ops = Ops {
+        drain_timeout: limits.drain_timeout,
+        has_config: config_path.is_some(),
+        admin,
+        sources: Arc::new(Sources {
+            start_ms,
+            draining: Arc::new(AtomicBool::new(false)),
+            local: local.as_ref().map(|l| Arc::clone(&l.ctx)),
+            net: network.as_ref().map(|n| Arc::clone(&n.ctx)),
+        }),
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -396,9 +423,10 @@ pub fn main() -> ! {
     };
     let local_ctx = local.as_ref().map(|l| Arc::clone(&l.ctx));
     let net_ctx = network.as_ref().map(|n| Arc::clone(&n.ctx));
-    runtime.block_on(serve(local, network, &log));
-    // the accept loops ended: seal and exit, without waiting for open connections (they keep
-    // running on the runtime's threads until the process exits, as goroutines do)
+    runtime.block_on(serve(local, network, ops, &log));
+    // the accept loops ended (and the drain, with a config): seal and exit, without waiting for
+    // open connections (they keep running on the runtime's threads until the process exits, as
+    // goroutines do)
     if let Some(ctx) = local_ctx
         && let Err(e) = ctx.store.close()
     {
@@ -437,7 +465,7 @@ struct Local {
 
 /// The central role: bound listeners and the shared state.
 struct Network {
-    listeners: Vec<(std::net::TcpListener, Arc<rustls::ServerConfig>)>,
+    listeners: Vec<std::net::TcpListener>,
     ctx: Arc<NetCtx>,
     config: Config,
     path: Vec<u8>,
@@ -507,6 +535,15 @@ fn open_local(sock: &[u8], log: &Logger, upstream: Option<Arc<Upstream>>) -> Loc
     }
 }
 
+/// `ecd-remote.md` §Operations: the admin endpoint and the drain.
+struct Ops {
+    drain_timeout: Duration,
+    /// `EKACACHED_CONFIG` is set: SIGINT/SIGTERM drain first
+    has_config: bool,
+    admin: Option<std::net::TcpListener>,
+    sources: Arc<Sources>,
+}
+
 /// Bind a network listener: `listen tcp <addr>: bind: <errno>` on failure.
 pub fn listen_tcp(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, GoErr> {
     let op = |e: &std::io::Error| GoErr::Op {
@@ -527,8 +564,9 @@ pub fn listen_tcp(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, G
     Ok(l)
 }
 
-/// Steps 11 to 13 for every role, until the first SIGINT/SIGTERM.
-async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
+/// Steps 11 to 13 for every role, until the first SIGINT/SIGTERM, then (with a config) the
+/// drain of `ecd-remote.md` §Drain.
+async fn serve(local: Option<Local>, network: Option<Network>, ops: Ops, log: &Logger) {
     // 11. SIGINT/SIGTERM: the first one closes the listeners (and unlinks the socket, as Go's
     // UnixListener.Close does for a path it created); later ones are caught and ignored
     let (mut int, mut term) = match (
@@ -542,10 +580,28 @@ async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
     let stops: Vec<Arc<Notify>> = (0..nloops).map(|_| Arc::new(Notify::new())).collect();
     let stoppers = stops.clone();
     let path = local.as_ref().map(|l| l.sock.clone());
+    let upstream = local.as_ref().and_then(|l| l.ctx.upstream.clone());
+    let net_ctx = network.as_ref().map(|n| Arc::clone(&n.ctx));
+    let signalled = Arc::new(Notify::new());
+    let on_signal = Arc::clone(&signalled);
+    let (drain_log, sources, has_config) = (log.clone(), Arc::clone(&ops.sources), ops.has_config);
+    let drain_ctx = net_ctx.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = int.recv() => {}
             _ = term.recv() => {}
+        }
+        if has_config {
+            // §Drain step 1
+            let d = drain_ctx
+                .as_ref()
+                .map_or(ops.drain_timeout, |c| c.limits().drain_timeout);
+            drain_log
+                .log(format!("draining for up to {}", crate::backoff::go_duration(d)).as_bytes());
+            sources.draining.store(true, Ordering::SeqCst);
+            if let Some(c) = &drain_ctx {
+                c.start_drain();
+            }
         }
         // Go's `UnixListener.close` skips a name starting with `@` on every OS, so on macOS,
         // where `@x` is an ordinary file, it stays until the next startup removes it
@@ -559,6 +615,7 @@ async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
         for s in &stoppers {
             s.notify_one();
         }
+        on_signal.notify_one();
         // keep the handlers installed: later signals are swallowed (Q-DAEMON-6)
         let _keep = (int, term);
         std::future::pending::<()>().await;
@@ -582,7 +639,7 @@ async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
         loops.spawn(async move { server::accept_loop(&listener, &l.ctx, &stop).await });
     }
     if let Some(n) = network {
-        for (tcp, tls) in n.listeners {
+        for (i, tcp) in n.listeners.into_iter().enumerate() {
             let listener = match tokio::net::TcpListener::from_std(tcp) {
                 Ok(x) => x,
                 Err(e) => fatal(log, e.to_string().as_bytes()),
@@ -601,12 +658,67 @@ async fn serve(local: Option<Local>, network: Option<Network>, log: &Logger) {
             );
             let stop = stops.next().unwrap_or_default();
             let ctx = Arc::clone(&n.ctx);
-            loops.spawn(async move { net::accept_loop(&listener, tls, &ctx, &stop).await });
+            loops.spawn(async move { net::accept_loop(&listener, i, &ctx, &stop).await });
         }
         tokio::spawn(reload_on_hup(n.ctx, n.config, n.path));
     }
+    if let Some(tcp) = ops.admin {
+        let listener = match tokio::net::TcpListener::from_std(tcp) {
+            Ok(x) => x,
+            Err(e) => fatal(log, e.to_string().as_bytes()),
+        };
+        let addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        log.log(format!("admin listening on http {addr}").as_bytes());
+        tokio::spawn(crate::admin::serve(
+            listener,
+            Arc::clone(&ops.sources),
+            log.clone(),
+        ));
+    }
     // 13.
     while loops.join_next().await.is_some() {}
+    if !ops.has_config {
+        return;
+    }
+    // the loops also end on their own if there were none; wait for the signal itself
+    signalled.notified().await;
+    drain(
+        net_ctx.as_deref(),
+        upstream.as_deref(),
+        ops.drain_timeout,
+        log,
+    )
+    .await;
+}
+
+/// §Drain step 5: until no network connection is open and no upload is queued or in flight, or
+/// until the drain timeout.
+async fn drain(
+    net: Option<&NetCtx>,
+    upstream: Option<&Upstream>,
+    default_timeout: Duration,
+    log: &Logger,
+) {
+    let timeout = net.map_or(default_timeout, |c| c.limits().drain_timeout);
+    let end = tokio::time::Instant::now() + timeout;
+    loop {
+        let conns = net.map_or(0, NetCtx::conns);
+        let uploads = upstream.map_or(0, Upstream::pending);
+        if conns == 0 && uploads == 0 {
+            log.log(b"drained");
+            return;
+        }
+        if tokio::time::Instant::now() >= end {
+            log.log(
+                format!("drain timed out: {conns} connections, {uploads} uploads left").as_bytes(),
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// §Reload: SIGHUP reads the config again and swaps in its identities. Installed only with
@@ -620,7 +732,7 @@ async fn reload_on_hup(ctx: Arc<NetCtx>, running: Config, path: Vec<u8>) {
     }
 }
 
-/// One reload; the log lines of `ecd-remote.md` §Reload.
+/// One reload; the steps and log lines of `ecd-remote.md` §Reload.
 pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
     let prefix = |msg: &[u8]| {
         let mut line = b"reload ".to_vec();
@@ -629,6 +741,7 @@ pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
         line.extend_from_slice(msg);
         line
     };
+    // 1.
     let new = match Config::load(path) {
         Ok(c) => c,
         Err(msg) => {
@@ -636,15 +749,41 @@ pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
             return;
         }
     };
+    // 2. the same addresses in the same order: every listener's TLS files again
+    let addrs = |c: &Config| c.listen.iter().map(|l| l.address).collect::<Vec<_>>();
+    let same_addrs = addrs(&new) == addrs(running);
+    let tls = if same_addrs {
+        let built: Result<Vec<_>, String> = new
+            .listen
+            .iter()
+            .map(|l| net::tls::server_config(&l.tls))
+            .collect();
+        match built {
+            Ok(t) => Some(t),
+            Err(msg) => {
+                ctx.log.log(&prefix(msg.as_bytes()));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // 3.
     let n = new.identities.len();
-    let restart = new.listen != running.listen
-        || new.store != running.store
-        || new.limits != running.limits
-        || new.upstream != running.upstream;
     ctx.set_identities(new.identities);
+    ctx.set_limits(new.limits);
+    if let Some(t) = tls {
+        ctx.set_tls(t);
+    }
     ctx.log.log(&prefix(format!("{n} identities").as_bytes()));
-    if restart {
-        ctx.log
-            .log(&prefix(b"listen, store and limits need a restart"));
+    // 4.
+    if !same_addrs
+        || new.store != running.store
+        || new.upstream != running.upstream
+        || new.admin_listen != running.admin_listen
+    {
+        ctx.log.log(&prefix(
+            b"listen addresses, store, upstream and admin_listen need a restart",
+        ));
     }
 }

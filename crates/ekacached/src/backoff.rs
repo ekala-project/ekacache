@@ -34,14 +34,30 @@ impl Backoff {
     }
 }
 
-/// `time.Duration.String()` for the whole milliseconds and seconds the backoff produces:
-/// `5ms`, `640ms`, `1s`.
+/// `time.Duration.String()` for whole milliseconds: `5ms`, `640ms`, `1s`, `1.5s`, `1m30s`,
+/// `2h0m0s`.
 pub fn go_duration(d: Duration) -> String {
     let ms = d.as_millis();
+    if ms == 0 {
+        return "0s".to_owned();
+    }
     if ms < 1000 {
-        format!("{ms}ms")
+        return format!("{ms}ms");
+    }
+    let (h, m) = (ms / 3_600_000, ms / 60_000 % 60);
+    let frac = format!("{:03}", ms % 1000);
+    let frac = frac.trim_end_matches('0');
+    let sec = if frac.is_empty() {
+        format!("{}", ms / 1000 % 60)
     } else {
-        format!("{}s", d.as_secs_f64())
+        format!("{}.{frac}", ms / 1000 % 60)
+    };
+    if h > 0 {
+        format!("{h}h{m}m{sec}s")
+    } else if m > 0 {
+        format!("{m}m{sec}s")
+    } else {
+        format!("{sec}s")
     }
 }
 
@@ -69,5 +85,16 @@ mod tests {
         );
         b.reset();
         assert_eq!(b.failed(), FIRST);
+    }
+
+    #[test]
+    fn durations_print_as_go() {
+        let ms = |n| go_duration(Duration::from_millis(n));
+        assert_eq!(ms(0), "0s");
+        assert_eq!(ms(10_000), "10s");
+        assert_eq!(ms(1_500), "1.5s");
+        assert_eq!(ms(60_000), "1m0s");
+        assert_eq!(ms(90_500), "1m30.5s");
+        assert_eq!(ms(7_200_000), "2h0m0s");
     }
 }

@@ -1,6 +1,7 @@
 //! Network listeners: TCP + TLS, the network protocol, identities and namespaces, limits
 //! (`behaviors/ecd-remote.md` §Network protocol, §Connection opening, §Requests, §Error codes,
-//! §Limits and timeouts, §STATS, §Reload, §Accept errors; `implementation/14-ecd-remote.md`).
+//! §Limits and timeouts, §STATS, §Reload, §Accept errors, §Rate limits, §Drain, and the
+//! central families of §Metrics; `implementation/14-ecd-remote.md`).
 //!
 //! One task per connection, as on the Unix socket, with the same buffers ([`LineReader`],
 //! [`GoBufWriter`]) over a TLS stream. Under TLS sits [`timed::Timed`], so every read and write
@@ -8,12 +9,17 @@
 //! the idle timeout while waiting for a request and the I/O timeout inside one. Errors the
 //! stream survives get `ERR <code>` and the connection stays open; the others get `ERR <code>`
 //! and a close. Timeouts close silently.
+//!
+//! Limits and TLS configurations sit behind locks so a reload can swap them; each connection
+//! reads them when it uses them. Per-identity counters and token buckets live in
+//! [`IdentState`], kept for the life of the process. The drain is a watch flag that every wait
+//! for a request line also waits on.
 
 pub mod proto;
 pub mod timed;
 pub mod tls;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -22,8 +28,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use rustls::ServerConfig;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Duration, Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -40,12 +46,171 @@ use timed::{ReadTimeout, Timed};
 
 const MAX_HELLO: u64 = (1 << 31) - 1;
 
+/// GET, HAS and PUT, the verbs that are rate limited and counted per identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Get = 0,
+    Has = 1,
+    Put = 2,
+}
+
+/// The `verb` label values, by [`Verb`].
+pub const VERB_NAMES: [&str; 3] = ["get", "has", "put"];
+
+/// An identity's token buckets (§Rate limits), at the rates they were filled for.
+#[derive(Debug)]
+struct Buckets {
+    rps: u32,
+    bps: i64,
+    req: f64,
+    bytes: f64,
+    at: Instant,
+}
+
+// rates and byte counts far below 2^52: the float conversions are exact enough
+#[allow(clippy::cast_precision_loss)]
+impl Buckets {
+    fn full(rps: u32, bps: i64, now: Instant) -> Buckets {
+        Buckets {
+            rps,
+            bps,
+            req: f64::from(rps),
+            bytes: bps as f64,
+            at: now,
+        }
+    }
+
+    /// Refill up to one second's worth; new rates start full.
+    fn refill(&mut self, rps: u32, bps: i64, now: Instant) {
+        if rps != self.rps || bps != self.bps {
+            *self = Buckets::full(rps, bps, now);
+            return;
+        }
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.req = (self.req + dt * f64::from(rps)).min(f64::from(rps));
+        self.bytes = (self.bytes + dt * bps as f64).min(bps as f64);
+    }
+
+    /// The wait until a request may run: a request token and no byte debt.
+    fn wait(&self) -> Duration {
+        let req = if self.rps == 0 || self.req >= 1.0 {
+            0.0
+        } else {
+            (1.0 - self.req) / f64::from(self.rps)
+        };
+        let bytes = if self.bps == 0 || self.bytes >= 0.0 {
+            0.0
+        } else {
+            -self.bytes / self.bps as f64
+        };
+        Duration::from_secs_f64(req.max(bytes))
+    }
+}
+
+/// An identity's counters for §Metrics and its rate limit state; kept from its first
+/// authentication until the process exits, through reloads.
+#[derive(Debug)]
+pub struct IdentState {
+    requests: [AtomicI64; 3],
+    hits: AtomicI64,
+    received: AtomicI64,
+    sent: AtomicI64,
+    rate_busy: AtomicI64,
+    throttled_ns: AtomicI64,
+    buckets: Mutex<Option<Buckets>>,
+}
+
+/// A copy of an identity's counters.
+#[derive(Debug, Clone, Default)]
+pub struct IdentFigures {
+    pub name: String,
+    /// GET, HAS, PUT
+    pub requests: [i64; 3],
+    pub hits: i64,
+    pub received: i64,
+    pub sent: i64,
+    pub rate_busy: i64,
+    pub throttled_ns: i64,
+}
+
+impl IdentState {
+    fn new() -> IdentState {
+        IdentState {
+            requests: Default::default(),
+            hits: AtomicI64::new(0),
+            received: AtomicI64::new(0),
+            sent: AtomicI64::new(0),
+            rate_busy: AtomicI64::new(0),
+            throttled_ns: AtomicI64::new(0),
+            buckets: Mutex::new(None),
+        }
+    }
+
+    /// §Rate limits: `Some(wait)` with the request token taken, or `None` (busy, nothing
+    /// taken) if the wait is over `max`.
+    fn admit(&self, rps: u32, bps: i64, max: Duration) -> Option<Duration> {
+        if rps == 0 && bps == 0 {
+            return Some(Duration::ZERO);
+        }
+        let now = Instant::now();
+        let mut g = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = g.get_or_insert_with(|| Buckets::full(rps, bps, now));
+        b.refill(rps, bps, now);
+        let wait = b.wait();
+        if wait > max {
+            return None;
+        }
+        if rps > 0 {
+            b.req -= 1.0;
+        }
+        Some(wait)
+    }
+
+    /// Take `n` value bytes from the byte bucket, into debt if need be.
+    #[allow(clippy::cast_precision_loss)]
+    fn charge(&self, rps: u32, bps: i64, n: i64) {
+        if bps == 0 || n == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = g.get_or_insert_with(|| Buckets::full(rps, bps, now));
+        b.refill(rps, bps, now);
+        b.bytes -= n as f64;
+    }
+}
+
+/// The figures of §Metrics' central role, each read separately.
+#[derive(Debug, Clone, Default)]
+pub struct NetFigures {
+    pub conns: i64,
+    pub refused: i64,
+    pub tls_errors: i64,
+    pub denied: i64,
+    pub busy: i64,
+    pub put_mem: i64,
+    /// sorted by name
+    pub identities: Vec<IdentFigures>,
+}
+
+/// Until the drain starts (§Drain).
+pub async fn drained(rx: &mut watch::Receiver<bool>) {
+    // the guard `wait_for` returns is not `Send`; drop it here
+    let _ = rx.wait_for(|d| *d).await.map(|_| ());
+}
+
 /// Everything the network connections share.
 pub struct NetCtx {
     pub store: CentralStore,
     pub log: Logger,
-    pub limits: Limits,
+    limits: RwLock<Limits>,
+    /// per listener, in `listen` order
+    tls: RwLock<Vec<Arc<ServerConfig>>>,
     identities: RwLock<Arc<Vec<Identity>>>,
+    /// per identity name, from its first authentication (§Metrics, §Rate limits)
+    states: Mutex<BTreeMap<String, Arc<IdentState>>>,
+    drain: watch::Sender<bool>,
     /// bumped by every reload, so connections know to look their identity up again
     generation: AtomicU64,
     /// authenticated connections per identity name
@@ -67,13 +232,17 @@ impl NetCtx {
         store: CentralStore,
         identities: Vec<Identity>,
         limits: Limits,
+        tls: Vec<Arc<ServerConfig>>,
         log: Logger,
     ) -> NetCtx {
         NetCtx {
             store,
             log,
-            limits,
+            limits: RwLock::new(limits),
+            tls: RwLock::new(tls),
             identities: RwLock::new(Arc::new(identities)),
+            states: Mutex::new(BTreeMap::new()),
+            drain: watch::Sender::new(false),
             generation: AtomicU64::new(0),
             per_identity: Mutex::new(HashMap::new()),
             put_mem: AtomicI64::new(0),
@@ -96,6 +265,75 @@ impl NetCtx {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(ids);
         self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The limits now (§Reload: swapped by [`NetCtx::set_limits`]).
+    pub fn limits(&self) -> Limits {
+        *self.limits.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_limits(&self, l: Limits) {
+        *self.limits.write().unwrap_or_else(PoisonError::into_inner) = l;
+    }
+
+    /// The TLS configuration of listener `i` for the next handshake.
+    fn tls(&self, i: usize) -> Option<Arc<ServerConfig>> {
+        self.tls
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(i)
+            .cloned()
+    }
+
+    /// §Reload step 3: one configuration per listener, in `listen` order.
+    pub fn set_tls(&self, tls: Vec<Arc<ServerConfig>>) {
+        *self.tls.write().unwrap_or_else(PoisonError::into_inner) = tls;
+    }
+
+    /// §Drain step 3: close unauthenticated connections now, the others at their next wait.
+    pub fn start_drain(&self) {
+        self.drain.send_replace(true);
+    }
+
+    pub fn draining(&self) -> bool {
+        *self.drain.borrow()
+    }
+
+    fn state(&self, name: &str) -> Arc<IdentState> {
+        let mut m = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            m.entry(name.to_owned())
+                .or_insert_with(|| Arc::new(IdentState::new())),
+        )
+    }
+
+    /// §Metrics, the central role.
+    pub fn figures(&self) -> NetFigures {
+        let l = |a: &AtomicI64| a.load(Ordering::Relaxed);
+        let identities = self
+            .states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(name, s)| IdentFigures {
+                name: name.clone(),
+                requests: [l(&s.requests[0]), l(&s.requests[1]), l(&s.requests[2])],
+                hits: l(&s.hits),
+                received: l(&s.received),
+                sent: l(&s.sent),
+                rate_busy: l(&s.rate_busy),
+                throttled_ns: l(&s.throttled_ns),
+            })
+            .collect();
+        NetFigures {
+            conns: self.conns() as i64,
+            refused: l(&self.refused),
+            tls_errors: l(&self.tls_errors),
+            denied: l(&self.denied),
+            busy: l(&self.busy),
+            put_mem: self.put_mem.load(Ordering::SeqCst),
+            identities,
+        }
     }
 
     pub fn identities(&self) -> Arc<Vec<Identity>> {
@@ -172,15 +410,11 @@ impl Drop for MemReservation {
     }
 }
 
-/// Accept until `stop` is notified. Over `max_connections`, a connection is closed at once,
-/// before TLS (Q-REMOTE-5). Accept errors are logged and retried (adopted Q-DAEMON-5).
-pub async fn accept_loop(
-    listener: &TcpListener,
-    tls: Arc<ServerConfig>,
-    ctx: &Arc<NetCtx>,
-    stop: &Notify,
-) {
-    let acceptor = TlsAcceptor::from(tls);
+/// Accept for listener `index` (its place in `listen`) until `stop` is notified. Over
+/// `max_connections`, a connection is closed at once, before TLS (Q-REMOTE-5). Accept errors
+/// are logged and retried (adopted Q-DAEMON-5). Each handshake uses the listener's TLS
+/// configuration as it is at the accept (§Reload).
+pub async fn accept_loop(listener: &TcpListener, index: usize, ctx: &Arc<NetCtx>, stop: &Notify) {
     let mut backoff = Backoff::new();
     loop {
         let res = tokio::select! {
@@ -191,14 +425,18 @@ pub async fn accept_loop(
         match res {
             Ok((tcp, peer)) => {
                 backoff.reset();
-                if ctx.conns.load(Ordering::SeqCst) >= ctx.limits.max_connections as usize {
+                if ctx.conns.load(Ordering::SeqCst) >= ctx.limits().max_connections as usize {
                     ctx.refused.fetch_add(1, Ordering::Relaxed);
                     drop(tcp);
                     continue;
                 }
+                let Some(tls) = ctx.tls(index) else {
+                    drop(tcp);
+                    continue;
+                };
                 ctx.conns.fetch_add(1, Ordering::SeqCst);
                 let count = ConnCount(Arc::clone(ctx));
-                tokio::spawn(serve_conn(tcp, peer, acceptor.clone(), count));
+                tokio::spawn(serve_conn(tcp, peer, TlsAcceptor::from(tls), count));
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::EINTR)) => {}
             Err(e) => {
@@ -216,7 +454,7 @@ pub async fn accept_loop(
 }
 
 /// `accept tcp <addr>: accept4: <errno>`, as Go prints a failed TCP accept.
-fn accept_error(listener: &TcpListener, e: &io::Error) -> GoErr {
+pub(crate) fn accept_error(listener: &TcpListener, e: &io::Error) -> GoErr {
     #[cfg(target_os = "linux")]
     let name = "accept4";
     #[cfg(target_vendor = "apple")]
@@ -255,14 +493,24 @@ impl From<LineError> for Close {
 
 async fn serve_conn(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, count: ConnCount) {
     let ctx = Arc::clone(&count.0);
-    let limits = ctx.limits;
+    let limits = ctx.limits();
     let _ = tcp.set_nodelay(true);
     let deadline = Instant::now() + limits.handshake_timeout;
     let rto = ReadTimeout::new(limits.handshake_timeout);
     let timed = Timed::new(tcp, rto.clone(), limits.io_timeout);
-    let Ok(Ok(stream)) = timeout_at(deadline, acceptor.accept(timed)).await else {
-        ctx.tls_errors.fetch_add(1, Ordering::Relaxed);
-        return;
+    let mut drain = ctx.drain.subscribe();
+    // §Drain step 3: a connection still in its handshake is not authenticated
+    let res = tokio::select! {
+        r = timeout_at(deadline, acceptor.accept(timed)) => Some(r),
+        () = drained(&mut drain) => None,
+    };
+    let stream = match res {
+        Some(Ok(Ok(s))) => s,
+        Some(_) => {
+            ctx.tls_errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        None => return,
     };
     let cert_ident = stream
         .get_ref()
@@ -281,6 +529,9 @@ async fn serve_conn(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, cou
         ident: None,
         generation: 0,
         slot: None,
+        state: None,
+        drain,
+        io_bytes: 0,
     };
     let Close = conn.run(cert_ident).await;
     // a clean TLS close (close_notify), so the client reads an `ERR` line and then EOF
@@ -303,6 +554,11 @@ struct Conn {
     /// the reload generation `ident` was looked up in
     generation: u64,
     slot: Option<IdentSlot>,
+    /// the identity's counters and buckets
+    state: Option<Arc<IdentState>>,
+    drain: watch::Receiver<bool>,
+    /// value bytes the current request sent (GET) or read (PUT), for the byte bucket
+    io_bytes: i64,
 }
 
 impl Conn {
@@ -356,10 +612,7 @@ impl Conn {
 
     /// §Connection opening, steps 1 and 2: HELLO, then the certificate identity, if any.
     async fn open(&mut self, cert_ident: Option<Identity>) -> Result<(), Close> {
-        let read = timeout_at(self.deadline, self.rd.read_line())
-            .await
-            .map_err(|_| Close)?
-            .map(<[u8]>::to_vec);
+        let read = self.read_unauthenticated().await?;
         let line = self.line_or_badreq(read).await?;
         match proto::parse(&line) {
             Some(Req::Hello(Num::Ok(n))) if (proto::VERSION..=MAX_HELLO).contains(&n) => {
@@ -402,28 +655,68 @@ impl Conn {
             name: i.name.clone(),
         });
         self.generation = self.ctx.generation.load(Ordering::SeqCst);
+        self.state = Some(self.ctx.state(&i.name));
         self.ident = Some(i);
         Ok(())
+    }
+
+    /// A request line before authentication: within the handshake deadline, and cut by the
+    /// drain (§Drain step 3).
+    async fn read_unauthenticated(&mut self) -> Result<Result<Vec<u8>, LineError>, Close> {
+        if *self.drain.borrow() {
+            return Err(Close);
+        }
+        let Conn {
+            rd,
+            drain,
+            deadline,
+            ..
+        } = self;
+        tokio::select! {
+            r = timeout_at(*deadline, rd.read_line()) => {
+                Ok(r.map_err(|_| Close)?.map(<[u8]>::to_vec))
+            }
+            () = drained(drain) => Err(Close),
+        }
+    }
+
+    /// The next request line of an authenticated connection. During the drain, a line already
+    /// complete in the buffer is still served; where the connection would wait, it closes
+    /// (§Drain step 3).
+    async fn read_authenticated(&mut self) -> Result<Result<Vec<u8>, LineError>, Close> {
+        let limits = self.ctx.limits();
+        self.rto.set(if self.rd.buffered() == 0 {
+            limits.idle_timeout
+        } else {
+            limits.io_timeout
+        });
+        if *self.drain.borrow() {
+            if self.rd.peek_lines(1).next().is_none() {
+                return Err(Close);
+            }
+            return Ok(self.rd.read_line().await.map(<[u8]>::to_vec));
+        }
+        let Conn { rd, drain, .. } = self;
+        tokio::select! {
+            r = rd.read_line() => Ok(r.map(<[u8]>::to_vec)),
+            () = drained(drain) => {
+                if rd.peek_lines(1).next().is_none() {
+                    return Err(Close);
+                }
+                Ok(rd.read_line().await.map(<[u8]>::to_vec))
+            }
+        }
     }
 
     /// One request: read, dispatch, reply, flush.
     async fn request(&mut self, second: bool) -> Result<(), Close> {
         let read = if self.ident.is_none() {
-            timeout_at(self.deadline, self.rd.read_line())
-                .await
-                .map_err(|_| Close)?
-                .map(<[u8]>::to_vec)
+            self.read_unauthenticated().await?
         } else {
-            let limits = self.ctx.limits;
-            self.rto.set(if self.rd.buffered() == 0 {
-                limits.idle_timeout
-            } else {
-                limits.io_timeout
-            });
-            self.rd.read_line().await.map(<[u8]>::to_vec)
+            self.read_authenticated().await?
         };
         let line = self.line_or_badreq(read).await?;
-        self.rto.set(self.ctx.limits.io_timeout);
+        self.rto.set(self.ctx.limits().io_timeout);
         let Some(req) = proto::parse(&line) else {
             return Err(self.fail("badreq").await);
         };
@@ -449,9 +742,72 @@ impl Conn {
             return Err(self.fail("auth").await);
         }
         self.refresh().await?;
-        self.dispatch(req).await?;
+        let verb = match req {
+            Req::Get(_) => Some(Verb::Get),
+            Req::Has(_) => Some(Verb::Has),
+            Req::Put(..) => Some(Verb::Put),
+            _ => None,
+        };
+        if let Some(v) = verb {
+            if let Some(st) = &self.state {
+                st.requests[v as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            if !self.throttle(&req).await? {
+                self.wr.flush().await?;
+                return Ok(());
+            }
+        }
+        self.io_bytes = 0;
+        let res = self.dispatch(req).await;
+        // §Rate limits: value bytes are charged once the request is done
+        if let (Some(v), Some(st), Some(i)) = (verb, &self.state, &self.ident) {
+            let n = std::mem::take(&mut self.io_bytes);
+            match v {
+                Verb::Get => st.sent.fetch_add(n, Ordering::Relaxed),
+                Verb::Put => st.received.fetch_add(n, Ordering::Relaxed),
+                Verb::Has => 0,
+            };
+            st.charge(i.requests_per_second, i.bytes_per_second, n);
+        }
+        res?;
         self.wr.flush().await?;
         Ok(())
+    }
+
+    /// §Rate limits: wait for the identity's buckets, or reply `ERR busy` (after reading and
+    /// discarding a PUT body) and return `false`. A PUT whose size is not acceptable is left to
+    /// [`Conn::put`], which closes the connection, since its body cannot be skipped.
+    async fn throttle(&mut self, req: &Req<'_>) -> Result<bool, Close> {
+        let (Some(st), Some(i)) = (self.state.clone(), self.ident.as_ref()) else {
+            return Ok(true);
+        };
+        let (rps, bps) = (i.requests_per_second, i.bytes_per_second);
+        let max = self.ctx.limits().throttle_max;
+        match st.admit(rps, bps, max) {
+            Some(wait) if wait.is_zero() => Ok(true),
+            Some(wait) => {
+                tokio::time::sleep(wait).await;
+                let ns = i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX);
+                st.throttled_ns.fetch_add(ns, Ordering::Relaxed);
+                Ok(true)
+            }
+            None => {
+                if let Req::Put(_, size) = req {
+                    match size {
+                        Num::Ok(n) if *n <= MAX_VALUE as u64 => {
+                            let n = *n as i64;
+                            self.discard(n).await?;
+                            st.received.fetch_add(n, Ordering::Relaxed);
+                            self.io_bytes = 0;
+                        }
+                        _ => return Ok(true),
+                    }
+                }
+                st.rate_busy.fetch_add(1, Ordering::Relaxed);
+                self.reply_err("busy").await?;
+                Ok(false)
+            }
+        }
     }
 
     /// §Reload: after a reload, look the identity up again by name (Q-REMOTE-3).
@@ -585,6 +941,9 @@ impl Conn {
             return Ok(());
         };
         ctx.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(st) = &self.state {
+            st.hits.fetch_add(1, Ordering::Relaxed);
+        }
         self.wr
             .write(format!("OK {}\n", val.len()).as_bytes())
             .await?;
@@ -596,6 +955,7 @@ impl Conn {
                 return Err(Close);
             }
             sock.write_all(&buf).await?;
+            self.io_bytes += buf.len() as i64;
             if res.is_err() || (buf.is_empty() && val.remaining() > 0) {
                 return Err(Close);
             }
@@ -626,7 +986,7 @@ impl Conn {
             self.discard(size).await?;
             return self.reply_err("badkey").await;
         };
-        let max = self.ctx.limits.max_put_memory;
+        let max = self.ctx.limits().max_put_memory;
         let mut reservation = None;
         if size < SPOOL_MIN {
             let held = self.ctx.put_mem.fetch_add(size, Ordering::SeqCst) + size;
@@ -673,7 +1033,9 @@ impl Conn {
         let mut scratch = vec![0u8; CHUNK.min(left)];
         while left > 0 {
             let want = scratch.len().min(left);
-            left -= self.rd.read(&mut scratch[..want]).await?;
+            let n = self.rd.read(&mut scratch[..want]).await?;
+            left -= n;
+            self.io_bytes += n as i64;
         }
         Ok(())
     }
@@ -686,7 +1048,9 @@ impl Conn {
             let mut buf = vec![0u8; len];
             let mut done = 0;
             while done < len {
-                done += self.rd.read(&mut buf[done..]).await?;
+                let n = self.rd.read(&mut buf[done..]).await?;
+                done += n;
+                self.io_bytes += n as i64;
             }
             return Ok(Body::Mem(buf));
         }
@@ -721,6 +1085,7 @@ impl Conn {
             .ok_or(Close)?;
             res?;
             left -= n;
+            self.io_bytes += n as i64;
         }
         Ok(Body::Spool { file, name })
     }

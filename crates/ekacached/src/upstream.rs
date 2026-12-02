@@ -228,6 +228,18 @@ struct Server {
     uploads_denied: AtomicBool,
 }
 
+/// The upstream counters and gauges of §Upstream §STATS.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpFigures {
+    pub gets: i64,
+    pub hits: i64,
+    pub fails: i64,
+    pub queued: i64,
+    pub puts: i64,
+    pub dropped: i64,
+    pub open: i64,
+}
+
 /// The write-behind queue: keys in order, each at most once.
 #[derive(Default)]
 struct Queue {
@@ -248,6 +260,8 @@ pub struct Upstream {
     inflight: Mutex<HashMap<Vec<u8>, watch::Receiver<()>>>,
     queue: Mutex<Queue>,
     queued: Notify,
+    /// keys popped from the queue and not yet done (§Drain)
+    uploading: AtomicI64,
     gets: AtomicI64,
     hits: AtomicI64,
     fails: AtomicI64,
@@ -360,6 +374,7 @@ impl Upstream {
             inflight: Mutex::new(HashMap::new()),
             queue: Mutex::new(Queue::default()),
             queued: Notify::new(),
+            uploading: AtomicI64::new(0),
             gets: AtomicI64::new(0),
             hits: AtomicI64::new(0),
             fails: AtomicI64::new(0),
@@ -387,22 +402,38 @@ impl Upstream {
         best.1
     }
 
-    /// The STATS suffix of §Upstream §STATS, with its leading space and without the `\n`.
-    pub fn stats_suffix(&self) -> String {
-        let queued = lock(&self.queue).keys.len();
+    /// The figures of §Upstream §STATS, each read separately.
+    pub fn figures(&self) -> UpFigures {
+        let queued = lock(&self.queue).keys.len() as i64;
         let open = self
             .servers
             .iter()
             .filter(|s| lock(&s.breaker).is_open())
-            .count();
+            .count() as i64;
+        UpFigures {
+            gets: self.gets.load(Ordering::Relaxed),
+            hits: self.hits.load(Ordering::Relaxed),
+            fails: self.fails.load(Ordering::Relaxed),
+            queued,
+            puts: self.puts.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            open,
+        }
+    }
+
+    /// The STATS suffix of §Upstream §STATS, with its leading space and without the `\n`.
+    pub fn stats_suffix(&self) -> String {
+        let f = self.figures();
         format!(
-            " up_gets={} up_hits={} up_fails={} up_queued={queued} up_puts={} up_dropped={} up_open={open}",
-            self.gets.load(Ordering::Relaxed),
-            self.hits.load(Ordering::Relaxed),
-            self.fails.load(Ordering::Relaxed),
-            self.puts.load(Ordering::Relaxed),
-            self.dropped.load(Ordering::Relaxed),
+            " up_gets={} up_hits={} up_fails={} up_queued={} up_puts={} up_dropped={} up_open={}",
+            f.gets, f.hits, f.fails, f.queued, f.puts, f.dropped, f.open,
         )
+    }
+
+    /// Keys queued or being uploaded now (`ecd-remote.md` §Drain).
+    pub fn pending(&self) -> i64 {
+        let q = lock(&self.queue);
+        q.keys.len() as i64 + self.uploading.load(Ordering::SeqCst)
     }
 
     fn admit(srv: &Server) -> bool {
@@ -779,6 +810,8 @@ impl Upstream {
                 let k = q.keys.pop_front();
                 if let Some(k) = &k {
                     q.set.remove(k);
+                    // under the queue lock, so `pending` never misses the key
+                    self.uploading.fetch_add(1, Ordering::SeqCst);
                 }
                 k
             };
@@ -787,9 +820,11 @@ impl Upstream {
                 continue;
             };
             let Some(ctx) = ctx.upgrade() else {
+                self.uploading.fetch_sub(1, Ordering::SeqCst);
                 return;
             };
             self.upload_one(&ctx, &key).await;
+            self.uploading.fetch_sub(1, Ordering::SeqCst);
         }
     }
 

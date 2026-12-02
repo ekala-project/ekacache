@@ -328,3 +328,71 @@ fn slot_count() {
         );
     }
 }
+
+/// `ecd-remote.md` §Admin endpoint and §Drain with the local role only: the admin endpoint
+/// serves the local families, and SIGTERM drains (nothing to wait for) before the store closes.
+#[test]
+fn admin_endpoint_and_drain_with_a_config() {
+    use std::io::{Read, Write};
+    let bin = rust_ecd();
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg = root.path().join("ekacache.json");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"{{"admin_listen": "127.0.0.1:{port}", "limits": {{"drain_timeout_ms": 2500}}}}"#
+        ),
+    )
+    .unwrap();
+    let d = Daemon::start(
+        &bin,
+        root.path(),
+        &[
+            ("EKACACHED_SLOTS", "3"),
+            ("EKACACHED_CONFIG", cfg.to_str().unwrap()),
+        ],
+    );
+    let mut c = d.connect();
+    c.put(b"o/k", b"v");
+    let get = |path: &str| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let m = get("/metrics");
+    for want in [
+        "ekacache_draining 0\n",
+        "ekacache_store_keys{role=\"local\"} 1\n",
+        "ekacache_store_namespace_keys{role=\"local\",namespace=\"o\"} 1\n",
+        "ekacache_local_puts_total 1\n",
+        "ekacache_local_slots_limit 3\n",
+    ] {
+        assert!(m.contains(want), "missing {want:?} in\n{m}");
+    }
+    assert!(!m.contains("ekacache_net_"), "{m}");
+    assert!(!m.contains("ekacache_upstream_"), "{m}");
+    assert!(get("/readyz").ends_with("\r\n\r\nready\n"));
+    drop(c);
+    let (status, log) = d.stop();
+    assert!(status.success(), "{status:?}");
+    let lines = log_lines(&log, root.path());
+    let tail: Vec<&str> = lines.iter().skip(1).map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        [
+            "listening on $ROOT/sock, 3 slots, keys=0 packs=1 bytes=0 live=0",
+            &format!("admin listening on http 127.0.0.1:{port}"),
+            "draining for up to 2.5s",
+            "drained",
+        ],
+        "{lines:?}"
+    );
+}

@@ -4,6 +4,7 @@
 //!
 //! Paths, keys and log lines are byte strings: the Go daemon never validates UTF-8.
 
+pub mod admin;
 pub mod backoff;
 pub mod central;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod gofs;
 pub mod gopath;
 pub mod identity;
 pub mod log;
+pub mod metrics;
 pub mod net;
 pub mod peer;
 pub mod server;
