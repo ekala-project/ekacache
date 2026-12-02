@@ -162,20 +162,20 @@ impl Central {
         Arc::new(cfg)
     }
 
-    /// A TLS client, handshake done (with ALPN `ekacache/2`).
+    /// A TLS client, handshake done (with ALPN `ekacache/1`).
     fn connect(&self) -> Client {
         self.connect_cert(None)
     }
 
     fn connect_cert(&self, cert: Option<&Leaf>) -> Client {
-        Client::new(self.addr, self.client_config(cert, &[b"ekacache/2"])).unwrap()
+        Client::new(self.addr, self.client_config(cert, &[b"ekacache/1"])).unwrap()
     }
 
     /// HELLO, then AUTH with `token`.
     fn session(&self, token: &str) -> Client {
         let mut c = self.connect();
-        c.send(format!("HELLO 2\nAUTH {token}\n").as_bytes());
-        assert_eq!(c.line(), "OK 2\n");
+        c.send(format!("HELLO 1\nAUTH {token}\n").as_bytes());
+        assert_eq!(c.line(), "OK 1\n");
         assert!(c.line().starts_with("OK "));
         c
     }
@@ -287,7 +287,7 @@ fn namespaces_isolate_writers_and_reads_follow_the_list() {
     let srv = Central::start(IDENTITIES);
     let mut ci = srv.connect();
     ci.send(format!("HELLO 7\nAUTH {CI}\n").as_bytes());
-    assert_eq!(ci.line(), "OK 2\n");
+    assert_eq!(ci.line(), "OK 1\n");
     assert_eq!(ci.line(), "OK ci\n");
     assert_eq!(ci.put("o/a", b"from-ci"), "OK\n");
 
@@ -318,7 +318,7 @@ fn namespaces_isolate_writers_and_reads_follow_the_list() {
     let stats = String::from_utf8_lossy(&stats);
     assert!(
         stats.starts_with(
-            "gets=5 hits=4 puts=3 conns=3 refused=0 tls_errors=0 busy=0 denied=1 keys=3 "
+            "gets=5 hits=4 puts=3 conns=3 refused=0 tls_errors=0 busy=0 denied=1 crc_errors=0 keys=3 "
         ),
         "{stats}"
     );
@@ -330,12 +330,11 @@ fn opening_errors_close_the_connection() {
     let srv = Central::start(IDENTITIES);
     let cases: &[(&[u8], &[&str])] = &[
         (b"GET k\n", &["ERR hello\n"]),
-        (b"HELLO 1\n", &["ERR version\n"]),
         (b"HELLO 0\n", &["ERR version\n"]),
         (b"HELLO 02\n", &["ERR hello\n"]),
-        (b"HELLO 2\nGET k\n", &["OK 2\n", "ERR auth\n"]),
-        (b"HELLO 2\nAUTH wrong\n", &["OK 2\n", "ERR denied\n"]),
-        (b"HELLO 2\nHELLO 2\n", &["OK 2\n", "ERR auth\n"]),
+        (b"HELLO 1\nGET k\n", &["OK 1\n", "ERR auth\n"]),
+        (b"HELLO 1\nAUTH wrong\n", &["OK 1\n", "ERR denied\n"]),
+        (b"HELLO 1\nHELLO 1\n", &["OK 1\n", "ERR auth\n"]),
     ];
     for (req, want) in cases {
         let mut c = srv.connect();
@@ -367,7 +366,7 @@ fn request_errors() {
         ("IDS 1\n", "ERR badreq\n"),
         ("GET  k\n", "ERR badreq\n"),
         ("GET k \n", "ERR badreq\n"),
-        ("HELLO 2\n", "ERR badreq\n"),
+        ("HELLO 1\n", "ERR badreq\n"),
         ("PUT k x\n", "ERR badreq\n"),
         ("PUT k 01\n", "ERR badreq\n"),
         ("PUT k 2147483649\n", "ERR toolarge\n"),
@@ -440,45 +439,45 @@ fn client_certificates_map_to_identities() {
     srv.ctx.set_identities(ids);
 
     let mut host_a_conn = srv.connect_cert(Some(&host_a));
-    host_a_conn.send(b"HELLO 2\n");
-    assert_eq!(host_a_conn.line(), "OK 2\n");
+    host_a_conn.send(b"HELLO 1\n");
+    assert_eq!(host_a_conn.line(), "OK 1\n");
     assert_eq!(host_a_conn.put("o/x", b"a"), "OK\n");
 
     let mut pin_conn = srv.connect_cert(Some(&pinned));
-    pin_conn.send(b"HELLO 2\n");
-    assert_eq!(pin_conn.line(), "OK 2\n");
+    pin_conn.send(b"HELLO 1\n");
+    assert_eq!(pin_conn.line(), "OK 1\n");
     assert_eq!(pin_conn.get("o/x").unwrap(), b"a");
     assert_eq!(pin_conn.put("o/y", b"b"), "ERR denied\n");
 
     // a verified certificate that maps to nothing must still AUTH
     let mut other_conn = srv.connect_cert(Some(&other));
-    other_conn.send(b"HELLO 2\nGET o/x\n");
-    assert_eq!(other_conn.line(), "OK 2\n");
+    other_conn.send(b"HELLO 1\nGET o/x\n");
+    assert_eq!(other_conn.line(), "OK 1\n");
     assert_eq!(other_conn.line(), "ERR auth\n");
     let mut other_conn = srv.connect_cert(Some(&other));
-    other_conn.send(format!("HELLO 2\nAUTH {CI}\n").as_bytes());
-    assert_eq!(other_conn.line(), "OK 2\n");
+    other_conn.send(format!("HELLO 1\nAUTH {CI}\n").as_bytes());
+    assert_eq!(other_conn.line(), "OK 1\n");
     assert_eq!(other_conn.line(), "OK ci\n");
 
     // a certificate from another CA fails the handshake
     let rogue_ca = Pki::new("rogue");
     let rogue = rogue_ca.leaf("host-a.example", ExtendedKeyUsagePurpose::ClientAuth);
-    let res = Client::new(srv.addr, srv.client_config(Some(&rogue), &[b"ekacache/2"])).and_then(
+    let res = Client::new(srv.addr, srv.client_config(Some(&rogue), &[b"ekacache/1"])).and_then(
         |mut c| {
             // TLS 1.3: the client learns of the rejection on its first read
-            c.s.write_all(b"HELLO 2\n")?;
+            c.s.write_all(b"HELLO 1\n")?;
             let mut b = [0u8; 16];
             c.s.read(&mut b)
         },
     );
     assert!(!matches!(res, Ok(n) if n > 0), "{res:?}");
-    // ALPN other than ekacache/2
+    // ALPN other than ekacache/1
     let res = Client::new(srv.addr, srv.client_config(None, &[b"h2"]));
     assert!(res.is_err());
     // no ALPN at all is accepted
     let mut no_alpn = Client::new(srv.addr, srv.client_config(None, &[])).unwrap();
-    no_alpn.send(b"HELLO 2\n");
-    assert_eq!(no_alpn.line(), "OK 2\n");
+    no_alpn.send(b"HELLO 1\n");
+    assert_eq!(no_alpn.line(), "OK 1\n");
     let start = Instant::now();
     while !String::from_utf8_lossy(&srv.ctx.stats_line()).contains("tls_errors=2 ") {
         assert!(
@@ -515,8 +514,8 @@ fn timeouts_close_silently() {
     assert!(t.elapsed() < Duration::from_secs(5));
     // HELLO, no AUTH: the handshake deadline still holds
     let mut c = srv.connect();
-    c.send(b"HELLO 2\n");
-    assert_eq!(c.line(), "OK 2\n");
+    c.send(b"HELLO 1\n");
+    assert_eq!(c.line(), "OK 1\n");
     assert!(c.closed());
     // authenticated and idle
     let mut c = srv.session(CI);
@@ -543,8 +542,8 @@ fn connection_caps() {
     let mut a = srv.session(CI);
     // a second connection of the same identity
     let mut b = srv.connect();
-    b.send(format!("HELLO 2\nAUTH {CI}\n").as_bytes());
-    assert_eq!(b.line(), "OK 2\n");
+    b.send(format!("HELLO 1\nAUTH {CI}\n").as_bytes());
+    assert_eq!(b.line(), "OK 1\n");
     assert_eq!(b.line(), "ERR busy\n");
     assert!(b.closed());
     drop(b);
@@ -556,7 +555,7 @@ fn connection_caps() {
     }
     let _c = srv.connect();
     // the third connection is over the global cap: closed before TLS
-    assert!(Client::new(srv.addr, srv.client_config(None, &[b"ekacache/2"])).is_err());
+    assert!(Client::new(srv.addr, srv.client_config(None, &[b"ekacache/1"])).is_err());
     a.send(b"PING\n");
     assert_eq!(a.line(), "OK\n");
     let stats = String::from_utf8_lossy(&srv.ctx.stats_line()).into_owned();
@@ -630,5 +629,162 @@ fn shard_count_is_fixed_at_creation() {
     assert_eq!(
         String::from_utf8_lossy(&e),
         format!("central store {}: has 4 shards, config says 8", d.display())
+    );
+}
+
+const ADMIN_IDENTITIES: &str = r#""identities": [
+    {"name": "ci", "token_sha256": "{CI}", "read": ["ci"], "write": "ci", "admin": true},
+    {"name": "pr1", "token_sha256": "{PR}", "read": ["ci", "pr1"], "write": "pr1"},
+    {"name": "ro", "token_sha256": "{RO}", "read": ["ci"]}
+]"#;
+
+#[test]
+fn purge_verbs_need_admin_and_drop_matching_entries() {
+    let srv = Central::start(ADMIN_IDENTITIES);
+    let mut ci = srv.session(CI);
+    let mut pr = srv.session(PR);
+    assert_eq!(ci.put("o/a", b"ci-a"), "OK\n");
+    assert_eq!(ci.put("o/b", b"ci-b"), "OK\n");
+    assert_eq!(pr.put("o/c", b"pr-c"), "OK\n");
+    assert_eq!(pr.put("o/d", b"pr-d"), "OK\n");
+
+    // not an admin: denied, and the connection stays open
+    pr.send(b"PURGE NS ci\n");
+    assert_eq!(pr.line(), "ERR denied\n");
+    assert_eq!(pr.get("o/a").unwrap(), b"ci-a");
+
+    ci.send(b"PURGE WRITER pr1\n");
+    assert_eq!(ci.line(), "OK 2\n");
+    assert_eq!(pr.get("o/c"), None);
+    assert_eq!(pr.get("o/a").unwrap(), b"ci-a");
+    // a write after the purge is kept
+    assert_eq!(pr.put("o/c", b"pr-c2"), "OK\n");
+    assert_eq!(pr.get("o/c").unwrap(), b"pr-c2");
+
+    ci.send(b"PURGE NS ci\n");
+    assert_eq!(ci.line(), "OK 2\n");
+    assert_eq!(ci.get("o/a"), None);
+    ci.send(b"PURGE NS ci\n");
+    assert_eq!(ci.line(), "OK 0\n");
+
+    ci.send(b"CUTOFF 1\n");
+    assert_eq!(ci.line(), "OK 0\n");
+    let now = srv.ctx.store.now();
+    ci.send(format!("CUTOFF {now}\n").as_bytes());
+    assert_eq!(ci.line(), "OK 1\n");
+    assert_eq!(pr.get("o/c"), None);
+
+    let rules = std::fs::read(srv.dir.path().join("central/PURGES")).unwrap();
+    let lines: Vec<&[u8]> = rules.split(|&b| b == b'\n').collect();
+    assert_eq!(lines.len(), 6, "{}", String::from_utf8_lossy(&rules));
+    assert!(lines[0].ends_with(b" writer pr1"));
+    assert!(lines[1].ends_with(b" ns ci"));
+    assert_eq!(lines[3], b"1 cutoff");
+    assert_eq!(lines[4], format!("{now} cutoff").as_bytes());
+}
+
+#[test]
+fn bad_purge_requests_close() {
+    let srv = Central::start(ADMIN_IDENTITIES);
+    let future = srv.ctx.store.now() + 3_600_000_000_000;
+    for req in [
+        "PURGE NS\n".to_owned(),
+        "PURGE NS a/b\n".to_owned(),
+        "PURGE KEY x\n".to_owned(),
+        "PURGE WRITER bad!name\n".to_owned(),
+        "CUTOFF x\n".to_owned(),
+        format!("CUTOFF {future}\n"),
+    ] {
+        let mut ci = srv.session(CI);
+        ci.send(req.as_bytes());
+        assert_eq!(ci.line(), "ERR badreq\n", "{req:?}");
+        assert!(ci.closed(), "{req:?}");
+    }
+    assert!(!srv.dir.path().join("central/PURGES").exists());
+}
+
+fn central_cfg(d: &std::path::Path) -> ekacached::config::StoreCfg {
+    ekacached::config::StoreCfg {
+        dir: d.as_os_str().as_encoded_bytes().to_vec(),
+        size: 1 << 30,
+        shards: 2,
+        cold_dir: None,
+        cold_size: 0,
+    }
+}
+
+fn put(s: &CentralStore, key: &[u8], val: &[u8], writer: &str) {
+    s.put(
+        key,
+        val.len() as i64,
+        ekacached::store::Body::Mem(val.to_vec()),
+        writer,
+    )
+    .unwrap();
+}
+
+fn read_all(s: &CentralStore, ns: &str, key: &[u8]) -> Option<Vec<u8>> {
+    let mut v = s.get(&[ns.to_owned()], key)?;
+    let mut out = Vec::new();
+    v.read_to_end(&mut out).unwrap();
+    Some(out)
+}
+
+#[test]
+fn purges_persist_and_filter_records_on_load() {
+    use ekacached::central::{Purge, Rule};
+    use ekacached::store::TestClock;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("c");
+    let clock = Arc::new(TestClock::fixed(100));
+    let (log, logs) = Logger::capture();
+    let s = CentralStore::open_with_clock(&central_cfg(&d), &log, clock.clone()).unwrap();
+    put(&s, b"ci/a", b"old-a", "ci");
+    put(&s, b"pr1/b", b"old-b", "pr1");
+    clock.set(200);
+    let rule = Rule {
+        time: 200,
+        what: Purge::Writer("pr1".into()),
+    };
+    assert_eq!(s.purge(&rule).unwrap(), 1);
+    put(&s, b"pr1/c", b"new-c", "pr1");
+    s.close().unwrap();
+    drop(s);
+
+    // reopen: the rule is loaded and the shards are filtered with it
+    let s = CentralStore::open_with_clock(&central_cfg(&d), &log, clock.clone()).unwrap();
+    assert_eq!(read_all(&s, "ci", b"a").unwrap(), b"old-a");
+    assert_eq!(read_all(&s, "pr1", b"b"), None);
+    assert_eq!(read_all(&s, "pr1", b"c").unwrap(), b"new-c");
+    s.close().unwrap();
+    drop(s);
+
+    // a rule written but not walked (a crash between append and walk) applies on load
+    let path = d.join("PURGES");
+    let mut rules = std::fs::read(&path).unwrap();
+    rules.extend_from_slice(b"150 ns ci\n");
+    rules.extend_from_slice(b"999 cut"); // torn
+    std::fs::write(&path, &rules).unwrap();
+    let s = CentralStore::open_with_clock(&central_cfg(&d), &log, clock.clone()).unwrap();
+    assert_eq!(read_all(&s, "ci", b"a"), None);
+    assert_eq!(read_all(&s, "pr1", b"c").unwrap(), b"new-c");
+    s.close().unwrap();
+    drop(s);
+    assert!(
+        logs.lines()
+            .iter()
+            .any(|l| l == b"PURGES: dropped torn last line")
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"200 writer pr1\n150 ns ci\n"
+    );
+
+    // any other bad line is fatal
+    std::fs::write(&path, b"200 writer pr1\n150 bogus\n").unwrap();
+    let e = CentralStore::open_with_clock(&central_cfg(&d), &log, clock).unwrap_err();
+    assert_eq!(
+        String::from_utf8_lossy(&e),
+        format!("central store {}: PURGES line 2: bad rule", d.display())
     );
 }

@@ -108,7 +108,7 @@ fn wire_examples() {
     assert_eq!(c.line(), b"OK\n");
     assert_eq!(
         c.stats(),
-        "gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=12 live=3"
+        "gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=29 live=3"
     );
     assert!(srv.logs.lines().is_empty());
 
@@ -165,7 +165,7 @@ fn hello() {
     let (got, _) = transcript(&srv, b"HELLO 1\nPUT k 1\nxGET k\nSTATS\n");
     assert_eq!(
         show(&got),
-        show(b"OK 1\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=10 live=1\n")
+        show(b"OK 1\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=27 live=1\n")
     );
 }
 
@@ -486,10 +486,10 @@ fn vanishing_reader() {
     assert!(srv.logs.lines().is_empty());
 }
 
-/// H9: a pack shorter than the index says; the header and what there is are sent, then the
-/// daemon hangs up.
+/// H9, adopted Q-STORE-6: a pack shorter than the index says fails the record check before the
+/// header, so the GET misses, the entry is dropped and the daemon logs it.
 #[test]
-fn short_pack_hangs_up() {
+fn short_pack_misses() {
     let srv = InProc::start(1);
     let mut c = srv.connect();
     c.put(b"k", &[b'v'; 100]);
@@ -507,12 +507,16 @@ fn short_pack_hangs_up() {
     c.send(b"GET k\nHAS k\n");
     c.half_close();
     let (got, end) = c.rest();
-    // record header 8 bytes, key 1 byte: 41 value bytes left
-    assert_eq!(
-        show(&got),
-        show(&[b"OK 100\n".as_slice(), &[b'v'; 41]].concat())
-    );
+    assert_eq!(show(&got), show(b"MISS\n0\n"));
     assert_eq!(end, End::Eof);
+    assert!(
+        srv.logs
+            .lines()
+            .iter()
+            .any(|l| l.ends_with(b"crc k: mismatch in pack 000001")),
+        "{:?}",
+        srv.logs.lines()
+    );
 }
 
 /// Q-DAEMON-8: off Linux every peer is served (`peer_other.go`), whatever its uid.
@@ -593,7 +597,7 @@ fn stats_counts() {
     }
     assert_eq!(
         c.stats(),
-        "gets=2 hits=1 puts=1 ids=1 slots=1 waiting=0 keys=1 packs=1 bytes=12 live=3"
+        "gets=2 hits=1 puts=1 ids=1 slots=1 waiting=0 keys=1 packs=1 bytes=29 live=3"
     );
 }
 

@@ -432,7 +432,7 @@ impl Upstream {
         }
     }
 
-    /// TCP, TLS, `HELLO 2`, and `AUTH` with the token if there is one.
+    /// TCP, TLS, `HELLO 1`, and `AUTH` with the token if there is one.
     async fn dial(&self, srv: &Server) -> Result<Conn, Fail> {
         let tcp = TcpStream::connect(srv.addr).await?;
         let _ = tcp.set_nodelay(true);
@@ -441,7 +441,7 @@ impl Upstream {
         let mut c = Conn {
             s: BufReader::with_capacity(CHUNK, tls),
         };
-        let mut hello = b"HELLO 2\n".to_vec();
+        let mut hello = b"HELLO 1\n".to_vec();
         if let Some(t) = &self.token {
             hello.extend_from_slice(b"AUTH ");
             hello.extend_from_slice(t);
@@ -449,7 +449,7 @@ impl Upstream {
         }
         c.send(&hello).await?;
         let l = c.line().await?;
-        if l != b"OK 2" {
+        if l != b"OK 1" {
             return Err(Fail(format!("HELLO: {}", reply_text(&l))));
         }
         if self.token.is_some() {

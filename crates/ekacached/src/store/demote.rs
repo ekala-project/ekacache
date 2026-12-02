@@ -79,8 +79,8 @@ fn log_failure(s: &Shared, id: u32, e: &GoErr) {
     s.log.log(&msg);
 }
 
-/// `victim()`: in the first tier that is over its (positive) budget and has a pack other than
-/// the active one, the pack that sorts first by: stale first, then `used` ascending, then id.
+/// `victim()`: in the first tier that is over its (positive) budget and has a sealed pack other
+/// than the active one with no reservations, the pack that sorts first by: stale first, then `used` ascending, then id.
 /// Called with the lock held.
 pub(crate) fn victim(s: &Shared, inner: &Inner) -> Option<u32> {
     for (t, tier) in s.tiers.iter().enumerate() {
@@ -90,7 +90,10 @@ pub(crate) fn victim(s: &Shared, inner: &Inner) -> Option<u32> {
         let best = inner
             .packs
             .iter()
-            .filter(|(id, p)| p.tier == t && Some(**id) != inner.active)
+            // adopted Q-STORE-16: not a pack still being written or not yet sealed
+            .filter(|(id, p)| {
+                p.tier == t && Some(**id) != inner.active && p.outstanding == 0 && p.sealed
+            })
             .min_by_key(|(id, p)| (!p.stale(), p.used(), **id));
         if let Some((id, _)) = best {
             return Some(*id);

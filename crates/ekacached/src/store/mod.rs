@@ -2,7 +2,10 @@
 //! tiers with byte budgets, the demoter, and crash recovery.
 //!
 //! Specified by `behaviors/ecd-store.md` (all of it) and `spec/store.qnt`; plan
-//! `implementation/04-ecd-store.md`. Adopted changes implemented here: Q-STORE-1 (hints sorted
+//! `implementation/04-ecd-store.md`. Records carry a CRC32C, their write time and their writer;
+//! PUT bodies are written without the lock (reserve, write, publish) and GETs check the CRC
+//! (adopted Q-STORE-6, Q-STORE-16). The central store adds purge filtering
+//! (`behaviors/ecd-remote.md` §Purges). Adopted changes implemented here: Q-STORE-1 (hints sorted
 //! by record offset), Q-STORE-2 (empty packs dropped at open and close), Q-STORE-5 (demoter
 //! kicked at open), Q-STORE-7 (fsync on seal and demotion).
 //!
@@ -31,8 +34,9 @@ pub use demote::Prepared;
 pub use naming::scanf_pack_id;
 pub use pack::Loc;
 pub use read::ValueReader;
-pub use record::{HINT_HEADER, REC_HEADER};
-pub use write::{Body, validate_put};
+pub use read::is_crc_error;
+pub use record::{HINT_HEADER, MAGIC, MAGIC_DEAD, REC_HEADER};
+pub use write::{Body, Reservation, Written, validate_put};
 
 use crate::goerr::GoErr;
 use crate::log::Logger;
@@ -56,6 +60,10 @@ pub struct Tier {
     pub budget: i64,
 }
 
+/// Is an entry purged? Called with `(key, writer, write time)` under the store's lock, when a
+/// PUT publishes and once every pack is loaded (`ecd-remote.md` §Purges).
+pub type Filter = Arc<dyn Fn(&[u8], &[u8], i64) -> bool + Send + Sync>;
+
 /// How the demoter runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoterMode {
@@ -78,6 +86,8 @@ pub struct StoreConfig {
     pub demoter: DemoterMode,
     /// Never hard-link when demoting: always take the copy path (tests).
     pub force_copy: bool,
+    /// the purge rules (central shards)
+    pub filter: Option<Filter>,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -102,6 +112,7 @@ impl StoreConfig {
             logger: Logger::stderr(),
             demoter: DemoterMode::Thread,
             force_copy: false,
+            filter: None,
         }
     }
 }
@@ -136,6 +147,44 @@ pub(crate) struct Inner {
     /// `None` only while `open` has not rotated yet
     pub active: Option<u32>,
     pub closed: bool,
+    /// the writer names `Loc::writer` indexes; 0 is the empty name
+    pub writers: Vec<Box<[u8]>>,
+    pub writer_ids: HashMap<Box<[u8]>, u32>,
+}
+
+impl Inner {
+    /// The id of a writer name, added if new. Names are never removed (there are as many as
+    /// identities that ever wrote).
+    pub fn intern(&mut self, w: &[u8]) -> u32 {
+        if let Some(id) = self.writer_ids.get(w) {
+            return *id;
+        }
+        if self.writers.is_empty() {
+            self.writers.push(Box::default());
+            self.writer_ids.insert(Box::default(), 0);
+            if w.is_empty() {
+                return 0;
+            }
+        }
+        let id = self.writers.len() as u32;
+        self.writers.push(w.into());
+        self.writer_ids.insert(w.into(), id);
+        id
+    }
+
+    /// The name of a writer id (empty if unknown).
+    pub fn writer(&self, id: u32) -> &[u8] {
+        self.writers.get(id as usize).map_or(&[][..], |w| &w[..])
+    }
+
+    /// Drop `key`'s entry, taking its bytes out of its pack's `live`.
+    pub fn unindex(&mut self, key: &[u8]) -> Option<Loc> {
+        let old = self.index.remove(key)?;
+        if let Some(p) = self.packs.get_mut(&old.pack) {
+            p.live -= i64::from(old.len);
+        }
+        Some(old)
+    }
 }
 
 enum Kicker {
@@ -152,6 +201,9 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn Clock>,
     pub log: Logger,
     pub force_copy: bool,
+    pub filter: Option<Filter>,
+    /// GETs that found a bad record
+    pub crc_errors: std::sync::atomic::AtomicI64,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -184,6 +236,11 @@ impl Shared {
     /// `s.name(p, ext)` for a pack id in a tier.
     pub fn name(&self, tier: usize, id: u32, ext: &str) -> Vec<u8> {
         naming::pack_path(&self.tiers[tier].dir, id, ext)
+    }
+
+    /// Is `key` purged? Always `false` without a filter.
+    pub fn purged(&self, key: &[u8], writer: &[u8], time: i64) -> bool {
+        self.filter.as_ref().is_some_and(|f| f(key, writer, time))
     }
 }
 
@@ -233,6 +290,8 @@ pub struct PackSnapshot {
     pub live: i64,
     pub used: i64,
     pub touched: i64,
+    pub outstanding: u32,
+    pub sealed: bool,
 }
 
 impl Store {
@@ -253,6 +312,8 @@ impl Store {
             clock: cfg.clock,
             log: cfg.logger,
             force_copy: cfg.force_copy,
+            filter: cfg.filter,
+            crc_errors: std::sync::atomic::AtomicI64::new(0),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()
@@ -292,9 +353,47 @@ impl Store {
         read::contains(&self.shared, key)
     }
 
-    /// `Put` with a body already read (see [`Store::read_body`]).
+    /// `Put` with a body already read (see [`Store::read_body`]), with an empty writer name
+    /// (the local store).
     pub fn put(&self, key: &[u8], size: i64, body: Body) -> Result<(), GoErr> {
-        write::put(&self.shared, key, size, body)
+        self.put_as(key, size, body, b"")
+    }
+
+    /// `put` naming the writer (the central store: the identity).
+    pub fn put_as(&self, key: &[u8], size: i64, body: Body, writer: &[u8]) -> Result<(), GoErr> {
+        write::put(&self.shared, key, size, body, writer)
+    }
+
+    /// Step 1 of a PUT on its own (tests and the model replay): reserve the record's range and
+    /// write its head (`ecd-store.md` §Put).
+    pub fn reserve(&self, key: &[u8], size: i64, writer: &[u8]) -> Result<Reservation, GoErr> {
+        write::reserve(&self.shared, key, size, writer)
+    }
+
+    /// Step 3: publish what [`Reservation::write`] wrote.
+    pub fn publish(&self, w: Written) -> Result<(), GoErr> {
+        write::publish(&self.shared, w)
+    }
+
+    /// GETs that found a bad record since the store opened.
+    pub fn crc_errors(&self) -> i64 {
+        self.shared.crc_errors.load(Ordering::Relaxed)
+    }
+
+    /// Drop every entry `rule(stored key, writer, time)` matches; the number dropped
+    /// (`ecd-remote.md` §Purges step 3).
+    pub fn purge(&self, rule: impl Fn(&[u8], &[u8], i64) -> bool) -> usize {
+        let mut inner = self.shared.write();
+        let hit: Vec<Box<[u8]>> = inner
+            .index
+            .iter()
+            .filter(|(k, l)| rule(k, inner.writer(l.writer), l.time))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &hit {
+            inner.unindex(k);
+        }
+        hit.len()
     }
 
     /// Go's `Store.Put(key, size, r)` in one call: validate, read the body (into memory, or a
@@ -431,6 +530,8 @@ impl Store {
                         live: p.live,
                         used: p.used(),
                         touched: p.touched.load(Ordering::SeqCst),
+                        outstanding: p.outstanding,
+                        sealed: p.sealed,
                     };
                     (*id, snap)
                 })

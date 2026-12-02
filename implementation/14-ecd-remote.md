@@ -1,7 +1,8 @@
 # 14. ecd as a multi-client, networked cache
 
-Status: design, written 2026-11-30. Phase R1 is being implemented on branch `ecd-remote`;
-R2 to R5 have not started. The normative bytes are in
+Status: design, written 2026-11-30. R1, R2, R3a and R3b are implemented on branch
+`ecd-remote`; R4 and R5 have not started. Since 2026-12-01 there is one protocol version (1)
+and one record format; see §R2 decisions, which override the v1/v2 wording kept below. The normative bytes are in
 [`behaviors/ecd-remote.md`](../behaviors/ecd-remote.md). This doc holds the reasoning, the
 requirements, the architecture and the plan.
 
@@ -204,6 +205,33 @@ store model. R1 therefore gets parallel writes from sharding alone, which change
 the modelled store. R2 adds v2 records, unlocked writes and the `spec/store.qnt` changes
 together.
 
+### R2 decisions (2026-12-01)
+
+- **No protocol versions before a release.** Nothing has been released, so the network
+  protocol is not a "v2": it is version 1 like the Unix socket's (`HELLO n` with `n ≥ 1` gets
+  `OK 1`; `HELLO 0` is `ERR version`), with ALPN `ekacache/1`. A future incompatible change
+  bumps it.
+- **One record format everywhere.** The CRC32C/time/writer record (what this doc calls v2) is
+  the only format, under the plain `.pack`/`.hint` names, for the local store and every
+  central shard alike (ecd-store.md, adopted Q-STORE-6 and Q-STORE-16). The writer is empty
+  locally. Old packs are not read: the store directory is emptied.
+- **The local store gets unlocked writes too.** It is the same code, and a local daemon serving
+  many parallel compiles benefits as much.
+- **Namespaces are not a record field.** The namespace is the stored key's prefix
+  (`<ns>/<key>`), so the record holds the writer and the time only.
+- **Purges are index rules,** persisted in `PURGES`; the bytes stay until the demoter reclaims
+  them. They are in R2, not R4.
+- **The GET CRC is checked while streaming,** with the first chunk read before the header so
+  most bad records become misses.
+- **Model first.** `spec/store.qnt` was extended with reservations, deferred seals, failed
+  writes and torn records, and its traces are replayed against the real store
+  (`tests/store_itf.rs`). The model found two bugs before review: the demoter was not kicked
+  when a publish ended a pack's last reservation (`idleWithinBudget`), and a pack whose only
+  reservations all failed was sealed empty instead of deleted. It also shows that with
+  deferred seals a key can fall back to an older value after power loss
+  (`witnessPowerLossFallback`), even with fsync on seal; the value is still a complete one for
+  that key (`indexSound`).
+
 ### Protocol v2 in one paragraph
 
 After the TLS handshake the client sends `HELLO 2`, then `AUTH <token>` unless its client
@@ -259,8 +287,9 @@ upload queues, read-ahead batches, coalescing, the breaker, and server outages, 
 `noCrossNamespacePoisoning`, `centralSound`, `queueBounded`, `fetchingOwned`,
 `oneFetchPerKey` and `progress` (the safety form of `buildNeverBlocks`), checked by
 simulation in CI. `readOrder` and `localFirst` hold by construction in the model, so they
-are scenario tests. Still to come with R2: the store's reservations and torn records,
-`reloadIdentities`, and replaying traces against the daemons. The original outline:
+are scenario tests. R2 put the store's reservations and torn records in `spec/store.qnt` (with
+`indexSound`, `sealAfterPublish` and a replay against the real store) rather than here. Still
+to come: `reloadIdentities`, and replaying `remote.qnt` traces against the daemons. The original outline:
 
 - **State.** Namespaces; identities with `read: List[NS]` and `write: NS | none`; a central
   map `(ns, key) -> (value, writer)`; per-host local maps; per-host upload queues with a
@@ -287,7 +316,7 @@ are scenario tests. Still to come with R2: the store's reservations and torn rec
 | Phase | Ships | Exit criterion |
 |---|---|---|
 | **R1** | `EKACACHED_CONFIG`; sharded central store on v1 packs; TCP+TLS listener; protocol v2 GET/HAS/PUT/PING/STATS with AUTH; identities, namespaces, mTLS and token auth; network hardening (handshake/idle/IO timeouts, connection caps total and per identity, `max_put_memory` with `ERR busy`); accept-error retry everywhere (Q-DAEMON-5); streaming IDS hash (Q-ID-2); SIGHUP identity reload in config mode; book pages | tests for every rule in `ecd-remote.md` R1 sections pass; the local protocol tests are unchanged and pass; clippy clean |
-| R2 | v2 records (CRC32C, namespace, writer id, timestamp) for central stores; body writes outside the shard lock; `spec/store.qnt` extended (reservations, torn records); purge by namespace or writer; min-timestamp invalidation | Quint traces replay against the store; crash tests with torn reservations |
+| **R2** | one record format (CRC32C, writer, timestamp) for every store, protocol version 1 kept (§R2 decisions); body writes outside the shard lock; `spec/store.qnt` extended (reservations, torn records); purge by namespace or writer; min-timestamp invalidation | Quint traces replay against the store; crash tests with torn reservations |
 | **R3a** | upstream client in the local ecd: pool, read-through and backfill, coalescing, HAS forwarding, write-behind, breaker, rendezvous hashing, `up_*` STATS | a two-host test (two local ecds, one central) shows cross-host hits; killing the central server never fails or stalls a build |
 | **R3b** | read-ahead as pipelined batches; `spec/remote.qnt` with CI simulation; no in-process upstream (loopback instead) | timing tests show a pipelined run of misses costs one round trip; `remote.qnt` safety holds and its witnesses are reached |
 | R4 | operations: Prometheus `/metrics` and HTTP health on an admin listener, graceful drain, TLS certificate reload, token-bucket rate limits per identity, admin verbs (purge, per-namespace stats), NixOS module and deployment guide | load test: N clients pipelining GET/PUT at line rate with bounded RSS |

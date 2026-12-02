@@ -1,5 +1,5 @@
-//! Protocol v2 request lines (`behaviors/ecd-remote.md` §Framing, §Connection opening,
-//! §Requests, §Field counts).
+//! Network request lines (`behaviors/ecd-remote.md` §Framing, §Connection opening,
+//! §Requests, §Field counts, §Purges).
 //!
 //! Fields are separated by exactly one space; there is no other white space, and an empty field
 //! is malformed. Numbers are ASCII decimal with no sign and no leading zeros.
@@ -14,6 +14,9 @@ pub enum Req<'a> {
     Put(&'a [u8], Num),
     Ping,
     Stats,
+    /// `PURGE <kind> <arg>`; the kind is checked by the handler
+    Purge(&'a [u8], &'a [u8]),
+    Cutoff(Num),
 }
 
 /// A number field.
@@ -26,8 +29,8 @@ pub enum Num {
     Bad,
 }
 
-/// The highest protocol version: the network side speaks only v2.
-pub const VERSION: u64 = 2;
+/// The protocol version: 1, as on the Unix socket.
+pub const VERSION: u64 = 1;
 
 /// Parse a number field.
 pub fn num(s: &[u8]) -> Num {
@@ -66,6 +69,8 @@ pub fn parse(line: &[u8]) -> Option<Req<'_>> {
         (b"PUT", 3) => Req::Put(f[1], num(f[2])),
         (b"PING", 1) => Req::Ping,
         (b"STATS", 1) => Req::Stats,
+        (b"PURGE", 3) => Req::Purge(f[1], f[2]),
+        (b"CUTOFF", 2) => Req::Cutoff(num(f[1])),
         _ => return None,
     })
 }
@@ -77,6 +82,10 @@ mod tests {
     #[test]
     fn requests() {
         assert_eq!(parse(b"HELLO 2"), Some(Req::Hello(Num::Ok(2))));
+        assert_eq!(parse(b"PURGE NS ci"), Some(Req::Purge(b"NS", b"ci")));
+        assert_eq!(parse(b"CUTOFF 12"), Some(Req::Cutoff(Num::Ok(12))));
+        assert_eq!(parse(b"CUTOFF"), None);
+        assert_eq!(parse(b"PURGE NS"), None);
         assert_eq!(parse(b"AUTH t\tk"), Some(Req::Auth(b"t\tk")));
         assert_eq!(
             parse(b"GET o/\xc2\xa0x\r"),
