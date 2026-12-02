@@ -2,7 +2,8 @@
 
 Status: design, written 2026-11-30. R1, R2, R3a and R3b are implemented on branch
 `ecd-remote`; R4 and R5 have not started. Since 2026-12-01 there is one protocol version (1)
-and one record format; see §R2 decisions, which override the v1/v2 wording kept below. The normative bytes are in
+and one record format (§R2 decisions); until then the drafts called the network protocol
+"v2" and the new records "v2 records". The normative bytes are in
 [`behaviors/ecd-remote.md`](../behaviors/ecd-remote.md). This doc holds the reasoning, the
 requirements, the architecture and the plan.
 
@@ -16,7 +17,7 @@ The **Nix sandbox has no network**, so this does not touch ec. A build still rea
 the host's Unix socket. The topology is therefore:
 
 ```
- build sandbox ── ec ──unix──▶ local ecd ──TLS (protocol v2)──▶ central ecd ──▶ sharded packs
+ build sandbox ── ec ──unix──▶ local ecd ──TLS (network protocol)──▶ central ecd ──▶ sharded packs
    (no network)                (slots, IDS,   read-through,          (auth, namespaces,
                                 local packs)  write-behind            limits)
 ```
@@ -36,12 +37,12 @@ Asked and answered in the design session. Each is the recommended option.
 
 | # | Question | Decision |
 |---|---|---|
-| D1 | Protocol between local and central ecd | **ecd protocol v2 over TCP + TLS**, negotiated with `HELLO 2`: today's line protocol plus AUTH, error replies, BUSY and (R3) batch GET/HAS. Rejected: gRPC REAPI (tonic/prost/h2 weight, two reads per lookup), HTTP/2 REST (hyper, and no byte-exact spec style). |
+| D1 | Protocol between local and central ecd | **The ecd line protocol over TCP + TLS** (version 1, `HELLO 1`, ALPN `ekacache/1`; drafted as "v2" until 2026-12-01): the Unix socket's framing plus AUTH, error replies, BUSY and (R3) pipelined batches of GET/HAS. Rejected: gRPC REAPI (tonic/prost/h2 weight, two reads per lookup), HTTP/2 REST (hyper, and no byte-exact spec style). |
 | D2 | Trust model | **Writers + namespaces.** Each identity reads an ordered list of namespaces, trusted first (e.g. `[ci, host-a]`), and writes at most one. CI writes the shared namespace; PR and developer hosts write only their own. Rejected for now: CAS split (value format change), ed25519 signing (R5 candidate). |
 | D3 | Authentication | **mTLS and bearer tokens.** Either maps a connection to one identity. Tokens are stored as SHA-256 hashes and compared in constant time; certificates are matched by DNS SAN or by fingerprint. |
 | D4 | Configuration | **`EKACACHED_CONFIG` names a JSON file** (serde_json). `ecd <socket>` is unchanged. With no argument and a config that has a listener, ecd runs without a Unix socket (central only). SIGHUP reloads the identities. |
 | D5 | Hardening | **Network listeners get everything** (timeouts, connection and memory limits, per-identity limits, error replies). **Everywhere**: accept errors are retried with backoff (Q-DAEMON-5) and IDS hashes while streaming (Q-ID-2); neither changes wire bytes. The Unix protocol otherwise stays byte for byte. |
-| D6 | Central store | **Pack store, sharded, with v2 records.** N independent shards chosen by key hash; body writes outside the lock (reserve, pwrite, publish); a v2 record with CRC32C, namespace and writer id. Local stores keep the v1 format. R1 ships the sharding on v1 records; R2 adds v2 records and the unlocked writes (see §Why the store work is split). |
+| D6 | Central store | **Pack store, sharded, with checksummed records.** N independent shards chosen by key hash; body writes outside the lock (reserve, pwrite, publish); a record with CRC32C, write time and writer (the namespace is the stored key's prefix). R1 shipped the sharding on the Go record format; R2 replaced that format with the checksummed one for every store, local included, and added the unlocked writes (see §Why the store work is split, §R2 decisions). |
 | D7 | Composable roles | **Yes**: any combination of local socket, network listener and upstream, chosen in the config. |
 
 ## Prior art
@@ -125,10 +126,10 @@ does today, and which phase closes the gap.
 | S4 | Untrusted builds cannot poison trusted namespaces | CREEP, GHA cache poisoning | n/a | R1 (D2); documented deployment pattern in the book |
 | S5 | Secrets never stored in clear on the server | Buck2, bazel-remote htpasswd | n/a | R1: `token_sha256` |
 | S6 | Credential rotation without downtime | ops | n/a | R1: SIGHUP reloads identities; TLS cert reload R4 |
-| S7 | Integrity: corruption is detected, not served | ccache XXH3, Q-STORE-6 | no checksums | R2: CRC32C in v2 records |
-| S8 | Provenance: who wrote an entry; purge by writer | BuildBuddy, Buildbarn | none | R2: writer id in v2 records; R4 purge verbs |
+| S7 | Integrity: corruption is detected, not served | ccache XXH3, Q-STORE-6 | no checksums | R2: CRC32C in every record |
+| S8 | Provenance: who wrote an entry; purge by writer | BuildBuddy, Buildbarn | none | R2: writer in every record, purge verbs |
 | S9 | Signed entries, so the server need not be trusted | Nix narinfo, Turborepo HMAC | none | R5 (optional) |
-| S10 | No amplification of a single host's mistake: a bad namespace can be dropped | ops | n/a | R4: purge namespace; min-timestamp cut-off |
+| S10 | No amplification of a single host's mistake: a bad namespace can be dropped | ops | n/a | R2: `PURGE NS`, `PURGE WRITER`, `CUTOFF` (done) |
 
 ### Throughput and latency
 
@@ -166,10 +167,10 @@ does today, and which phase closes the gap.
 
 ```
                        ┌──────────── ecd process ─────────────────────────────┐
- ecd <socket> ───────▶ │ local front-end (Unix, protocol v0/v1, peer auth)     │──▶ local Store (v1 packs)
+ ecd <socket> ───────▶ │ local front-end (Unix, protocol v0/v1, peer auth)     │──▶ local Store (packs)
                        │                                                       │
- EKACACHED_CONFIG ───▶ │ network front-end(s) (TCP+TLS, protocol v2,           │──▶ CentralStore
-   listen[]            │   identities, limits)                                 │     (N shards of v1 packs; v2 in R2)
+ EKACACHED_CONFIG ───▶ │ network front-end(s) (TCP+TLS, network protocol,      │──▶ CentralStore
+   listen[]            │   identities, limits)                                 │     (N shards of packs)
                        │                                                       │
    upstream (R3) ────▶ │ upstream client: pool, read-ahead, coalescing,        │──▶ remote central ecd(s)
                        │   write-behind queue, breaker                         │
@@ -191,19 +192,19 @@ does today, and which phase closes the gap.
 ### Why the store work is split (R1 / R2)
 
 Writing a body outside the lock means reserving `[at, at+len)` in the active pack, releasing
-the lock, writing the bytes, and publishing the index entry under the lock again. With v1
-records this is not crash-safe: if the daemon dies mid-write, a scan of the unsealed pack
+the lock, writing the bytes, and publishing the index entry under the lock again. With the
+Go record format (lengths, key, value; no checksum) this is not crash-safe: if the daemon dies mid-write, a scan of the unsealed pack
 finds a complete-looking header followed by a half-written body and indexes it, so a later
 GET serves garbage. That breaks the store model's `indexSound` invariant on a plain daemon
 crash, not only on power loss. Holes left by a failed write cannot be truncated either,
 because later reservations may already sit after them.
 
-v2 records fix both: a CRC32C over header, key and value lets a scan reject a torn record,
-and a record whose CRC fails is skipped by its length (or, if the lengths are implausible,
-ends the scan as today). So the unlocked writes depend on the v2 format, and both change the
-store model. R1 therefore gets parallel writes from sharding alone, which changes nothing in
-the modelled store. R2 adds v2 records, unlocked writes and the `spec/store.qnt` changes
-together.
+Checksummed records fix both: a CRC32C over header, key and value lets a scan reject a torn
+record, and a record whose CRC fails is skipped by its length (or, if the lengths are
+implausible, ends the scan as before). A failed write that cannot be truncated is marked dead
+(`EKRD`). So the unlocked writes depend on the new format, and both change the store model.
+R1 therefore got parallel writes from sharding alone, which changed nothing in the modelled
+store. R2 added the new records, unlocked writes and the `spec/store.qnt` changes together.
 
 ### R2 decisions (2026-12-01)
 
@@ -211,8 +212,8 @@ together.
   protocol is not a "v2": it is version 1 like the Unix socket's (`HELLO n` with `n ≥ 1` gets
   `OK 1`; `HELLO 0` is `ERR version`), with ALPN `ekacache/1`. A future incompatible change
   bumps it.
-- **One record format everywhere.** The CRC32C/time/writer record (what this doc calls v2) is
-  the only format, under the plain `.pack`/`.hint` names, for the local store and every
+- **One record format everywhere.** The CRC32C/time/writer record (drafted as "v2 records")
+  is the only format, under the plain `.pack`/`.hint` names, for the local store and every
   central shard alike (ecd-store.md, adopted Q-STORE-6 and Q-STORE-16). The writer is empty
   locally. Old packs are not read: the store directory is emptied.
 - **The local store gets unlocked writes too.** It is the same code, and a local daemon serving
@@ -232,10 +233,10 @@ together.
   (`witnessPowerLossFallback`), even with fsync on seal; the value is still a complete one for
   that key (`indexSound`).
 
-### Protocol v2 in one paragraph
+### The network protocol in one paragraph
 
-After the TLS handshake the client sends `HELLO 2`, then `AUTH <token>` unless its client
-certificate already names an identity. GET, HAS and PUT keep their v1 shapes. The server
+After the TLS handshake the client sends `HELLO 1`, then `AUTH <token>` unless its client
+certificate already names an identity. GET, HAS and PUT keep their Unix socket shapes. The server
 picks the namespaces: GET and HAS search the identity's `read` list in order, PUT writes its
 `write` namespace. Errors that leave the stream in a known state get `ERR <code>\n` and the
 connection stays open (`denied`, `busy`, `badkey`, `internal`); errors that do not get
@@ -256,8 +257,8 @@ this outline, the behaviour doc wins; the differences are noted inline.
 2. **Read-ahead.** ec pipelines GETs (`r/ o/ d/ e/` on a cc hit, the rustc `o/`+`e/` pair,
    256 at a time in `ec cache`). The misses already buffered behind a local miss go upstream
    as one batch per server, and replies are kept in request order (T3). R3b sends a batch as
-   pipelined v2 GETs (or HASes) on one connection rather than a new `GETS`/`HASS` verb:
-   protocol v2 already pipelines, so a batch verb would add wire rules for no fewer round
+   pipelined GETs (or HASes) on one connection rather than a new `GETS`/`HASS` verb:
+   the network protocol already pipelines, so a batch verb would add wire rules for no fewer round
    trips (decided 2026-12-01). A batch is capped at 64 keys and 32 KiB of requests.
 3. **Coalescing.** Identical keys in flight share one upstream request (T8).
 4. **Write-behind.** A local PUT is acknowledged after the local write, as today, then
@@ -315,11 +316,11 @@ to come: `reloadIdentities`, and replaying `remote.qnt` traces against the daemo
 
 | Phase | Ships | Exit criterion |
 |---|---|---|
-| **R1** | `EKACACHED_CONFIG`; sharded central store on v1 packs; TCP+TLS listener; protocol v2 GET/HAS/PUT/PING/STATS with AUTH; identities, namespaces, mTLS and token auth; network hardening (handshake/idle/IO timeouts, connection caps total and per identity, `max_put_memory` with `ERR busy`); accept-error retry everywhere (Q-DAEMON-5); streaming IDS hash (Q-ID-2); SIGHUP identity reload in config mode; book pages | tests for every rule in `ecd-remote.md` R1 sections pass; the local protocol tests are unchanged and pass; clippy clean |
+| **R1** | `EKACACHED_CONFIG`; sharded central store (on the Go record format until R2); TCP+TLS listener; network protocol GET/HAS/PUT/PING/STATS with AUTH; identities, namespaces, mTLS and token auth; network hardening (handshake/idle/IO timeouts, connection caps total and per identity, `max_put_memory` with `ERR busy`); accept-error retry everywhere (Q-DAEMON-5); streaming IDS hash (Q-ID-2); SIGHUP identity reload in config mode; book pages | tests for every rule in `ecd-remote.md` R1 sections pass; the local protocol tests are unchanged and pass; clippy clean |
 | **R2** | one record format (CRC32C, writer, timestamp) for every store, protocol version 1 kept (§R2 decisions); body writes outside the shard lock; `spec/store.qnt` extended (reservations, torn records); purge by namespace or writer; min-timestamp invalidation | Quint traces replay against the store; crash tests with torn reservations |
 | **R3a** | upstream client in the local ecd: pool, read-through and backfill, coalescing, HAS forwarding, write-behind, breaker, rendezvous hashing, `up_*` STATS | a two-host test (two local ecds, one central) shows cross-host hits; killing the central server never fails or stalls a build |
 | **R3b** | read-ahead as pipelined batches; `spec/remote.qnt` with CI simulation; no in-process upstream (loopback instead) | timing tests show a pipelined run of misses costs one round trip; `remote.qnt` safety holds and its witnesses are reached |
-| R4 | operations: Prometheus `/metrics` and HTTP health on an admin listener, graceful drain, TLS certificate reload, token-bucket rate limits per identity, admin verbs (purge, per-namespace stats), NixOS module and deployment guide | load test: N clients pipelining GET/PUT at line rate with bounded RSS |
+| R4 | operations: Prometheus `/metrics` and HTTP health on an admin listener, graceful drain, TLS certificate reload, token-bucket rate limits per identity, admin verbs (per-namespace stats; purges shipped in R2), NixOS module and deployment guide | load test: N clients pipelining GET/PUT at line rate with bounded RSS |
 | R5 (optional) | ed25519-signed entries (writer signs `(ns, key, BLAKE3(value))`, readers verify against trusted keys); object-storage cold tier | needs its own sign-off |
 
 ## Dependencies added in R1
