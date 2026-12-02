@@ -710,9 +710,9 @@ value fetched this way is held twice on that host.
 ### Q-REMOTE-2: Last write wins inside a namespace
 
 **Current behavior**: Two identities that write the same namespace overwrite each other's
-entries; the newest PUT of a stored key wins (the store rule; with R2's unlocked writes,
-"newest" is the record that reserved later, ecd-store.md §Put). Since R2 each record names its writer,
-and an admin can purge one writer's entries (§Purges).
+entries: of two PUTs of one stored key, the one whose record reserved later wins
+(ecd-store.md §Put). Each record names its writer, so an admin can purge one writer's entries
+(§Purges).
 
 **Impact**: Within one namespace, every writer is trusted equally. That is the trust model
 (D2): give writers that do not trust each other different namespaces.
