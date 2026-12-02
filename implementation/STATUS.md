@@ -38,7 +38,26 @@ Signed off 2026-11-30 (decisions D1–D7), branch `ecd-remote`.
 | R3a | **Code and tests done.** The `upstream` config section (`config.rs`) and the upstream client (`upstream.rs`): rendezvous hashing, connection pools, deadlines, read-through with backfill and coalescing, HAS forwarding, the write-behind queue, the breaker, and the `up_*` STATS fields (`server/mod.rs`). Tests: `tests/upstream.rs` (two local ecds and a central one in-process), unit tests in `config.rs` and `upstream.rs`. Book: [A central cache server](../book/src/setup/central-cache.md) §Connecting build hosts. |
 | R3b | **Code and tests done.** Read-ahead (`server/mod.rs` candidates and memory, `upstream.rs` batches per server, `Store::contains`, `LineReader::peek_lines`). Tests: four more in `tests/upstream.rs`, two of them timing a slow link (each fails with read-ahead off). `spec/remote.qnt` with seven scenario tests, six witnesses and CI simulation. The in-process upstream was dropped (loopback instead). |
 | R2 | **Code and tests done.** One record format for every store (`store/record.rs`, `crc32c.rs`): CRC32C, write time, writer; PUT as reserve, unlocked write and publish with deferred seals (`store/write.rs`); torn-record scan (`store/load.rs`); GET CRC check while streaming (`store/read.rs`, `server/mod.rs`, `net/mod.rs`); purge verbs, admin identities and `PURGES` (`central.rs`, `config.rs`). Protocol stays version 1 (ALPN `ekacache/1`). `spec/store.qnt` gained reservations, failed writes and torn records; `tests/store_itf.rs` replays it. Tests: `tests/store.rs`, `tests/legacy_store.rs`, `tests/remote.rs`, `tests/serve.rs`. |
-| R4, R5 | not started. Next: R4. |
+| R4 | **Code and tests done.** The admin endpoint (`admin.rs`) with `/metrics` (`metrics.rs`), `/healthz`, `/readyz`; per-prefix key and live-byte counts in the store (`store/mod.rs` `Prefixes`); per-identity counters and token buckets, throttle then `ERR busy` (`net/mod.rs` `IdentState`); the drain on SIGINT/SIGTERM with a config (`daemon.rs`, `net/mod.rs`, `Upstream::pending`); SIGHUP also reloads TLS files and limits. A load test (`examples/load.rs`) found and the fix landed for a stall: tokio-rustls held the tail of a GET body until the next write (now the TLS stream is flushed after every reply). NixOS module (`nixos/module.nix`, evaluated, not run under systemd). Tests: seven more in `tests/remote.rs`, `tests/daemon.rs` (admin endpoint and drain through the binary), `tests/upstream.rs` (`pending`), unit tests in `admin.rs`, `metrics.rs`, `backoff.rs`, `config.rs`. Book: [Monitoring](../book/src/operating/monitoring.md) §Metrics and health checks, [A central cache server](../book/src/setup/central-cache.md) §Rate limits, §Shutting down, [NixOS](../book/src/setup/nixos.md). No Quint model (decision in 14 §R4 decisions). |
+| R5 | not started (optional; needs its own sign-off). |
+
+### R4 load test (2026-12-02)
+
+`cargo run --release -p ekacached --example load -- target/release/ecd <clients> 10 <value> <depth>`:
+one release `ecd` (16 shards, central only) and the client threads on the same 24-thread Linux
+host over loopback TLS 1.3. Each client pipelines `depth` PUTs, then `depth` GETs of the same
+keys. Client and server share the CPUs, so these figures are a lower bound.
+
+| Clients | Value | Depth | Requests/s | Payload | Peak RSS of ecd |
+|---|---|---|---|---|---|
+| 64 | 4 KiB | 32 | 196 000 | 766 MiB/s | 181 MiB |
+| 512 | 4 KiB | 32 | 186 000 | 726 MiB/s | 239 MiB |
+| 1024 | 4 KiB | 8 | 178 000 | 695 MiB/s | 191 MiB |
+| 256 | 64 KiB | 8 | 31 000 | 1 953 MiB/s | 122 MiB |
+| 32 | 1 MiB | 4 | 2 200 | 2 231 MiB/s | 183 MiB |
+
+RSS grows with the index (about 2 million keys written per 4 KiB run), not with the number of
+connections or the value size. Before the flush fix, the 1 MiB run stalled within seconds.
 
 ## Test results (historical, before legacy removal)
 
