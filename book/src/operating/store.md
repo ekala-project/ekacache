@@ -41,8 +41,11 @@ older value is still validated like any other entry.
   tier are synced too.
 - Individual writes to the active pack are **not** synced. After a power loss, the latest
   entries can be lost, and an older value of a key can come back.
-- At startup, `ecd` checks the pack that was active, truncates a partial last record
-  (`pack N: truncating torn tail …`) and seals it.
+- Every record carries a checksum. At startup, `ecd` checks each pack that was still being
+  written, skips records whose write was cut off (`pack N: skipped M torn records`),
+  truncates a partial last record (`pack N: truncating torn tail …`) and seals it.
+- Every read checks the checksum as the value is sent. A value that fails is dropped from
+  the index and logged as `crc <key>: mismatch in pack N`; the client sees a miss.
 
 None of this affects build correctness: every lookup is validated, and a lost entry is a
 miss.
@@ -66,7 +69,11 @@ The store is only a cache. Builds never depend on it for correctness. To start o
 ```
 
 Stop `ecd` first. `ecd` creates the directories again when it starts. There is no command to
-delete individual entries.
+delete individual entries on a build host; a central server has
+[purges](../setup/central-cache.md#purging-entries).
+
+Packs written by an `ecd` built before 2026-12-01 use an older format that this `ecd` cannot
+read. Wipe the store as above when upgrading from such a build.
 
 ## Restarts and counters
 

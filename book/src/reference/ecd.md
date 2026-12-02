@@ -60,4 +60,4 @@ To stderr, as `YYYY/MM/DD HH:MM:SS <message>`. See
 
 `ec` and `ecd` talk a line protocol over the socket. The one request that is useful by hand
 is `STATS`; see [Monitoring](../operating/monitoring.md#daemon-statistics). A central server
-speaks protocol version 2 over TLS (ALPN `ekacache/2`) on its network listeners.
+speaks the network protocol, version 1, over TLS (ALPN `ekacache/1`) on its network listeners.

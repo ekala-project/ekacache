@@ -124,6 +124,8 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `evicted pack 000012 (X MiB, Y MiB live)` | a pack deleted to stay within budget |
 | `removed empty pack 000012` | housekeeping |
 | `pack 000012: truncating torn tail at N (was M)` | recovery after a crash |
+| `pack 000012: skipped N torn records` | recovery after a crash: writes that were cut off |
+| `crc <key>: mismatch in pack 000012` | a stored value failed its checksum; it was dropped and served as a miss. Repeated lines point at a failing disk |
 | `put <key>: <error>` | a write failed, usually a full disk |
 | `upstream <addr>: unreachable (<error>); local only for <d>` | a central server failed repeatedly and is skipped for `<d>` |
 | `upstream <addr>: back` | the retry after that period worked |

@@ -79,6 +79,22 @@ Network connections are hardened by default. Override any of these under `"limit
 
 An identity can also have its own `max_connections`.
 
+## Purging entries
+
+An identity with `"admin": true` can drop entries from the central store:
+
+| Request | Drops |
+|---|---|
+| `PURGE NS <ns>` | everything stored under namespace `<ns>` until now |
+| `PURGE WRITER <name>` | everything identity `<name>` wrote until now, in any namespace |
+| `CUTOFF <unix-ns>` | everything written before that time (nanoseconds since 1970) |
+
+Each replies `OK <n>`, the number of entries dropped. Other identities get `ERR denied`. A
+purge is kept in `store.dir/PURGES` and survives restarts; writes that arrive after it are
+kept. Use `PURGE WRITER` when a credential leaked: revoke it with `SIGHUP` first, then purge
+what it wrote. Build hosts that already fetched a purged value keep their local copy until
+they evict it or their store is wiped.
+
 ## Rotating credentials
 
 Edit the file and send `SIGHUP`. `ecd` swaps in the new identities and logs
@@ -93,6 +109,10 @@ The central store is split into `shards` independent pack stores under `store.di
 an equal share of the budget. The shard count is written to `store.dir/SHARDS` when the store
 is created and cannot change afterwards: to use a different count, start with an empty
 directory.
+
+Each record names the identity that wrote it and carries a checksum, checked on every read.
+The network `STATS` line counts failed checks in `crc_errors`; see
+[Monitoring](../operating/monitoring.md#the-daemon-log) for the log line.
 
 ## Connecting build hosts
 
