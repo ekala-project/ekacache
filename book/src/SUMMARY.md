@@ -14,6 +14,7 @@
 - [Configuring ecd](setup/configuring-ecd.md)
 - [Security and trust](setup/security.md)
 - [A central cache server](setup/central-cache.md)
+- [NixOS](setup/nixos.md)
 
 # Using the cache in builds
 

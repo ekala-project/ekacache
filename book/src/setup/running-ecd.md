@@ -66,8 +66,8 @@ able to create or write `/nix/var/nix/ekacache`.
 
 ## Example: a systemd unit
 
-ekacache does not ship a service unit or a NixOS module yet. The following is an example to
-adapt, not a tested file:
+On NixOS, use the [module](nixos.md). Elsewhere, the following is an example to adapt, not a
+tested file:
 
 ```ini
 # /etc/systemd/system/ecd.service
@@ -83,7 +83,7 @@ Group=ekacache
 StateDirectory=ekacache
 Environment=XDG_CACHE_HOME=/var/lib/ekacache
 Environment=EKACACHED_SIZE=100G
-# ecd exits 0 on some fatal accept errors, so restart it on any exit
+# restart it whatever the exit status
 Restart=always
 # a clean stop waits for pending pack moves to the cold tier
 TimeoutStopSec=10min
@@ -94,13 +94,15 @@ WantedBy=multi-user.target
 
 The settings that matter:
 
-- **`Restart=always`.** If `ecd` runs out of file descriptors it shuts down cleanly with exit
-  status 0, so `Restart=on-failure` would leave it down.
+- **`Restart=always`.** `ecd` retries accept errors such as running out of file descriptors
+  instead of exiting, but restart it whatever the exit status.
 - **A generous stop timeout.** On SIGTERM `ecd` waits for pending demotions to the cold tier,
   which can take minutes when that tier is on another filesystem. A second SIGTERM is
   ignored; SIGKILL is safe, and the next start recovers the unsealed pack.
-- **Don't send SIGHUP.** `ecd` has no reload signal. SIGHUP terminates it without sealing
-  the active pack. Recovery at the next start handles that, but it is not a reload.
+- **Don't send SIGHUP** unless `EKACACHED_CONFIG` has `listen` entries, where it
+  [reloads the file](central-cache.md#rotating-credentials). Otherwise SIGHUP terminates
+  `ecd` without sealing the active pack. Recovery at the next start handles that, but it is
+  not a reload.
 - **`/nix/var/nix/ekacache` must be writable** by the service user, or created for it in
   advance.
 
@@ -109,8 +111,10 @@ The settings that matter:
 SIGINT or SIGTERM:
 
 1. stops accepting connections and removes the socket;
-2. waits for pending demotions and evictions;
-3. seals the active pack, and exits 0.
+2. with `EKACACHED_CONFIG` set, [drains](central-cache.md#shutting-down) network connections
+   and the upload queue, for up to `drain_timeout_ms`;
+3. waits for pending demotions and evictions;
+4. seals the active pack, and exits 0.
 
 Open connections are dropped without replies. The builds behind them see a miss and compile
 normally.
