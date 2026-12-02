@@ -299,6 +299,15 @@ impl CentralStore {
         self.shards.iter().map(Store::crc_errors).sum()
     }
 
+    /// `ecd-remote.md` §Metrics: every shard's figures, summed.
+    pub fn figures(&self) -> crate::store::StoreFigures {
+        let mut acc = crate::store::StoreFigures::default();
+        for s in &self.shards {
+            acc.add(s.figures());
+        }
+        acc
+    }
+
     /// The figures of every shard, summed.
     pub fn stats(&self) -> Stats {
         self.shards.iter().fold(Stats::default(), |mut acc, s| {

@@ -126,6 +126,57 @@ pub struct Stats {
     pub live: i64,
 }
 
+/// A store's figures for `ecd-remote.md` §Metrics; a central store sums its shards.
+#[derive(Debug, Clone, Default)]
+pub struct StoreFigures {
+    pub stats: Stats,
+    /// bytes of packs per tier
+    pub tier_bytes: Vec<i64>,
+    /// budget per tier, 0 = unbounded
+    pub budgets: Vec<i64>,
+    pub crc_errors: i64,
+    /// (prefix, keys, live bytes)
+    pub prefixes: Vec<(Vec<u8>, i64, i64)>,
+}
+
+impl StoreFigures {
+    /// Add another store's figures (a shard) to these. Prefixes are merged by name; past
+    /// [`MAX_PREFIXES`] distinct names the rest count under `_other`.
+    pub fn add(&mut self, o: StoreFigures) {
+        self.stats.keys += o.stats.keys;
+        self.stats.packs += o.stats.packs;
+        self.stats.bytes += o.stats.bytes;
+        self.stats.live += o.stats.live;
+        self.crc_errors += o.crc_errors;
+        sum_into(&mut self.tier_bytes, &o.tier_bytes);
+        sum_into(&mut self.budgets, &o.budgets);
+        for (p, k, l) in o.prefixes {
+            let named = self.prefixes.iter().filter(|e| e.0 != OTHER_PREFIX).count();
+            let p = if self.prefixes.iter().any(|e| e.0 == p) || named < MAX_PREFIXES {
+                p
+            } else {
+                OTHER_PREFIX.to_vec()
+            };
+            match self.prefixes.iter_mut().find(|e| e.0 == p) {
+                Some(e) => {
+                    e.1 += k;
+                    e.2 += l;
+                }
+                None => self.prefixes.push((p, k, l)),
+            }
+        }
+    }
+}
+
+fn sum_into(acc: &mut Vec<i64>, add: &[i64]) {
+    if acc.len() < add.len() {
+        acc.resize(add.len(), 0);
+    }
+    for (a, b) in acc.iter_mut().zip(add) {
+        *a += b;
+    }
+}
+
 impl fmt::Display for Stats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -150,6 +201,64 @@ pub(crate) struct Inner {
     /// the writer names `Loc::writer` indexes; 0 is the empty name
     pub writers: Vec<Box<[u8]>>,
     pub writer_ids: HashMap<Box<[u8]>, u32>,
+    /// keys and live bytes per key prefix (`ecd-remote.md` §Metrics)
+    pub prefixes: Prefixes,
+}
+
+/// Most distinct prefixes a store lists; later ones count under [`OTHER_PREFIX`].
+pub const MAX_PREFIXES: usize = 256;
+/// The prefix of keys whose prefix is not listed.
+pub const OTHER_PREFIX: &[u8] = b"_other";
+
+/// Index entries and their value bytes per key prefix: the bytes before the first `/`, if
+/// they are 1 to 64 of `[A-Za-z0-9._-]`; else, and after [`MAX_PREFIXES`] distinct ones,
+/// [`OTHER_PREFIX`] (`ecd-remote.md` §Metrics).
+#[derive(Debug, Default)]
+pub struct Prefixes {
+    ids: HashMap<Box<[u8]>, usize>,
+    /// (prefix, keys, live bytes), in the order first seen
+    pub list: Vec<(Box<[u8]>, i64, i64)>,
+}
+
+impl Prefixes {
+    fn slot(&mut self, key: &[u8]) -> usize {
+        let p = match memchr_slash(key) {
+            Some(i)
+                if (1..=64).contains(&i)
+                    && key[..i]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) =>
+            {
+                &key[..i]
+            }
+            _ => OTHER_PREFIX,
+        };
+        if let Some(&i) = self.ids.get(p) {
+            return i;
+        }
+        let p = if self.list.len() >= MAX_PREFIXES {
+            if let Some(&i) = self.ids.get(OTHER_PREFIX) {
+                return i;
+            }
+            OTHER_PREFIX
+        } else {
+            p
+        };
+        let i = self.list.len();
+        self.list.push((p.into(), 0, 0));
+        self.ids.insert(p.into(), i);
+        i
+    }
+
+    fn add(&mut self, key: &[u8], keys: i64, live: i64) {
+        let i = self.slot(key);
+        self.list[i].1 += keys;
+        self.list[i].2 += live;
+    }
+}
+
+fn memchr_slash(key: &[u8]) -> Option<usize> {
+    key.iter().position(|&b| b == b'/')
 }
 
 impl Inner {
@@ -183,7 +292,18 @@ impl Inner {
         if let Some(p) = self.packs.get_mut(&old.pack) {
             p.live -= i64::from(old.len);
         }
+        self.prefixes.add(key, -1, -i64::from(old.len));
         Some(old)
+    }
+
+    /// Make `loc` the entry of `key` (replacing any), adding its bytes to its pack's `live`.
+    pub fn index_insert(&mut self, key: &[u8], loc: Loc) {
+        self.unindex(key);
+        self.index.insert(key.into(), loc);
+        if let Some(p) = self.packs.get_mut(&loc.pack) {
+            p.live += i64::from(loc.len);
+        }
+        self.prefixes.add(key, 1, i64::from(loc.len));
     }
 }
 
@@ -435,6 +555,34 @@ impl Store {
     /// The tiers as configured.
     pub fn tiers(&self) -> &[Tier] {
         &self.shared.tiers
+    }
+
+    /// Bytes of packs per tier, the active pack included.
+    pub fn tier_bytes(&self) -> Vec<i64> {
+        self.shared.read().totals.clone()
+    }
+
+    /// (prefix, keys, live bytes) per key prefix, in the order first seen (`ecd-remote.md`
+    /// §Metrics).
+    pub fn prefixes(&self) -> Vec<(Vec<u8>, i64, i64)> {
+        self.shared
+            .read()
+            .prefixes
+            .list
+            .iter()
+            .map(|(p, k, l)| (p.to_vec(), *k, *l))
+            .collect()
+    }
+
+    /// Everything `ecd-remote.md` §Metrics shows of a store.
+    pub fn figures(&self) -> StoreFigures {
+        StoreFigures {
+            stats: self.stats(),
+            tier_bytes: self.tier_bytes(),
+            budgets: self.tiers().iter().map(|t| t.budget).collect(),
+            crc_errors: self.crc_errors(),
+            prefixes: self.prefixes(),
+        }
     }
 
     /// `Close`: refuse further Puts, let the demoter finish every pending demotion, then seal

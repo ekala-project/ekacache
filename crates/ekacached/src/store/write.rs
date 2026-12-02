@@ -459,10 +459,7 @@ fn index(s: &Shared, inner: &mut Inner, key: &[u8], loc: Loc) {
     if s.purged(key, inner.writer(loc.writer), loc.time) {
         return;
     }
-    inner.index.insert(key.into(), loc);
-    if let Some(p) = inner.packs.get_mut(&loc.pack) {
-        p.live += i64::from(loc.len);
-    }
+    inner.index_insert(key, loc);
 }
 
 /// Seal `id` if it is not the active pack, has no reservations left and has no hint yet (or
