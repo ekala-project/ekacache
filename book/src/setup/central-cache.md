@@ -76,8 +76,31 @@ Network connections are hardened by default. Override any of these under `"limit
 | `idle_timeout_ms` | `300000` | an authenticated connection waiting for a request |
 | `io_timeout_ms` | `30000` | a read or write inside a request that makes no progress |
 | `max_put_memory` | `"1G"` | upload bodies held in memory at once; over it, a PUT gets `ERR busy` |
+| `throttle_max_ms` | `1000` | the longest a request waits for its identity's rate limit before it gets `ERR busy` |
+| `drain_timeout_ms` | `10000` | the longest a shutdown waits for connections and uploads to finish |
 
 An identity can also have its own `max_connections`.
+
+## Rate limits
+
+An identity can be limited to a request rate, a byte rate, or both:
+
+```json
+{ "name": "pr", "token_sha256": "…", "read": ["ci", "pr"], "write": "pr",
+  "requests_per_second": 500, "bytes_per_second": "200M" }
+```
+
+`requests_per_second` counts GET, HAS and PUT requests. `bytes_per_second` counts the value
+bytes a GET sends and a PUT uploads; it takes a size like `size` does (`<n>[M|G|T]`, plain is
+GiB). `0`, the default, means unlimited. All of an identity's connections share its limits.
+PING, STATS and purges are free.
+
+The limits are token buckets that hold one second's worth and refill continuously, so short
+bursts pass at full speed. A request over the limit first waits, up to `throttle_max_ms`; the
+time spent waiting is the `ekacache_net_throttled_seconds_total` metric. If it would have to
+wait longer, it gets `ERR busy` and the connection stays open. Build hosts treat a slow or
+busy server as a miss and compile locally, so keep `throttle_max_ms` below their
+`deadline_ms`.
 
 ## Purging entries
 
@@ -97,11 +120,37 @@ they evict it or their store is wiped.
 
 ## Rotating credentials
 
-Edit the file and send `SIGHUP`. `ecd` swaps in the new identities and logs
-`reload <path>: <n> identities`. Connections that are already open keep working under their
-identity's new permissions. If the identity was removed, the connection's next request is
-refused and the connection is closed. If the new file is invalid, `ecd` logs why and keeps
-the old identities. Changes to `listen`, `store` or `limits` need a restart.
+Edit the file and send `SIGHUP` (`systemctl reload`). `ecd` reads the whole file again and
+logs `reload <path>: <n> identities`.
+
+- **Identities.** Connections that are already open keep working under their identity's new
+  permissions and rate limits. If the identity was removed, the connection's next request is
+  refused and the connection is closed.
+- **TLS files.** Every listener's `cert`, `key` and `client_ca` are read again, even if their
+  paths did not change, so renewing a certificate in place and sending `SIGHUP` is enough.
+  New connections use the new files; open ones keep their session.
+- **Limits.** Take effect for new connections and requests. Connections over a lowered
+  `max_connections` are not closed.
+
+If the new file is invalid, or a TLS file cannot be read, `ecd` logs why and keeps the whole
+old configuration. Changes to the `listen` addresses, `store`, `upstream` or `admin_listen`
+need a restart; `ecd` logs that and keeps the old ones.
+
+## Shutting down
+
+With `EKACACHED_CONFIG` set, SIGINT and SIGTERM drain before `ecd` exits:
+
+1. `ecd` logs `draining for up to <d>`, and `/readyz` on the
+   [admin endpoint](../operating/monitoring.md#metrics-and-health-checks) answers `503`, so a
+   load balancer stops sending new clients.
+2. It stops accepting connections. Connections that have not authenticated yet are closed.
+   The others finish the requests they have already sent, then close cleanly.
+3. A build host's daemon keeps uploading its queue to its upstream.
+4. When no network connection is left and nothing is queued, `ecd` logs `drained`, seals its
+   stores and exits 0. After `drain_timeout_ms` it gives up, logs
+   `drain timed out: <n> connections, <m> uploads left`, and exits 0 anyway.
+
+Give a service manager more time than `drain_timeout_ms` before it sends SIGKILL.
 
 ## The store
 

@@ -45,6 +45,51 @@ reset when `ecd` restarts.
 queueing, which is what slots are for. If it persists while nothing is compiling, see
 [Troubleshooting](troubleshooting.md#builds-hang).
 
+## Metrics and health checks
+
+With `"admin_listen": "127.0.0.1:9643"` in the
+[`EKACACHED_CONFIG` file](../setup/central-cache.md#turning-it-on), `ecd` serves plain HTTP on
+that address, for a build host as well as a central server. It has no TLS and no
+authentication, so bind it to loopback or a private network.
+
+| Path | Reply |
+|---|---|
+| `/metrics` | Prometheus text format |
+| `/healthz` | `200 ok` while the process is up |
+| `/readyz` | `200 ready`, or `503 draining` once a shutdown has started |
+
+A Prometheus scrape job:
+
+```yaml
+scrape_configs:
+  - job_name: ekacache
+    static_configs:
+      - targets: ["cache.example:9643"]
+```
+
+The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
+
+| Family | What |
+|---|---|
+| `ekacache_build_info`, `ekacache_start_time_seconds`, `ekacache_draining` | the process |
+| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums |
+| `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
+| `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
+| `ekacache_upstream_*` | the `up_*` figures, with an upstream |
+| `ekacache_net_*` | connections, refusals, TLS errors, `denied`, `busy`, upload memory |
+| `ekacache_net_*{identity}` | per identity: requests by `verb`, hits, bytes received and sent, rate-limit refusals and time spent throttled |
+
+Some useful expressions:
+
+```promql
+# central hit rate per identity
+rate(ekacache_net_hits_total[5m]) / on(identity) rate(ekacache_net_requests_total{verb="get"}[5m])
+# who is being rate limited
+rate(ekacache_net_throttled_seconds_total[5m]) > 0
+# a disk going bad
+increase(ekacache_store_crc_errors_total[1h]) > 0
+```
+
 ## Per-compile log
 
 Set `EKACACHE_LOG` to a file and `ec` appends one line per C, C++, Rust or Go invocation:
@@ -131,6 +176,9 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `upstream <addr>: back` | the retry after that period worked |
 | `upstream <addr>: uploads denied` | the identity cannot write; uploads to that server stop |
 | `upstream fill <key>: <error>` | a value fetched upstream could not be stored locally |
+| `admin listening on http <addr>` | the admin endpoint is up |
+| `reload <path>: <n> identities` / `reload <path>: <problem>` | after SIGHUP: the new file is in use, or it was rejected and the old one kept |
+| `draining for up to <d>`, then `drained` or `drain timed out: …` | a [shutdown with a config](../setup/central-cache.md#shutting-down) |
 
 ## A quick end-to-end check
 
