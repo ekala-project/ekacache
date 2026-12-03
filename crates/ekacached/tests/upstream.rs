@@ -350,16 +350,16 @@ fn a_read_only_identity_stops_uploading_after_denied() {
 #[test]
 fn a_full_queue_drops_uploads() {
     let files = Files::new();
-    // nothing listens: the uploader fails slowly while PUTs pile up
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // a listener that never accepts: the kernel completes the TCP handshake, the TLS one never
+    // starts, so each upload waits out its deadline while PUTs pile up (a closed port would be
+    // refused at once and the queue could empty before the check below)
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
     let a = local(upstream_cfg(
         &files,
         addr,
         "ci.token",
-        r#""queue_entries": 2, "upload": true"#,
+        r#""queue_entries": 2, "upload": true, "deadline_ms": 500"#,
     ));
     let mut c = a.connect();
     for i in 0..20 {
