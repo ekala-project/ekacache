@@ -3,6 +3,7 @@
 #   nix-build -A ekacache     # bin/ec and the mode symlink farm in libexec/ekacache; ecd in .ekacached
 #   nix-build -A ekacached    # bin/ecd
 #   nixosModules.ekacache     # the NixOS module (nixos/module.nix); it builds ecd with the system's pkgs
+#   nix-build -A tests.nixos  # VM test of the module (nixos/test.nix; Linux with KVM)
 #
 # EKACACHE_STORE_DIR is a build-time constant of ec (keys and the default socket derive from it), so
 # it is the store this package is built for: builtins.storeDir.
@@ -101,5 +102,9 @@ in
   nixosModules = {
     ekacache = ./nixos/module.nix;
     default = ./nixos/module.nix;
+  };
+  # an attribute set without recurseForDerivations, so nix-build without -A skips it too
+  tests = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+    nixos = import ./nixos/test.nix { inherit pkgs; };
   };
 }
