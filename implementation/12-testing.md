@@ -164,3 +164,14 @@ The `spec/` models stay as they are, and are the reference. They are not rewritt
 Not correctness, but they gate P10: `hyperfine` hit latency (`ec` vs `legacy-ec` on a
 trivial `.c`, Rust ecd behind both), ecd GET/PUT throughput, and IDS for 100 paths. The
 target is Rust ≤ legacy + 5% on hit latency, which includes the HELLO round trip (05).
+
+## Remote (R1–R4)
+
+The networked ecd ([14-ecd-remote.md](14-ecd-remote.md)) adds these layers:
+
+| Layer | What it proves | Where | Runs |
+|---|---|---|---|
+| integration | ecd-remote.md byte for byte: handshake, AUTH, namespaces, `ERR` codes, limits, timeouts, purges, rate limits, metrics, admin endpoint, drain, reload, upstream read-through, write-behind, breaker and read-ahead | `crates/ekacached/tests/remote.rs`, `upstream.rs`, `daemon.rs`; config messages in `config.rs` unit tests | every push |
+| model | `spec/remote.qnt` safety invariants and witnesses (no replay: the upstream's timing makes traces hard to drive) | the `quint` job | every push |
+| load | N TLS clients pipelining PUT/GET at a release `ecd`: throughput, no stalls, bounded RSS | `crates/ekacached/examples/load.rs`; results in [STATUS.md](STATUS.md) | by hand |
+| NixOS VM | `services.ekacache` under systemd and its hardening: a central server and two build hosts, admin endpoint over the network, write-behind then read-through, a sandboxed build reaching the socket, `systemctl reload`, `systemctl stop` draining and exiting 0, MISS with the server gone | `nixos/test.nix` (`nix-build -A tests.nixos`) | every push |

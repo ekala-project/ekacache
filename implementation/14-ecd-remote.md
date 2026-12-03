@@ -1,7 +1,8 @@
 # 14. ecd as a multi-client, networked cache
 
-Status: design, written 2026-11-30. R1, R2, R3a and R3b are implemented on branch
-`ecd-remote`; R4 and R5 have not started. Since 2026-12-01 there is one protocol version (1)
+Status: design, written 2026-11-30. R1 to R4 are implemented on branch `ecd-remote`
+([STATUS.md](STATUS.md) has the details and the load test); R5 has not started and needs its
+own sign-off. Since 2026-12-01 there is one protocol version (1)
 and one record format (§R2 decisions); until then the drafts called the network protocol
 "v2" and the new records "v2 records". The normative bytes are in
 [`behaviors/ecd-remote.md`](../behaviors/ecd-remote.md). This doc holds the reasoning, the

@@ -117,6 +117,9 @@ legacy binary on a cache hit of a trivial `.c` file:
   build both implementations for differential tests.
 - The legacy package is exposed as `legacy` for the harness, built from `legacy/` exactly as
   today.
+- (2026-12-02, R4.) `nixosModules.ekacache` is the NixOS module (`nixos/module.nix`,
+  `services.ekacache`), and `tests.nixos` its VM test (`nixos/test.nix`, Linux only). Both are
+  in attribute sets that `nix-build` without `-A` does not descend into.
 
 ## CI
 
@@ -129,6 +132,7 @@ legacy binary on a cache hit of a trivial `.c` file:
 | `bench` | hyperfine startup/hit latency vs legacy | nightly; gating from P10 |
 | `fuzz` | `cargo fuzz` targets for 60 s each (see 12) | nightly |
 | `macos` | `test` + `difftest` on macOS | from P9 |
+| `nixos` | `nix-build -A tests.nixos`: the NixOS module in a three-VM test | every push from R4 |
 
 Linux CI covers x86-64 and aarch64 (the protocol and on-disk formats are little-endian
 everywhere, but the aarch64 job proves that the LE header is no longer an accident).
