@@ -64,6 +64,20 @@ $ nix-shell --run 'cargo build --release -p ekacached && \
     cargo run --release -p ekacached --example load -- target/release/ecd 64 10 4096 32'
 ```
 
+To measure how much of a store is duplicate values (the question behind content addressing),
+point the `dups` example at every directory of one store: a local store's tiers, or a central
+`store.dir` and its `cold_dir`. It only reads, so it is safe on a live store.
+
+```console
+$ nix-shell --run 'cargo run --release -p ekacached --example dups -- \
+    [--decoded] [--top 10] ~/.cache/ekacache/packs'
+```
+
+It reports live versus superseded bytes, the bytes a store keeping one copy of each value
+would save (overall, within each central namespace, by key class and by value size), and the
+most duplicated values with some of their keys. `--decoded` also compares values after zstd
+decoding. The logic is `ekacached::store::survey`, tested in `tests/survey.rs`.
+
 ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 `scripts/gen-itf.sh` before the replay tests, or they pass with a "no traces" message.
 
