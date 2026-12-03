@@ -18,11 +18,19 @@ ekacache-core = { workspace = true, default-features = false }
 tokio.workspace = true
 rustix.workspace = true
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rustls.workspace = true
+blake3.workspace = true
+tokio-rustls.workspace = true
+webpki.workspace = true
 
 [dev-dependencies]
 ekacache-testkit.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

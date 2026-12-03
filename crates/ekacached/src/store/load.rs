@@ -1,14 +1,18 @@
 //! Startup: `OpenStore` and `load` (`ecd-store.md` §Startup: OpenStore and load, §Each start
-//! makes a new pack; quirks Q-STORE-2 (adopted), Q-STORE-4, Q-STORE-6, Q-STORE-9, Q-STORE-14,
-//! Q-STORE-15).
+//! makes a new pack; quirks Q-STORE-2 (adopted), Q-STORE-4, Q-STORE-6 (adopted), Q-STORE-9,
+//! Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::os::unix::fs::FileExt;
 
 use super::naming;
 use super::pack::{Loc, Pack};
-use super::record::{HINT_HEADER, REC_HEADER, parse_hint_header, parse_record_header};
-use super::{Inner, Shared, write};
+use super::record::{
+    HINT_HEADER, MAGIC, MAGIC_DEAD, REC_HEADER, parse_hint_header, parse_record_header,
+};
+use super::{Inner, MAX_KEY, MAX_VALUE, Shared, write};
+use crate::crc32c::Crc;
 use crate::goerr::GoErr;
 use crate::gofs;
 
@@ -59,6 +63,18 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
             s.log.logf(format_args!("removed empty pack {id:06}"));
         }
     }
+    // the purge rules, once every pack is loaded, so a purged record still hides older ones
+    if s.filter.is_some() {
+        let hit: Vec<Box<[u8]>> = inner
+            .index
+            .iter()
+            .filter(|(k, l)| s.purged(k, inner.writer(l.writer), l.time))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &hit {
+            inner.unindex(k);
+        }
+    }
     write::rotate(s, &mut inner, last.wrapping_add(1))
 }
 
@@ -76,14 +92,21 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
     if let Ok(hint) = File::open(ekacache_core::bytes::os_path(&s.name(tier, id, "hint"))) {
         load_hint(inner, id, size, hint);
         inner.totals[tier] += size;
+        if let Some(p) = inner.packs.get_mut(&id) {
+            p.sealed = true;
+        }
         // a hinted pack is never truncated or rewritten
         return Ok(());
     }
-    // unsealed (it was the active pack when the daemon stopped): scan, truncate a torn tail
+    // unsealed (it was being written when the daemon stopped): scan, truncate a torn tail
     let Some(file) = inner.packs.get(&id).map(|p| std::sync::Arc::clone(&p.file)) else {
         return Ok(());
     };
-    let off = scan(inner, id, size, &file);
+    let (off, skipped) = scan(inner, id, size, &file);
+    if skipped > 0 {
+        s.log
+            .logf(format_args!("pack {id:06}: skipped {skipped} torn records"));
+    }
     let mut size = size;
     if off != size {
         s.log.logf(format_args!(
@@ -109,88 +132,116 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
         if r.read_exact(&mut hdr).is_err() {
             break;
         }
-        let (klen, vlen, off) = parse_hint_header(&hdr);
-        let Some(key) = read_key(&mut r, klen) else {
+        let h = parse_hint_header(&hdr);
+        let Some(writer) = read_bytes(&mut r, u32::from(h.wlen)) else {
             break;
         };
-        // pack and hint are not fsynced in Go: after a crash the hint can outlive pack writes.
-        // Go's int64 arithmetic, wrapping included.
-        let end = (off as i64)
-            .wrapping_add(REC_HEADER as i64)
-            .wrapping_add(i64::from(klen))
-            .wrapping_add(i64::from(vlen));
-        if end > size {
+        let Some(key) = read_bytes(&mut r, h.klen) else {
+            break;
+        };
+        let head = REC_HEADER as u64 + u64::from(h.wlen) + u64::from(h.klen);
+        let end = h.off.saturating_add(head).saturating_add(u64::from(h.vlen));
+        if end > size as u64 {
             continue;
         }
         let loc = Loc {
             pack: id,
-            off: (off as u32)
-                .wrapping_add(REC_HEADER as u32)
-                .wrapping_add(klen),
-            len: vlen,
+            off: (h.off + head) as u32,
+            len: h.vlen,
+            writer: inner.intern(&writer),
+            time: h.time,
         };
-        add(inner, id, key, loc);
+        add(inner, id, &key, loc);
     }
 }
 
-/// The scan of an unsealed pack: index complete records in order, return the offset after the
-/// last complete one. A run of zero bytes scans as empty-key records (Q-STORE-6).
-fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> i64 {
-    let mut r = BufReader::with_capacity(1 << 20, file);
-    let mut off: i64 = 0;
+/// The scan of an unsealed pack (`ecd-store.md` §load): index the records whose CRC matches,
+/// step over dead and torn ones by their lengths, and stop at the first bytes that are not a
+/// plausible record. Returns where it stopped and how many records it skipped for their CRC.
+fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
+    let size = size as u64;
+    let mut off: u64 = 0;
+    let mut skipped = 0;
+    let mut buf = vec![0u8; 1 << 20];
     loop {
         let mut hdr = [0u8; REC_HEADER];
-        if r.read_exact(&mut hdr).is_err() {
+        if size - off < REC_HEADER as u64 || file.read_exact_at(&mut hdr, off).is_err() {
             break;
         }
-        let (klen, vlen) = parse_record_header(hdr);
-        let Some(key) = read_key(&mut r, klen) else {
-            break;
-        };
-        // Go discards vlen bytes through bufio and stops when the file ends first; the file
-        // size does not change under us, so check the bound and seek instead of reading
-        let end = off + REC_HEADER as i64 + i64::from(klen) + i64::from(vlen);
-        if end > size || r.seek_relative(i64::from(vlen)).is_err() {
+        let h = parse_record_header(&hdr);
+        let end = off + h.rec_len();
+        if (h.magic != MAGIC && h.magic != MAGIC_DEAD)
+            || h.klen == 0
+            || h.klen as usize > MAX_KEY
+            || i64::from(h.vlen) > MAX_VALUE
+            || end > size
+        {
             break;
         }
-        let loc = Loc {
-            pack: id,
-            off: (off as u32)
-                .wrapping_add(REC_HEADER as u32)
-                .wrapping_add(klen),
-            len: vlen,
-        };
-        add(inner, id, key, loc);
+        if h.magic == MAGIC_DEAD {
+            off = end;
+            continue;
+        }
+        let mut head = vec![0u8; usize::from(h.wlen) + h.klen as usize];
+        if file
+            .read_exact_at(&mut head, off + REC_HEADER as u64)
+            .is_err()
+        {
+            break;
+        }
+        let mut crc = Crc::new().update(&hdr[8..]).update(&head);
+        let mut at = off + h.head_len();
+        let mut io_ok = true;
+        while at < end {
+            let want = buf
+                .len()
+                .min(usize::try_from(end - at).unwrap_or(usize::MAX));
+            if file.read_exact_at(&mut buf[..want], at).is_err() {
+                io_ok = false;
+                break;
+            }
+            crc = crc.update(&buf[..want]);
+            at += want as u64;
+        }
+        if !io_ok {
+            break;
+        }
+        if crc.finish() == h.crc {
+            let (writer, key) = head.split_at(usize::from(h.wlen));
+            let loc = Loc {
+                pack: id,
+                off: (off + h.head_len()) as u32,
+                len: h.vlen,
+                writer: inner.intern(writer),
+                time: h.time,
+            };
+            add(inner, id, key, loc);
+        } else {
+            skipped += 1;
+        }
         off = end;
     }
-    off
+    (off as i64, skipped)
 }
 
-/// Read a `klen`-byte key, or `None` on a short read. Go allocates `klen` bytes up front (up
-/// to 4 GiB from a corrupt length, Q-STORE-6); this buffer only grows with the bytes actually
-/// there, so a length beyond the end of the file is the same short read without the
-/// allocation (the one deliberate deviation in the loader, implementation/04 §open_store).
-fn read_key(r: &mut impl Read, klen: u32) -> Option<Vec<u8>> {
-    let mut key = Vec::with_capacity((klen as usize).min(64 * 1024));
-    match r.take(u64::from(klen)).read_to_end(&mut key) {
-        Ok(n) if n == klen as usize => Some(key),
+/// Read `n` bytes, or `None` on a short read. The buffer only grows with the bytes actually
+/// there, so a corrupt length is a short read without a huge allocation.
+fn read_bytes(r: &mut impl Read, n: u32) -> Option<Vec<u8>> {
+    let mut b = Vec::with_capacity((n as usize).min(64 * 1024));
+    match r.take(u64::from(n)).read_to_end(&mut b) {
+        Ok(got) if got == n as usize => Some(b),
         _ => None,
     }
 }
 
-/// load()'s add: newest pack id wins whatever the load order; replaced bytes leave the old
-/// pack's `live`.
-fn add(inner: &mut Inner, id: u32, key: Vec<u8>, l: Loc) {
-    if let Some(old) = inner.index.get(key.as_slice()).copied() {
-        if old.pack > l.pack {
-            return;
-        }
-        if let Some(p) = inner.packs.get_mut(&old.pack) {
-            p.live -= i64::from(old.len);
-        }
+/// load()'s add: the later record wins (pack id, then offset) whatever the load order;
+/// replaced bytes leave the old pack's `live`.
+fn add(inner: &mut Inner, id: u32, key: &[u8], l: Loc) {
+    if let Some(old) = inner.index.get(key)
+        && (old.pack, old.off) > (l.pack, l.off)
+    {
+        return;
     }
-    inner.index.insert(key.into_boxed_slice(), l);
-    if let Some(p) = inner.packs.get_mut(&id) {
-        p.live += i64::from(l.len);
-    }
+    debug_assert_eq!(l.pack, id);
+    inner.index_insert(key, l);
 }

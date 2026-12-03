@@ -13,10 +13,11 @@ the original C++ and Go implementation (under `legacy/` until commit `86ea083`).
 |---|---|---|---|
 | `slots.qnt` (`slots`) | ecd's job-slot semaphore: grant rule, fewest-held-first fairness, hang-up release | `jigd/slots.go` | `ecd-slots.md` |
 | `slots.qnt` (`slotNesting`) | why a child ec must not take a slot while its parent holds one (`EKACACHE_SLOT`) | `jig/src/process.cc` | `ecd-slots.md`, `environment.md` |
-| `store.qnt` | the bitcask store: packs, hints, index, live accounting, tiers, demotion, crash/restart | `jigd/store.go` | `ecd-store.md` |
+| `store.qnt` | the bitcask store: packs, hints, index, live accounting, tiers, demotion, reservations with deferred seals, failed writes, torn records, crash/restart | `jigd/store.go`, then `crates/ekacached/src/store/` for Q-STORE-16 | `ecd-store.md` |
 | `ecd_protocol.qnt` | the line protocol per connection: pipelining, reply shapes, hang up on malformed input | `jigd/main.go` | `ecd-protocol.md` |
 | `twokey.qnt` | soundness of the two-key (k1 manifest → k2 artifacts) cache, absent-path tracking | `jig/src/manifest.cc`, `cc_mode.cc` | `ec-keys.md`, `ec-cc-mode.md` |
 | `gocache.qnt` | GOCACHEPROG put/get over ecd with concurrent go commands and eviction | `jig/src/gocache_mode.cc` | `ec-gocacheprog.md` |
+| `remote.qnt` | the local ecd's upstream: namespaces and trust, read-through with backfill, read-ahead batches, coalescing, the breaker, write-behind | `crates/ekacached/src/upstream.rs` (new in the port) | `ecd-remote.md` §Upstream, §Read-ahead |
 | `builder_rpc.qnt` | the `ec nix-store` client of builder-rpc-v0 (Nix worker protocol 1.38 subset) against an arbitrary daemon | `jig/src/nix_store_mode.cc` | `ec-nix-store.md` |
 
 ## Running
@@ -28,6 +29,7 @@ quint test spec/store.qnt
 quint test spec/ecd_protocol.qnt
 quint test spec/twokey.qnt
 quint test spec/builder_rpc.qnt
+quint test spec/remote.qnt
 
 # random simulation against the safety invariants
 quint run --main=slots       --invariant=safety       --max-steps=60 --max-samples=5000  spec/slots.qnt
@@ -38,6 +40,7 @@ quint run --invariant=sound  --max-steps=30 --max-samples=20000 spec/twokey.qnt
 quint run --invariant=entriesSound --max-steps=30 --max-samples=20000 spec/twokey.qnt
 quint run --invariant=safety --max-steps=30 --max-samples=10000 spec/gocache.qnt
 quint run --invariant=safety --max-steps=40 --max-samples=20000 spec/builder_rpc.qnt
+quint run --invariant=safety --max-steps=40 --max-samples=10000 spec/remote.qnt
 ```
 
 All of the above report no violation. `gocache.qnt` has no `run` tests; simulation alone covers it.
@@ -53,11 +56,21 @@ is reachable, so the safety properties are not holding vacuously.
 | slots | `witnessAbandonedWaiterGranted` | only with `CANCEL_ABANDONED = false` (Go): a waiter that hung up is still queued and will be granted (Q-SLOT-1) |
 | store | `witnessEviction` | the last tier deleted packs |
 | store | `witnessDemoted` | a pack moved to the cold tier |
-| store | `witnessPowerLossFallback` | only with `FSYNC_ON_SEAL = false` (Go): after power loss a sealed pack's hint points past its truncated end, so an older value is served |
+| store | `witnessPowerLossFallback` | after power loss an older value is served: with `FSYNC_ON_SEAL = false` (Go) because a sealed pack's hint points past its truncated end; with fsync because a deferred seal left the key out of an older pack's hint before the newer, unsynced record was lost (Q-STORE-16) |
+| store | `witnessDeferredSeal`, `witnessTornSkipped`, `witnessDead` | a pack sealed by its last publish; a scan that skipped a torn record; a failed write marked dead |
 | store | `idleWithinBudgetEvenAfterStart` | only with `KICK_AT_START = false` (Go): an idle store stays over budget after a restart |
 | twokey | `witnessReplay`, `witnessCachedFailure` | a replayed hit, and a replayed deterministic failure |
 | gocache | `witnessHit` | a get that returns a body |
 | builder_rpc | `witnessSubmitSuccess` | `submit` exits 0. Needs `--max-samples=200000` |
+| remote | `witnessCrossHostHit`, `witnessCoalesced`, `witnessBatch`, `witnessBreakerOpen`, `witnessDropped`, `witnessDenied` | a host served another host's build; a GET waiting on another connection's fetch; a batch of two keys in flight; an open breaker; a dropped upload; a read-only host's uploads denied |
+
+`remote.qnt` is new with the port, so it has no legacy source, and no trace replay yet: its
+traces need a controllable clock and fault injection in the test harness. R2 modelled the
+store's crash cases in `store.qnt` instead, whose traces are replayed by
+`crates/ekacached/tests/store_itf.rs`. Simulation found one interleaving worth keeping (`reuploadTest`): a key
+queued for upload, evicted, then backfilled from another namespace is uploaded with the
+backfilled value. That is as specified, since the uploader reads values back from its local
+store, and the invariant is stated in terms of the uploader's identity.
 | builder_rpc | `witnessFetchSuccess` | `fetchurls` of 2 elements exits 0. Too rare for random simulation, so `fetchTwoTest` covers it deterministically |
 
 ## Flip parameters

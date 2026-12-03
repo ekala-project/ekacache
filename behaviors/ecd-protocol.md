@@ -184,6 +184,11 @@ miss:     MISS\n
   than the index claims, the daemon hangs up **after the header and part of the body were
   sent** (`main.go:54-57`). The client then reads EOF before `<len>` bytes and treats it as a
   miss. `hits` was already incremented (Q-PROTO-8).
+- (Adopted Q-STORE-6, 2026-12-01.) The value is checked against its record's CRC32C as it is
+  read ([ecd-store.md §Integrity](ecd-store.md#integrity)). The daemon reads the first chunk
+  (up to 256 KiB) before it writes the header: a bad record found there is a miss (`MISS\n`,
+  `hits` not incremented). A bad record found later is a hang-up before the failing chunk
+  (H9). Either way the log line is `crc <key>: mismatch in pack %06d`.
 - A value that eviction removes after the lookup is still sent in full: the open file
   descriptor keeps it readable (`TestGetSurvivesEviction`).
 
@@ -334,7 +339,7 @@ snapshot: the counters, the slot stats and the store stats are each read separat
 | H6 | `Store.Put` fails: bad key or size, short body, spool error, store closed, write error | none | `put <key>: <err>` |
 | H7 | `IDS` `<n>` does not parse, or is outside 0..1048576 | none | no |
 | H8 | `IDS` path line fails (EOF, too long, read error) | earlier answers, in 4 096-byte chunks | no |
-| H9 | `GET` body copy fails or comes up short | header and part of the body | no |
+| H9 | `GET` body copy fails or comes up short, or the record fails its CRC after the header | header and part of the body | no (a CRC failure logs `crc <key>: …`) |
 | H10 | any reply write or flush fails | possibly part of the reply | no |
 | H11 | (Rust only, adopted) `HELLO` that is not the first request, or with a bad `<maxver>` | none | no |
 
@@ -359,7 +364,7 @@ daemon.
 -> HAS k\n                  <- 1\n
 -> HAS z\n                  <- 0\n
 -> DONE b\n                 <- OK\n
--> STATS\n                  <- gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=12 live=3\n
+-> STATS\n                  <- gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=29 live=3\n
 ```
 
 Then, each on a new connection: `PUT k -1\n` (hang-up, log `put k: bad put`), `PUT k 5\nab`

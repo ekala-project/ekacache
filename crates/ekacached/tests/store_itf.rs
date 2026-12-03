@@ -10,12 +10,14 @@
 //! ```
 //!
 //! With no traces the test passes and says so. Each trace drives one store in two temporary
-//! tier directories with the model's parameters (pack limit 24, budgets 30 and 45, 1-byte keys,
+//! tier directories with the model's parameters (pack limit 64, budgets 80 and 120, 1-byte keys,
 //! touchEvery 2) and a test clock (model time `t` is `BASE + t` seconds). The demoter is manual:
-//! `demoteStep` and `demoteCommit` are the two halves of `moveDown`. After every step the
-//! store's index, packs, totals, active pack, pending kick and in-flight copy, and the files on
-//! disk (names, sizes, hint entries as a set, the value bytes behind every index entry), must
-//! equal the model's.
+//! `demoteStep` and `demoteCommit` are the two halves of `moveDown`. The model's reservations
+//! in flight are real [`Reservation`]s (`doReserve`), written (`doWrite`, or `doFail` with an
+//! empty body) and published in the model's order. After every step the store's index, packs
+//! (with their reservations in flight and whether they are sealed), totals, active pack,
+//! pending kick and in-flight copy, and the files on disk (names, sizes, hint entries as a set,
+//! the value bytes behind every index entry), must equal the model's.
 //!
 //! Where the store and the model legitimately differ:
 //!  - the model's `init` is not an `OpenStore`, so the kick a real open makes (adopted Q-STORE-5)
@@ -28,10 +30,13 @@
 //!    model, so model pack ids are mapped to real ones (both sequences are increasing).
 //!
 //! Witnesses (12 §L4.3), evaluated on the replayed model states: `witnessEviction` (a pack was
-//! deleted from the last tier) and `witnessDemoted` (a pack left tier 0) must be reached;
-//! `witnessPowerLossFallback` (after a power loss an index entry is not the newest record of its
-//! key) and a violation of `idleWithinBudgetEvenAfterStart` must not be, since FSYNC_ON_SEAL and
-//! KICK_AT_START are adopted.
+//! deleted from the last tier), `witnessDemoted` (a pack left tier 0), `witnessDeferredSeal` (a
+//! rotated pack waits for its last reservation), `witnessTornSkipped` (a scan skipped an
+//! unwritten record) and `witnessDead` (a failed write was marked dead) must be reached; a
+//! violation of `idleWithinBudgetEvenAfterStart` must not be, since KICK_AT_START is adopted.
+//! `witnessPowerLossFallback` (after a power loss an index entry is not the newest record of
+//! its key) is reachable through deferred seals (see `newestWins` in the model) and is only
+//! counted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
@@ -41,15 +46,16 @@ use std::sync::Arc;
 use ekacache_testkit::itf::{self, State, Trace, Value};
 use ekacached::log::Logger;
 use ekacached::store::{
-    DemoteStep, DemoterMode, HINT_HEADER, Prepared, Snapshot, Store, StoreConfig, TestClock, Tier,
+    Body, DemoteStep, DemoterMode, HINT_HEADER, Prepared, Reservation, Snapshot, Store,
+    StoreConfig, TestClock, Tier, Written,
 };
 
 const BASE: i64 = 1_700_000_000_000_000_000;
 const SCALE: i64 = 1_000_000_000;
-const PACK_LIMIT: i64 = 24;
-const BUDGET: [i64; 2] = [30, 45];
+const PACK_LIMIT: i64 = 64;
+const BUDGET: [i64; 2] = [80, 120];
 const TOUCH_EVERY: i64 = 2;
-const REC_HEADER: i64 = 8;
+const REC_HEADER: i64 = 25;
 const KLEN: i64 = 1;
 
 type Res<T> = Result<T, String>;
@@ -64,11 +70,22 @@ struct MRec {
     vlen: i64,
     off: i64,
     ver: i64,
+    state: String,
+}
+
+#[derive(Debug, Clone)]
+struct MRes {
+    pack: i64,
+    off: i64,
+    key: String,
+    vlen: i64,
+    ver: i64,
 }
 
 #[derive(Debug, Clone)]
 struct MFile {
     recs: Vec<MRec>,
+    disk: i64,
     tail: i64,
     has_hint: bool,
     hint: BTreeSet<(Vec<u8>, i64, i64)>,
@@ -82,6 +99,15 @@ impl MFile {
             .map(|r| REC_HEADER + KLEN + r.vlen)
             .sum::<i64>()
             + self.tail
+    }
+
+    /// The file's length on disk.
+    fn disk_len(&self) -> i64 {
+        if self.tail > 0 {
+            self.size()
+        } else {
+            self.disk
+        }
     }
 }
 
@@ -111,6 +137,7 @@ struct Model {
     totals: Vec<i64>,
     demoting: bool,
     copying: i64,
+    pending: Vec<MRes>,
     now: i64,
     next_ver: i64,
 }
@@ -132,6 +159,7 @@ impl Model {
                     vlen: int(r, "vlen")?,
                     off: int(r, "off")?,
                     ver: int(r, "ver")?,
+                    state: r.field("state").and_then(Value::str).map_err(e)?.to_owned(),
                 });
             }
             let mut hint = BTreeSet::new();
@@ -148,6 +176,7 @@ impl Model {
                 key,
                 MFile {
                     recs,
+                    disk: int(f, "disk")?,
                     tail: int(f, "tail")?,
                     has_hint: f.field("hasHint").and_then(Value::bool).map_err(e)?,
                     hint,
@@ -187,7 +216,18 @@ impl Model {
             .map(Value::int)
             .collect::<Result<_, _>>()
             .map_err(e)?;
+        let mut pending = Vec::new();
+        for r in s.var("pending").and_then(Value::elems).map_err(e)? {
+            pending.push(MRes {
+                pack: int(r, "pack")?,
+                off: int(r, "off")?,
+                key: r.field("key").and_then(Value::str).map_err(e)?.to_owned(),
+                vlen: int(r, "vlen")?,
+                ver: int(r, "ver")?,
+            });
+        }
         Ok(Model {
+            pending,
             files,
             index,
             packs,
@@ -201,6 +241,10 @@ impl Model {
     }
 
     /// The version of the record an index entry points at.
+    fn busy(&self, id: i64) -> bool {
+        self.pending.iter().any(|r| r.pack == id)
+    }
+
     fn ver_of(&self, key: &str, l: MLoc) -> Res<i64> {
         let p = self
             .packs
@@ -212,7 +256,12 @@ impl Model {
             .ok_or_else(|| format!("no file for pack {}", l.pack))?;
         f.recs
             .iter()
-            .find(|r| r.key == key && r.off + REC_HEADER + KLEN == l.off && r.vlen == l.len)
+            .find(|r| {
+                r.state == "ok"
+                    && r.key == key
+                    && r.off + REC_HEADER + KLEN == l.off
+                    && r.vlen == l.len
+            })
             .map(|r| r.ver)
             .ok_or_else(|| format!("no record for {key} at {}", l.off))
     }
@@ -223,6 +272,9 @@ impl Model {
 struct Witnesses {
     eviction: usize,
     demoted: usize,
+    deferred_seal: usize,
+    torn_skipped: usize,
+    dead: usize,
     power_loss_fallback: usize,
     over_budget_after_start: usize,
 }
@@ -240,16 +292,32 @@ impl Witnesses {
         if m.packs.values().any(|p| p.tier != 0) {
             self.demoted += 1;
         }
-        // newestWinsRaw: no pack newer than an entry's holds a record of its key
+        if m.packs.iter().any(|(id, p)| {
+            *id != m.active && m.files.get(&(p.tier, *id)).is_some_and(|f| !f.has_hint)
+        }) {
+            self.deferred_seal += 1;
+        }
+        let any_state = |st: &str| {
+            m.files
+                .values()
+                .any(|f| f.recs.iter().any(|r| r.state == st))
+        };
+        if any_state("torn") {
+            self.torn_skipped += 1;
+        }
+        if any_state("dead") {
+            self.dead += 1;
+        }
+        // newestWinsRaw: no pack holds a published record of the key later than the entry's
         let newest = m.index.iter().all(|(k, l)| {
-            m.packs
-                .iter()
-                .filter(|(id, _)| **id > l.pack)
-                .all(|(id, p)| {
-                    m.files
-                        .get(&(p.tier, *id))
-                        .is_none_or(|f| f.recs.iter().all(|r| r.key != *k))
+            m.packs.iter().all(|(id, p)| {
+                m.files.get(&(p.tier, *id)).is_none_or(|f| {
+                    f.recs.iter().all(|r| {
+                        let off = r.off + REC_HEADER + KLEN;
+                        !(r.key == *k && r.state == "ok" && (*id, off) > (l.pack, l.off))
+                    })
                 })
+            })
         });
         if power_lost && !m.index.is_empty() && !newest {
             self.power_loss_fallback += 1;
@@ -260,7 +328,7 @@ impl Witnesses {
                 let victim = m
                     .packs
                     .iter()
-                    .any(|(id, p)| p.tier == t64 && *id != m.active);
+                    .any(|(id, p)| p.tier == t64 && *id != m.active && !m.busy(*id));
                 if *budget > 0 && m.totals[t] > *budget && victim {
                     self.over_budget_after_start += 1;
                 }
@@ -285,6 +353,14 @@ struct Replay {
     store: Option<Store>,
     prepared: Option<Prepared>,
     ids: BTreeMap<i64, u32>,
+    /// the model's `pending`, in order
+    slots: Vec<Slot>,
+}
+
+/// A reservation in flight, before or after its value is written.
+enum Slot {
+    Reserved(Reservation),
+    Written(Written),
 }
 
 impl Replay {
@@ -299,6 +375,7 @@ impl Replay {
             store: None,
             prepared: None,
             ids: BTreeMap::new(),
+            slots: Vec::new(),
         };
         r.open()?;
         // model `init` is not an OpenStore: consume the real open's kick (nothing to demote)
@@ -365,6 +442,25 @@ impl Replay {
         Ok(())
     }
 
+    /// The pending reservation an action picked.
+    fn slot_pick(&self, st: &State, pre: &Model) -> Res<usize> {
+        let i = st
+            .pick("i")
+            .map_err(e)?
+            .ok_or("no i pick")?
+            .int()
+            .map_err(e)?;
+        let i = usize::try_from(i).map_err(|x| x.to_string())?;
+        if i >= self.slots.len() || self.slots.len() != pre.pending.len() {
+            return Err(format!(
+                "reservation {i}: {} in flight, model {}",
+                self.slots.len(),
+                pre.pending.len()
+            ));
+        }
+        Ok(i)
+    }
+
     fn step(&mut self, pre: &Model, post: &Model, st: &State) -> Res<()> {
         let action = st.action().map_err(e)?;
         match action {
@@ -390,6 +486,70 @@ impl Replay {
                     let real = self.store()?.snapshot().active;
                     self.ids.insert(post.active, real);
                 }
+            }
+            "doReserve" => {
+                let k = st
+                    .pick("k")
+                    .map_err(e)?
+                    .ok_or("doReserve without k")?
+                    .str()
+                    .map_err(e)?
+                    .to_owned();
+                let v = st
+                    .pick("v")
+                    .map_err(e)?
+                    .ok_or("doReserve without v")?
+                    .int()
+                    .map_err(e)?;
+                let r = self
+                    .store()?
+                    .reserve(k.as_bytes(), v, b"")
+                    .map_err(|x| format!("reserve: {x}"))?;
+                if post.active != pre.active {
+                    let real = self.store()?.snapshot().active;
+                    self.ids.insert(post.active, real);
+                }
+                let want = post
+                    .pending
+                    .last()
+                    .ok_or("doReserve left nothing pending")?;
+                let got = (r.pack(), r.offset() as i64);
+                if got != (self.real(want.pack)?, want.off) {
+                    return Err(format!("reserved {got:?}, model {want:?}"));
+                }
+                self.slots.push(Slot::Reserved(r));
+            }
+            "doWrite" | "doFail" => {
+                let slot = self.slot_pick(st, pre)?;
+                let Slot::Reserved(res) = self.slots.remove(slot) else {
+                    return Err(format!("{action} of a written reservation"));
+                };
+                let mres = &pre.pending[slot];
+                if action == "doWrite" {
+                    let written = res.write(Body::Mem(value(mres.ver, mres.vlen)));
+                    self.slots.insert(slot, Slot::Written(written));
+                } else {
+                    let written = res.write(Body::Mem(Vec::new()));
+                    match self.store()?.publish(written) {
+                        Err(err) => {
+                            let want = format!("put {}: wrote 0 of {}: <nil>", mres.key, mres.vlen);
+                            let got = String::from_utf8_lossy(&err.text()).into_owned();
+                            if got != want {
+                                return Err(format!("failed publish: {got:?}, want {want:?}"));
+                            }
+                        }
+                        Ok(()) => return Err("a short write published".into()),
+                    }
+                }
+            }
+            "doPublish" => {
+                let i = self.slot_pick(st, pre)?;
+                let Slot::Written(w) = self.slots.remove(i) else {
+                    return Err("doPublish of an unwritten reservation".into());
+                };
+                self.store()?
+                    .publish(w)
+                    .map_err(|x| format!("publish: {x}"))?;
             }
             "doGet" => {
                 let k = st
@@ -451,40 +611,46 @@ impl Replay {
                     .ok_or("no power pick")?
                     .bool()
                     .map_err(e)?;
-                let keep = st
-                    .pick("keepActive")
-                    .map_err(e)?
-                    .ok_or("no keepActive pick")?
-                    .int()
-                    .map_err(e)?;
                 let torn = st
                     .pick("torn")
                     .map_err(e)?
                     .ok_or("no torn pick")?
                     .int()
                     .map_err(e)?;
-                // kill -9: nothing sealed, an in-flight copy stays in both tiers
+                let mut keep = BTreeMap::new();
+                if let Some(k) = st.pick("keep").map_err(e)? {
+                    for (id, n) in k.map().map_err(e)? {
+                        keep.insert(id.int().map_err(e)?, n.int().map_err(e)?);
+                    }
+                }
+                // kill -9: nothing sealed, an in-flight copy stays in both tiers, reservations
+                // in flight are lost
                 self.prepared = None;
                 self.store = None;
-                let af = &pre.files[&(0, pre.active)];
-                let path = self.path(0, self.real(pre.active)?, "pack");
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|x| x.to_string())?;
-                let mut len = af.size() - af.tail;
-                if power {
-                    len = af
-                        .recs
-                        .iter()
-                        .take(usize::try_from(keep).unwrap_or(0))
-                        .map(|r| REC_HEADER + KLEN + r.vlen)
-                        .sum();
+                self.slots.clear();
+                for ((t, id), f) in &pre.files {
+                    if *t != 0 || f.has_hint {
+                        continue;
+                    }
+                    let mut kept = MFile {
+                        tail: 0,
+                        ..f.clone()
+                    };
+                    if power && let Some(n) = keep.get(id) {
+                        kept.recs.truncate(usize::try_from(*n).unwrap_or(0));
+                        kept.disk = kept.disk.min(kept.size());
+                    }
+                    let tail = if *id == pre.active { torn } else { 0 };
+                    let len = if tail > 0 { kept.size() } else { kept.disk };
+                    let path = self.path(0, self.real(*id)?, "pack");
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(|x| x.to_string())?;
+                    file.set_len(len as u64).map_err(|x| x.to_string())?;
+                    file.write_all_at(&vec![0u8; usize::try_from(tail).unwrap_or(0)], len as u64)
+                        .map_err(|x| x.to_string())?;
                 }
-                f.set_len(len as u64).map_err(|x| x.to_string())?;
-                f.write_all_at(&vec![0u8; usize::try_from(torn).unwrap_or(0)], len as u64)
-                    .map_err(|x| x.to_string())?;
-                drop(f);
                 self.set_mtimes(pre)?;
                 self.open()?;
                 self.restart_done(post)?;
@@ -524,6 +690,15 @@ impl Replay {
             if got != want {
                 return Err(format!(
                     "pack {id}: (tier,size,live,used,touched) {got:?}, model {want:?}"
+                ));
+            }
+            let outstanding = m.pending.iter().filter(|r| r.pack == *id).count();
+            let has_hint = m.files.get(&(mp.tier, *id)).is_some_and(|f| f.has_hint);
+            let got = (p.outstanding as usize, p.sealed);
+            if got != (outstanding, has_hint) {
+                return Err(format!(
+                    "pack {id}: (outstanding,sealed) {got:?}, model {:?}",
+                    (outstanding, has_hint)
                 ));
             }
         }
@@ -575,11 +750,11 @@ impl Replay {
                 let size = std::fs::metadata(&path)
                     .map_err(|x| format!("{}: {x}", path.display()))?
                     .len();
-                if size as i64 != f.size() {
+                if size as i64 != f.disk_len() {
                     return Err(format!(
                         "{}: size {size}, model {}",
                         path.display(),
-                        f.size()
+                        f.disk_len()
                     ));
                 }
                 if f.has_hint {
@@ -628,10 +803,14 @@ fn parse_hint(b: &[u8]) -> Res<BTreeSet<(Vec<u8>, i64, i64)>> {
         if at + HINT_HEADER > b.len() {
             return Err("hint ends mid-header".into());
         }
-        let klen = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
-        let vlen = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]);
         let mut off = [0u8; 8];
-        off.copy_from_slice(&b[at + 8..at + 16]);
+        off.copy_from_slice(&b[at..at + 8]);
+        let klen = u32::from_le_bytes([b[at + 8], b[at + 9], b[at + 10], b[at + 11]]) as usize;
+        let vlen = u32::from_le_bytes([b[at + 12], b[at + 13], b[at + 14], b[at + 15]]);
+        let w = usize::from(b[at + 24]);
+        if w != 0 {
+            return Err(format!("hint entry with a {w}-byte writer"));
+        }
         let Some(key) = b.get(at + HINT_HEADER..at + HINT_HEADER + klen) else {
             return Err("hint ends mid-key".into());
         };
@@ -697,7 +876,9 @@ fn store_traces_replay() {
     );
     assert!(w.eviction > 0, "witnessEviction never reached");
     assert!(w.demoted > 0, "witnessDemoted never reached");
-    assert_eq!(w.power_loss_fallback, 0, "witnessPowerLossFallback reached");
+    assert!(w.deferred_seal > 0, "witnessDeferredSeal never reached");
+    assert!(w.torn_skipped > 0, "witnessTornSkipped never reached");
+    assert!(w.dead > 0, "witnessDead never reached");
     assert_eq!(
         w.over_budget_after_start, 0,
         "idleWithinBudgetEvenAfterStart violated"

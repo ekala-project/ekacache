@@ -15,7 +15,7 @@ The detailed sources, in order of authority:
 1. [`../behaviors/`](../behaviors/README.md): what the code must do, byte for byte, with every
    quirk numbered (`Q-AREA-n`).
 2. [`../spec/`](../spec/README.md): Quint models of slots, the store, the protocol, the two-key
-   lookup, gocacheprog and builder RPC.
+   lookup, gocacheprog, builder RPC and the upstream.
 3. [`../implementation/`](../implementation/README.md): how the Rust port is built, phase by
    phase. [`STATUS.md`](../implementation/STATUS.md) has the current state and the known
    differences.

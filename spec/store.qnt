@@ -1,12 +1,20 @@
 // -*- mode: Bluespec; -*-
 /**
- * ecd's bitcask pack store (jigd/store.go): append-only packs, an in-memory index, hint files
- * for sealed packs, tiers with byte budgets, the demoter's victim order, and crash recovery.
+ * ecd's bitcask pack store (behaviors/ecd-store.md): append-only packs, an in-memory index,
+ * hint files for sealed packs, tiers with byte budgets, the demoter's victim order, crash
+ * recovery, and Puts in three steps (reserve the range under the lock, write the value and its
+ * CRC without it, publish under the lock) with seals deferred until a pack's last reservation
+ * is published.
  *
  * Abstractions:
- *  - all keys are 1 byte long; a value is (size, version). Versions are ghosts that let us say
- *    "the index only ever serves something that was really put under that key".
- *  - a pack file is a list of complete records plus `tail` bytes of a torn record.
+ *  - all keys are 1 byte long and every record has the local (empty) writer; a value is (size,
+ *    version). Versions are ghosts that let us say "the index only ever serves something whose
+ *    bytes were completely written under that key".
+ *  - a pack file is a list of records plus `tail` bytes of a torn record. A record's `state` is
+ *    "res" (head written, CRC 0, value not written), "wr" (value and CRC written, not published),
+ *    "ok" (published, or found intact by a scan), "dead" (a failed write marked EKRD) or "torn"
+ *    (a scan skipped it: its CRC does not match). A CRC over a hole of zeros is taken never to
+ *    match.
  *  - a hint file is the set of (key, vlen, record offset) it lists; its order (Go map order)
  *    carries no meaning.
  *  - time is an integer clock; TOUCH_EVERY stands for touchEvery (1 minute).
@@ -22,10 +30,11 @@ module store {
   // Parameters
   // ---------------------------------------------------------------------------------------
   pure val NTIERS = 2                 // tiers[0] takes writes; the last tier deletes
-  pure val BUDGET = [30, 45]          // bytes per tier, 0 = unbounded (EKACACHED_SIZE, EKACACHED_COLD_SIZE)
-  pure val PACK_LIMIT = 24            // packLimit (256 MiB)
-  pure val REC_HEADER = 8             // u32 keylen + u32 vallen
+  pure val BUDGET = [80, 120]         // bytes per tier, 0 = unbounded (EKACACHED_SIZE, EKACACHED_COLD_SIZE)
+  pure val PACK_LIMIT = 64            // packLimit (256 MiB)
+  pure val REC_HEADER = 25            // magic, crc, klen, vlen, time, w (the writer is empty)
   pure val KLEN = 1
+  pure val MAX_PENDING = 2            // reservations in flight at once (concurrent PUTs)
   pure val KEYS = Set("a", "b", "c")
   pure val VLENS = Set(0, 2, 5, 9)
   pure val TOUCH_EVERY = 2
@@ -34,9 +43,12 @@ module store {
   pure val DROP_EMPTY_PACKS = true    // Q-STORE-2: 0-byte packs are deleted at open (ids are not reused)
   pure val FSYNC_ON_SEAL = true       // Q-STORE-7: a sealed pack and its hint are durable
 
-  type Record = { key: str, vlen: int, off: int, ver: int }   // off: of the record (its header)
-  type HintEnt = { key: str, vlen: int, off: int }          // .hint record: klen, vlen, u64 off, key
-  type File = { recs: List[Record], tail: int, hasHint: bool, hint: Set[HintEnt], mtime: int }
+  type Record = { key: str, vlen: int, off: int, ver: int, state: str }   // off: of the record
+  type HintEnt = { key: str, vlen: int, off: int }          // .hint entry: u64 off, klen, vlen, time, w, key
+  type Res = { pack: int, off: int, key: str, vlen: int, ver: int, written: bool }
+  // disk: the bytes of records on disk (a range reserved but never written may end early);
+  // tail: torn bytes past every record's range, left by a crash
+  type File = { recs: List[Record], disk: int, tail: int, hasHint: bool, hint: Set[HintEnt], mtime: int }
   type Loc = { pack: int, off: int, len: int }              // store.go loc: off is of the VALUE
   type Pack = { tier: int, size: int, live: int, used: int, touched: int }
 
@@ -49,11 +61,12 @@ module store {
   var totals: List[int]
   var demoting: bool                  // the demoter was kicked and is looping
   var copying: int                    // pack being copied to the next tier, -1 = none
+  var pending: List[Res]              // reservations not yet published, in reservation order
   // --- environment and ghosts ---
   var now: int
   var nextVer: int
   var maxId: int                      // highest pack id ever created (bounds the reload scan)
-  var history: str -> Set[int]        // versions acknowledged (PUT answered OK) per key
+  var complete: str -> Set[int]       // versions whose value and CRC are wholly on disk, per key
   var powerLost: bool                 // some crash dropped unsynced bytes
   var kickedSinceStart: bool          // a Put kicked the demoter since the daemon (re)started
 
@@ -63,9 +76,20 @@ module store {
   pure def recLen(vlen: int): int = REC_HEADER + KLEN + vlen
   pure def fileSize(f: File): int = f.recs.foldl(0, (acc, r) => acc + recLen(r.vlen)) + f.tail
   pure def mapWithout(m: a -> b, k: a): a -> b = m.keys().exclude(Set(k)).mapBy(x => m.get(x))
-  pure def emptyFile(t: int): File = { recs: List(), tail: 0, hasHint: false, hint: Set(), mtime: t }
+  pure def emptyFile(t: int): File = { recs: List(), disk: 0, tail: 0, hasHint: false, hint: Set(), mtime: t }
   pure def valueOff(recOff: int): int = recOff + REC_HEADER + KLEN
   pure def stale(p: Pack): bool = p.live * 2 < p.size
+  pure def newPack(t: int): Pack = { tier: 0, size: 0, live: 0, used: t, touched: t }
+  pure def busy(pend: List[Res], id: int): bool = pend.foldl(false, (b, r) => b or r.pack == id)
+  pure def without(l: List[a], i: int): List[a] = l.slice(0, i).concat(l.slice(i + 1, l.length()))
+  pure def setState(f: File, off: int, st: str): File =
+    f.with("recs", f.recs.foldl(List(), (acc, r) => acc.append(if (r.off == off) r.with("state", st) else r)))
+  pure def max(a: int, b: int): int = if (a > b) a else b
+  pure def min(a: int, b: int): int = if (a < b) a else b
+  // the file's length
+  pure def diskLen(f: File): int = if (f.tail > 0) fileSize(f) else f.disk
+  // later record: higher pack id, then higher offset
+  pure def later(a: Loc, b: Loc): bool = a.pack > b.pack or (a.pack == b.pack and a.off > b.off)
 
   // seal(): the hint lists every index entry that points into pack id
   pure def hintOf(idx: str -> Loc, id: int): Set[HintEnt] =
@@ -78,15 +102,16 @@ module store {
     if (stale(p) != stale(q)) stale(p)
     else p.used < q.used or (p.used == q.used and pid < qid)
 
-  pure def victimIn(ps: int -> Pack, act: int, t: int): int =
-    ps.keys().filter(id => ps.get(id).tier == t and id != act)
+  // packs with reservations in flight are not sealed and never victims (adopted Q-STORE-16)
+  pure def victimIn(ps: int -> Pack, act: int, pend: List[Res], t: int): int =
+    ps.keys().filter(id => ps.get(id).tier == t and id != act and not(busy(pend, id)))
       .fold(-1, (best, id) => if (best == -1 or before(ps.get(id), id, ps.get(best), best)) id else best)
 
-  pure def victim(ps: int -> Pack, act: int, tot: List[int]): int =
+  pure def victim(ps: int -> Pack, act: int, pend: List[Res], tot: List[int]): int =
     range(0, NTIERS).foldl(-1, (found, t) =>
       if (found != -1) found
       else if (BUDGET[t] <= 0 or tot[t] <= BUDGET[t]) -1
-      else victimIn(ps, act, t))
+      else victimIn(ps, act, pend, t))
 
   // ---------------------------------------------------------------------------------------
   // OpenStore: rebuild memory from disk (also used after every crash)
@@ -101,9 +126,10 @@ module store {
       acc.with("files", mapWithout(acc.files, (acc.packs.get(id).tier, id)))
          .with("packs", mapWithout(acc.packs, id)))
 
-  // load()'s add: newest pack id wins whatever the load order; replaced bytes leave `live`
+  // load()'s add: the later record (pack id, then offset) wins whatever the load order;
+  // replaced bytes leave `live`
   pure def addEntry(s: Loaded, key: str, l: Loc): Loaded =
-    if (s.index.keys().contains(key) and s.index.get(key).pack > l.pack) s
+    if (s.index.keys().contains(key) and later(s.index.get(key), l)) s
     else {
       val ps1 = if (s.index.keys().contains(key)) {
         val old = s.index.get(key)
@@ -125,10 +151,22 @@ module store {
       s1.with("totals", s1.totals.replaceAt(t, s1.totals[t] + fsize))
         .with("last", if (id > s1.last) id else s1.last)
     } else {
-      // unsealed: scan complete records in order, truncate a torn tail, then seal
-      val s1 = f.recs.foldl(s0, (acc, r) => addEntry(acc, r.key, { pack: id, off: valueOff(r.off), len: r.vlen }))
-      val truncated = f.with("tail", 0)
-      val newSize = fileSize(truncated)
+      // unsealed: scan the records in order. A last record that ends past the file is the torn
+      // tail. Any other unwritten record lies within the file, so its CRC is checked and fails:
+      // skipped. Dead records are skipped; written ones are indexed. Then truncate the torn
+      // tail and seal.
+      val n = f.recs.length()
+      val lastGone = n > 0 and f.tail == 0 and f.recs[n - 1].off + recLen(f.recs[n - 1].vlen) > f.disk
+      val kept = if (lastGone) f.recs.slice(0, n - 1) else f.recs
+      val scanned = kept.foldl(List(), (acc, r) => acc.append(
+        if (r.state == "res") r.with("state", "torn")
+        else if (r.state == "wr") r.with("state", "ok")
+        else r))
+      val s1 = scanned.foldl(s0, (acc, r) =>
+        if (r.state == "ok") addEntry(acc, r.key, { pack: id, off: valueOff(r.off), len: r.vlen }) else acc)
+      val truncated0 = f.with("recs", scanned).with("tail", 0)
+      val newSize = fileSize(truncated0)
+      val truncated = truncated0.with("disk", newSize)
       val sealed = truncated.with("hasHint", true).with("hint", hintOf(s1.index, id))
       s1.with("files", s1.files.put((t, id), sealed))
         .with("packs", s1.packs.setBy(id, p => p.with("size", newSize)))
@@ -157,49 +195,180 @@ module store {
     totals' = [0, 0],
     demoting' = false,
     copying' = -1,
+    pending' = List(),
     now' = 0,
     nextVer' = 1,
     maxId' = 1,
-    history' = KEYS.mapBy(_k => Set()),
+    complete' = KEYS.mapBy(_k => Set()),
     powerLost' = false,
     kickedSinceStart' = false,
   }
 
-  // Put: rotate if the record would push a non-empty active pack past PACK_LIMIT, append,
-  // repoint the index, account live/total, kick the demoter when tier 0 is over budget.
+  // rotate(active+1) when the record would push a non-empty active pack past PACK_LIMIT: seal
+  // the old active pack unless reservations in it are still in flight (its last publish seals
+  // it), create the new one in tier 0 (used = now)
+  type Rot = { files: (int, int) -> File, packs: int -> Pack, active: int }
+  pure def rotateFor(fs: (int, int) -> File, idx: str -> Loc, ps: int -> Pack, act: int,
+                     pend: List[Res], t: int, rl: int): Rot = {
+    val a = ps.get(act)
+    if (a.size + rl > PACK_LIMIT and a.size > 0) {
+      val fs1 = if (busy(pend, act)) fs
+        else fs.setBy((0, act), f => f.with("hasHint", true).with("hint", hintOf(idx, act)))
+      { files: fs1.put((0, act + 1), emptyFile(t)), packs: ps.put(act + 1, newPack(t)), active: act + 1 }
+    } else { files: fs, packs: ps, active: act }
+  }
+
+  // publish's index step: the record takes the key unless the key's entry is a later record
+  type Idx = { index: str -> Loc, packs: int -> Pack }
+  pure def indexed(idx: str -> Loc, ps: int -> Pack, k: str, l: Loc): Idx =
+    if (idx.keys().contains(k) and later(idx.get(k), l)) { index: idx, packs: ps }
+    else {
+      val ps1 = if (idx.keys().contains(k))
+          ps.setBy(idx.get(k).pack, p => p.with("live", p.live - idx.get(k).len))
+        else ps
+      { index: idx.put(k, l), packs: ps1.setBy(l.pack, p => p.with("live", p.live + l.len)) }
+    }
+
+  // after a publish: a pack that is no longer active and has no reservation left is sealed,
+  // or deleted if failed writes gave all its bytes back
+  type Sealed = { files: (int, int) -> File, packs: int -> Pack }
+  pure def sealIfDone(fs: (int, int) -> File, idx: str -> Loc, ps: int -> Pack, act: int,
+                      pend: List[Res], id: int): Sealed =
+    if (id == act or busy(pend, id) or not(ps.keys().contains(id))) { files: fs, packs: ps }
+    else if (ps.get(id).size == 0) { files: mapWithout(fs, (0, id)), packs: mapWithout(ps, id) }
+    else { files: fs.setBy((0, id), f => f.with("hasHint", true).with("hint", hintOf(idx, id))), packs: ps }
+
+  pure def overBudget(tot: List[int]): bool = BUDGET[0] > 0 and tot[0] > BUDGET[0]
+
+  // Put with no other step in between: reserve, write, publish. Its record is the latest of
+  // its key, so it always takes the index entry.
   action doPut(k: str, vlen: int): bool = {
     val rl = recLen(vlen)
-    val a = packs.get(active)
-    val rotate = a.size + rl > PACK_LIMIT and a.size > 0
-    // rotate(active+1): seal the old active, create the new one in tier 0 (used = now)
-    val act2 = if (rotate) active + 1 else active
-    val files1 = if (rotate)
-        files.setBy((0, active), f => f.with("hasHint", true).with("hint", hintOf(index, active)))
-             .put((0, act2), emptyFile(now))
-      else files
-    val packs1 = if (rotate) packs.put(act2, { tier: 0, size: 0, live: 0, used: now, touched: now }) else packs
-    val off = packs1.get(act2).size
-    val rec = { key: k, vlen: vlen, off: off, ver: nextVer }
-    val packs2 = if (index.keys().contains(k))
-        packs1.setBy(index.get(k).pack, p => p.with("live", p.live - index.get(k).len))
-      else packs1
-    val packs3 = packs2.setBy(act2, p => p.with("size", p.size + rl).with("live", p.live + vlen))
+    val r = rotateFor(files, index, packs, active, pending, now, rl)
+    val off = r.packs.get(r.active).size
+    val rec = { key: k, vlen: vlen, off: off, ver: nextVer, state: "ok" }
+    val packs1 = r.packs.setBy(r.active, p => p.with("size", p.size + rl))
+    val ix = indexed(index, packs1, k, { pack: r.active, off: valueOff(off), len: vlen })
     val tot = totals.replaceAt(0, totals[0] + rl)
     all {
-      files' = files1.setBy((0, act2), f => f.with("recs", f.recs.append(rec))),
-      index' = index.put(k, { pack: act2, off: valueOff(off), len: vlen }),
-      packs' = packs3,
-      active' = act2,
+      files' = r.files.setBy((0, r.active), f => f.with("recs", f.recs.append(rec)).with("disk", off + rl)),
+      index' = ix.index,
+      packs' = ix.packs,
+      active' = r.active,
       totals' = tot,
-      demoting' = (demoting or (BUDGET[0] > 0 and tot[0] > BUDGET[0])),
-      kickedSinceStart' = (kickedSinceStart or (BUDGET[0] > 0 and tot[0] > BUDGET[0])),
+      demoting' = (demoting or overBudget(tot)),
+      kickedSinceStart' = (kickedSinceStart or overBudget(tot)),
       copying' = copying,
+      pending' = pending,
       now' = now,
       nextVer' = nextVer + 1,
-      maxId' = if (act2 > maxId) act2 else maxId,
-      history' = history.setBy(k, vs => vs.union(Set(nextVer))),
+      maxId' = if (r.active > maxId) r.active else maxId,
+      complete' = complete.setBy(k, vs => vs.union(Set(nextVer))),
       powerLost' = powerLost,
     }
+  }
+
+  // Put step 1, under the lock: rotate if needed, write the record's head (CRC 0), take the
+  // range: size and tier total grow now, `live` only at publish. Kick the demoter if tier 0 is
+  // now over budget.
+  action doReserve(k: str, vlen: int): bool = {
+    val rl = recLen(vlen)
+    val r = rotateFor(files, index, packs, active, pending, now, rl)
+    val off = r.packs.get(r.active).size
+    val rec = { key: k, vlen: vlen, off: off, ver: nextVer, state: "res" }
+    val tot = totals.replaceAt(0, totals[0] + rl)
+    all {
+      pending.length() < MAX_PENDING,
+      files' = r.files.setBy((0, r.active), f => f.with("recs", f.recs.append(rec)).with("disk", max(f.disk, off + REC_HEADER + KLEN))),
+      index' = index,
+      packs' = r.packs.setBy(r.active, p => p.with("size", p.size + rl)),
+      active' = r.active,
+      totals' = tot,
+      demoting' = (demoting or overBudget(tot)),
+      kickedSinceStart' = (kickedSinceStart or overBudget(tot)),
+      copying' = copying,
+      pending' = pending.append({ pack: r.active, off: off, key: k, vlen: vlen, ver: nextVer, written: false }),
+      now' = now,
+      nextVer' = nextVer + 1,
+      maxId' = if (r.active > maxId) r.active else maxId,
+      complete' = complete,
+      powerLost' = powerLost,
+    }
+  }
+
+  // Put step 2, without the lock: the value, then the CRC
+  action doWrite(i: int): bool = all {
+    i < pending.length(),
+    not(pending[i].written),
+    {
+      val r = pending[i]
+      all {
+        files' = files.setBy((0, r.pack), f => setState(f, r.off, "wr").with("disk", max(f.disk, r.off + recLen(r.vlen)))),
+        pending' = pending.replaceAt(i, r.with("written", true)),
+        complete' = complete.setBy(r.key, vs => vs.union(Set(r.ver))),
+      }
+    },
+    index' = index, packs' = packs, active' = active, totals' = totals, demoting' = demoting,
+    kickedSinceStart' = kickedSinceStart, copying' = copying, now' = now, nextVer' = nextVer,
+    maxId' = maxId, powerLost' = powerLost,
+  }
+
+  // Put step 3, under the lock: index it (a later record of the key wins), seal the pack if
+  // this was its last reservation and it is no longer active, kick the demoter if over budget
+  action doPublish(i: int): bool = all {
+    i < pending.length(),
+    pending[i].written,
+    {
+      val r = pending[i]
+      val pend = without(pending, i)
+      val files1 = files.setBy((0, r.pack), f => setState(f, r.off, "ok"))
+      val ix = indexed(index, packs, r.key, { pack: r.pack, off: valueOff(r.off), len: r.vlen })
+      val sd = sealIfDone(files1, ix.index, ix.packs, active, pend, r.pack)
+      all {
+        files' = sd.files,
+        index' = ix.index,
+        packs' = sd.packs,
+        pending' = pend,
+        demoting' = (demoting or overBudget(totals)),
+        kickedSinceStart' = (kickedSinceStart or overBudget(totals)),
+      }
+    },
+    active' = active, totals' = totals, copying' = copying, now' = now, nextVer' = nextVer,
+    maxId' = maxId, complete' = complete, powerLost' = powerLost,
+  }
+
+  // Put step 2 failed (the body ended early: nothing of the value was written), then step 3:
+  // the last reserved range of a tier-0 pack is given back (truncated); any other is marked
+  // dead. A 0-byte value cannot come up short. Like a publish, it kicks the demoter if tier 0
+  // is over budget (the pack may have just become a victim).
+  action doFail(i: int): bool = all {
+    i < pending.length(),
+    not(pending[i].written),
+    pending[i].vlen > 0,
+    {
+      val r = pending[i]
+      val pend = without(pending, i)
+      val rl = recLen(r.vlen)
+      val p = packs.get(r.pack)
+      val last = p.tier == 0 and p.size == r.off + rl
+      val files1 = if (last)
+          files.setBy((0, r.pack), f => f.with("recs", f.recs.slice(0, f.recs.length() - 1)).with("disk", r.off))
+        else files.setBy((0, r.pack), f => setState(f, r.off, "dead"))
+      val packs1 = if (last) packs.setBy(r.pack, q => q.with("size", q.size - rl)) else packs
+      val sd = sealIfDone(files1, index, packs1, active, pend, r.pack)
+      val tot = if (last) totals.replaceAt(0, totals[0] - rl) else totals
+      all {
+        files' = sd.files,
+        packs' = sd.packs,
+        pending' = pend,
+        totals' = tot,
+        demoting' = (demoting or overBudget(tot)),
+        kickedSinceStart' = (kickedSinceStart or overBudget(tot)),
+      }
+    },
+    index' = index, active' = active,
+    copying' = copying, now' = now, nextVer' = nextVer, maxId' = maxId, complete' = complete,
+    powerLost' = powerLost,
   }
 
   // Get (also HAS): mark the pack used; move its mtime at most every TOUCH_EVERY
@@ -207,7 +376,8 @@ module store {
     index.keys().contains(k),
     getEffect(k),
     index' = index, active' = active, totals' = totals, demoting' = demoting, copying' = copying,
-    now' = now, nextVer' = nextVer, maxId' = maxId, history' = history, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    now' = now, nextVer' = nextVer, maxId' = maxId, complete' = complete, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    pending' = pending,
   }
 
   action getEffect(k: str): bool = {
@@ -224,7 +394,8 @@ module store {
     now' = now + 1,
     files' = files, index' = index, packs' = packs, active' = active, totals' = totals,
     demoting' = demoting, copying' = copying, nextVer' = nextVer, maxId' = maxId,
-    history' = history, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    complete' = complete, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    pending' = pending,
   }
 
   // One iteration of the demoter loop: pick the victim; from the last tier delete it (with
@@ -232,9 +403,9 @@ module store {
   action demoteStep: bool = all {
     demoting,
     copying == -1,
-    demoteEffect(victim(packs, active, totals)),
-    active' = active, now' = now, nextVer' = nextVer, maxId' = maxId, history' = history,
-    powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    demoteEffect(victim(packs, active, pending, totals)),
+    active' = active, now' = now, nextVer' = nextVer, maxId' = maxId, complete' = complete,
+    powerLost' = powerLost, kickedSinceStart' = kickedSinceStart, pending' = pending,
   }
 
   action demoteEffect(v: int): bool = {
@@ -267,7 +438,8 @@ module store {
     commitEffect(packs.get(copying)),
     copying' = -1,
     index' = index, active' = active, demoting' = demoting, now' = now, nextVer' = nextVer,
-    maxId' = maxId, history' = history, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    maxId' = maxId, complete' = complete, powerLost' = powerLost, kickedSinceStart' = kickedSinceStart,
+    pending' = pending,
   }
 
   action commitEffect(p: Pack): bool = {
@@ -278,51 +450,65 @@ module store {
     }
   }
 
-  // The daemon dies (kill -9) or the machine loses power, then starts again. On power loss the
-  // active (never fsynced) pack may lose a suffix of records and keep a torn partial one. In the
-  // Go daemon (FSYNC_ON_SEAL = false) the newest sealed pack may also lose a suffix while its
-  // hint survives; with the adopted fsync-on-seal, sealed packs and hints are durable.
+  // The daemon dies (kill -9) or the machine loses power, then starts again; reservations in
+  // flight are lost. On power loss every unsealed (never fsynced) pack may lose a suffix of its
+  // records (`keep` of them stay), and the active one may keep a torn partial record. In the Go
+  // daemon (FSYNC_ON_SEAL = false) the newest sealed pack may also lose a suffix while its hint
+  // survives; with the adopted fsync-on-seal, sealed packs and hints are durable.
   action crashAndRestart: bool = {
+    val unsealed = files.keys().filter(ft => ft._1 == 0 and not(files.get(ft).hasHint)).map(ft => ft._2)
     nondet power = Set(false, true).oneOf()
-    nondet keepActive = range(0, files.get((0, active)).recs.length() + 1).foldl(Set(), (s, i) => s.union(Set(i))).oneOf()
+    nondet keep = unsealed.setOfMaps(0.to(3)).oneOf()
     nondet torn = Set(0, 3).oneOf()
     nondet hitSealed = Set(false, true).oneOf()
-    nondet keepSealed = range(0, 4).foldl(Set(), (s, i) => s.union(Set(i))).oneOf()
-    val af = files.get((0, active))
-    val files1 = if (power) files.set((0, active),
-        af.with("recs", af.recs.slice(0, keepActive)).with("tail", torn)) else files.set((0, active), af.with("tail", torn))
+    nondet keepSealed = 0.to(3).oneOf()
+    crashWith(power, keep, torn, hitSealed, keepSealed)
+  }
+
+  action crashWith(power: bool, keep: int -> int, torn: int, hitSealed: bool, keepSealed: int): bool = {
+    val files0 = if (power) keep.keys().fold(files, (fs, id) =>
+        fs.setBy((0, id), f => {
+          val kept = f.with("recs", f.recs.slice(0, min(keep.get(id), f.recs.length())))
+          kept.with("disk", min(f.disk, fileSize(kept)))
+        }))
+      else files
+    val files1 = files0.setBy((0, active), f => f.with("tail", torn))
     val prev = active - 1
     val files2 = if (power and hitSealed and not(FSYNC_ON_SEAL) and files1.keys().contains((0, prev))) {
         val pf = files1.get((0, prev))
         val n = if (keepSealed < pf.recs.length()) keepSealed else pf.recs.length()
-        files1.set((0, prev), pf.with("recs", pf.recs.slice(0, n)))
+        val kept = pf.with("recs", pf.recs.slice(0, n))
+        files1.set((0, prev), kept.with("disk", fileSize(kept)))
       } else files1
     val s = dropEmpty(openStore(files2, maxId))
     val act = s.last + 1
     all {
       files' = s.files.put((0, act), emptyFile(now)),
       index' = s.index,
-      packs' = s.packs.put(act, { tier: 0, size: 0, live: 0, used: now, touched: now }),
+      packs' = s.packs.put(act, newPack(now)),
       active' = act,
       totals' = s.totals,
       demoting' = KICK_AT_START,     // Go: nobody kicks the demoter at startup
       copying' = -1,
+      pending' = List(),
       now' = now,
       nextVer' = nextVer,
       maxId' = if (act > maxId) act else maxId,
-      history' = history,
+      complete' = complete,
       powerLost' = (powerLost or power),
       kickedSinceStart' = KICK_AT_START,
     }
   }
 
-  // SIGTERM: Close waits for the demoter, seals the active pack; the next start reads hints.
+  // SIGTERM: Close waits for the reservations in flight and the demoter, seals the active pack;
+  // the next start reads hints.
   action cleanRestart: bool = all {
     not(demoting),
     copying == -1,
+    pending.length() == 0,
     cleanEffect,
-    demoting' = KICK_AT_START, copying' = -1, now' = now, nextVer' = nextVer, history' = history,
-    powerLost' = powerLost, kickedSinceStart' = KICK_AT_START,
+    demoting' = KICK_AT_START, copying' = -1, now' = now, nextVer' = nextVer, complete' = complete,
+    powerLost' = powerLost, kickedSinceStart' = KICK_AT_START, pending' = List(),
   }
 
   action cleanEffect: bool = {
@@ -332,7 +518,7 @@ module store {
     all {
       files' = s.files.put((0, act), emptyFile(now)),
       index' = s.index,
-      packs' = s.packs.put(act, { tier: 0, size: 0, live: 0, used: now, touched: now }),
+      packs' = s.packs.put(act, newPack(now)),
       active' = act,
       totals' = s.totals,
       maxId' = if (act > maxId) act else maxId,
@@ -342,8 +528,13 @@ module store {
   action step = {
     nondet k = KEYS.oneOf()
     nondet v = VLENS.oneOf()
+    nondet i = 0.to(MAX_PENDING - 1).oneOf()
     any {
       doPut(k, v),
+      doReserve(k, v),
+      doWrite(i),
+      doPublish(i),
+      doFail(i),
       doGet(k),
       tick,
       demoteStep,
@@ -358,16 +549,16 @@ module store {
   // ---------------------------------------------------------------------------------------
   pure def fileOf(fs: (int, int) -> File, ps: int -> Pack, id: int): File = fs.get((ps.get(id).tier, id))
 
-  // every index entry points at a complete record of that key in a pack that exists, and that
-  // record's value was acknowledged for that key: the store never serves garbage or another
-  // key's bytes
+  // every index entry points at a published (or scanned intact) record of that key in a pack
+  // that exists, and that record's value was wholly written for that key: the store never
+  // serves garbage, a value still being written, or another key's bytes
   val indexSound = index.keys().forall(k => {
     val l = index.get(k)
     and {
       packs.keys().contains(l.pack),
       files.keys().contains((packs.get(l.pack).tier, l.pack)),
       fileOf(files, packs, l.pack).recs.foldl(false, (found, r) =>
-        found or (r.key == k and valueOff(r.off) == l.off and r.vlen == l.len and history.get(k).contains(r.ver))),
+        found or (r.state == "ok" and r.key == k and valueOff(r.off) == l.off and r.vlen == l.len and complete.get(k).contains(r.ver))),
     }
   })
 
@@ -392,20 +583,36 @@ module store {
     copying != active,
   }
 
-  // sealed (non-active) packs the daemon knows all have hints
-  val sealedHaveHints = packs.keys().forall(id => id != active implies fileOf(files, packs, id).hasHint)
+  // the bytes on disk never run past the reserved ranges
+  val diskWithinRanges = files.keys().forall(ft => files.get(ft).disk <= fileSize(files.get(ft)) - files.get(ft).tail)
+
+  // non-active packs the daemon knows all have hints, except while reservations in them are in
+  // flight (the last publish seals them)
+  val sealedHaveHints = packs.keys().forall(id =>
+    (id != active and not(busy(pending, id))) implies fileOf(files, packs, id).hasHint)
+
+  // a reservation in flight: its pack is known, in tier 0, has no hint, and holds its record
+  val sealAfterPublish = pending.foldl(true, (ok, r) => ok and and {
+    packs.keys().contains(r.pack),
+    packs.get(r.pack).tier == 0,
+    not(files.get((0, r.pack)).hasHint),
+    files.get((0, r.pack)).recs.foldl(false, (found, x) =>
+      found or (x.off == r.off and x.key == r.key and x.ver == r.ver and
+                x.state == (if (r.written) "wr" else "res"))),
+  })
 
   // a pack id is on disk in two tiers only while it is being copied
   val duplicatesOnlyWhileCopying = files.keys().forall(a => files.keys().forall(b =>
     (a._2 == b._2 and a._1 != b._1) implies copying == a._2))
 
-  // newest wins: no known pack newer than the indexed one holds a complete record of the key.
-  // After a power loss this can break (a sealed pack's hint points past its truncated end while
-  // an earlier record of the same key in that pack survived: the key falls back to an older
-  // pack), which is still sound (indexSound) but not "latest".
-  val newestWins = not(powerLost) implies index.keys().forall(k =>
-    packs.keys().forall(id => id > index.get(k).pack implies
-      fileOf(files, packs, id).recs.foldl(true, (ok, r) => ok and r.key != k)))
+  // newest wins: no known pack holds a published record of the key later than the indexed one.
+  // After a power loss this can break, which is still sound (indexSound) but not "latest":
+  //  - (FSYNC_ON_SEAL = false) a sealed pack's hint points past its truncated end while an
+  //    earlier record of the same key in that pack survived: the key falls back to an older pack;
+  //  - (deferred seals) a pack sealed after the next pack superseded one of its keys leaves the
+  //    key out of its hint; if power loss then takes the newer, unsynced record, the key falls
+  //    back to a pack older than the one whose record the hint left out (witnessPowerLossFallback).
+  val newestWins = not(powerLost) implies newestWinsRaw
 
   // with the demoter idle, every bounded tier is within budget unless only the active pack is
   // left in it -- once the demoter has been kicked since startup. With KICK_AT_START (adopted
@@ -414,15 +621,16 @@ module store {
   // over budget, and `--invariant=idleWithinBudgetEvenAfterStart` fails, showing exactly that.
   val idleWithinBudget = (not(demoting) and copying == -1 and kickedSinceStart) implies
     range(0, NTIERS).foldl(true, (ok, t) =>
-      ok and (BUDGET[t] <= 0 or totals[t] <= BUDGET[t] or victimIn(packs, active, t) == -1))
+      ok and (BUDGET[t] <= 0 or totals[t] <= BUDGET[t] or victimIn(packs, active, pending, t) == -1))
   val idleWithinBudgetEvenAfterStart = (not(demoting) and copying == -1) implies range(0, NTIERS).foldl(true, (ok, t) =>
-    ok and (BUDGET[t] <= 0 or totals[t] <= BUDGET[t] or victimIn(packs, active, t) == -1))
+    ok and (BUDGET[t] <= 0 or totals[t] <= BUDGET[t] or victimIn(packs, active, pending, t) == -1))
 
   // Q-STORE-2 (adopted): no pack other than the active one is empty
   val noEmptySealedPacks = DROP_EMPTY_PACKS implies packs.keys().forall(id => id == active or packs.get(id).size > 0)
 
   val safety = and {
-    indexSound, liveAccounting, tierTotals, sizesMatchFiles, activeOk, sealedHaveHints,
+    indexSound, liveAccounting, tierTotals, sizesMatchFiles, activeOk, sealedHaveHints, sealAfterPublish,
+    diskWithinRanges,
     duplicatesOnlyWhileCopying, newestWins, idleWithinBudget, noEmptySealedPacks,
   }
 
@@ -431,13 +639,19 @@ module store {
   val witnessDemoted = packs.keys().forall(id => packs.get(id).tier == 0)
   val witnessPowerLossFallback = not(powerLost and index.keys().size() > 0 and not(newestWinsRaw))
   val newestWinsRaw = index.keys().forall(k =>
-    packs.keys().forall(id => id > index.get(k).pack implies
-      fileOf(files, packs, id).recs.foldl(true, (ok, r) => ok and r.key != k)))
+    packs.keys().forall(id => fileOf(files, packs, id).recs.foldl(true, (ok, r) =>
+      ok and not(r.key == k and r.state == "ok" and later({ pack: id, off: valueOff(r.off), len: r.vlen }, index.get(k))))))
+  // a scan skipped an unwritten record that had bytes after it
+  val witnessTornSkipped = files.keys().forall(ft => files.get(ft).recs.foldl(true, (ok, r) => ok and r.state != "torn"))
+  // a pack stayed unsealed after rotation because a reservation in it was in flight
+  val witnessDeferredSeal = packs.keys().forall(id => id == active or fileOf(files, packs, id).hasHint)
+  // a failed write that was not the last reservation of its pack was marked dead
+  val witnessDead = files.keys().forall(ft => files.get(ft).recs.foldl(true, (ok, r) => ok and r.state != "dead"))
 
   // ---------------------------------------------------------------------------------------
   // Scenario tests
   // ---------------------------------------------------------------------------------------
-  // a 9-byte value makes an 18-byte record: the second one does not fit in PACK_LIMIT=24
+  // a 9-byte value makes a 35-byte record: the second one does not fit in PACK_LIMIT=64
   run rotateTest =
     init
       .then(doPut("a", 9))
@@ -463,14 +677,88 @@ module store {
     init
       .then(doPut("a", 2))
       .then(doPut("b", 2))
-      .then(crashAndRestart)
-      .then(all { assert(safety), tick })
+      .then(crashWith(false, Map(), 3, false, 0))
+      .then(all { assert(index.keys() == Set("a", "b")), assert(safety), tick })
 
   // a single record bigger than PACK_LIMIT still goes into an (empty) pack of its own
   run oversizedRecordTest =
     init
       .then(doPut("a", 2))
-      .then(doPut("b", 20))
-      .then(all { assert(active == 2), assert(packs.get(2).size == 29), doPut("c", 2) })
+      .then(doPut("b", 50))
+      .then(all { assert(active == 2), assert(packs.get(2).size == 76), doPut("c", 2) })
       .then(all { assert(active == 3), assert(safety), tick })
+
+  // rotation leaves a pack with a reservation in flight unsealed; its publish seals it
+  run deferredSealTest =
+    init
+      .then(doReserve("a", 5))
+      .then(doPut("b", 9))
+      .then(all { assert(active == 2), assert(not(files.get((0, 1)).hasHint)), assert(safety), doWrite(0) })
+      .then(all { assert(not(files.get((0, 1)).hasHint)), doPublish(0) })
+      .then(all {
+        assert(files.get((0, 1)).hasHint),
+        assert(files.get((0, 1)).hint == Set({ key: "a", vlen: 5, off: 0 })),
+        assert(safety),
+        tick,
+      })
+
+  // a later reservation wins even when it is published first
+  run laterReservationWinsTest =
+    init
+      .then(doReserve("a", 2))
+      .then(doReserve("a", 5))
+      .then(doWrite(1))
+      .then(doPublish(1))
+      .then(doWrite(0))
+      .then(doPublish(0))
+      .then(all { assert(index.get("a").len == 5), assert(packs.get(1).live == 5), assert(safety), tick })
+
+  // a crash with an unwritten reservation before a published one: the scan skips the first
+  // (torn) and keeps the second; an unwritten last one is the torn tail
+  run tornReservationTest =
+    init
+      .then(doReserve("a", 2))
+      .then(doReserve("b", 2))
+      .then(doWrite(1))
+      .then(doPublish(1))
+      .then(crashWith(false, Map(), 0, false, 0))
+      .then(all {
+        assert(index.keys() == Set("b")),
+        assert(files.get((0, 1)).recs.length() == 2),
+        assert(files.get((0, 1)).recs[0].state == "torn"),
+        assert(packs.get(1).size == 56),
+        assert(safety),
+        doReserve("a", 2),
+      })
+      .then(doReserve("c", 2))
+      .then(doWrite(0))
+      .then(doPublish(0))
+      .then(crashWith(false, Map(), 0, false, 0))
+      .then(all {
+        assert(index.keys() == Set("a", "b")),
+        assert(files.get((0, 2)).recs.length() == 1),
+        assert(packs.get(2).size == 28),
+        assert(safety),
+        tick,
+      })
+
+  // failed writes: the last reservation is given back, an earlier one is marked dead
+  run failedWriteTest =
+    init
+      .then(doReserve("a", 2))
+      .then(doReserve("b", 2))
+      .then(doFail(1))
+      .then(all { assert(packs.get(1).size == 28), doFail(0) })
+      .then(all { assert(packs.get(1).size == 0), assert(safety), doReserve("a", 2) })
+      .then(doReserve("b", 2))
+      .then(doFail(0))
+      .then(all { assert(files.get((0, 1)).recs[0].state == "dead"), assert(safety), tick })
+
+  // a rotated pack whose only reservation fails is deleted, not sealed empty
+  run emptiedPackTest =
+    init
+      .then(doReserve("a", 9))
+      .then(doPut("b", 9))
+      .then(doFail(0))
+      .then(all { assert(not(packs.keys().contains(1))), assert(not(files.keys().contains((0, 1)))), assert(safety), tick })
 }

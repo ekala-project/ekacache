@@ -12,6 +12,7 @@ sandbox-paths /nix/var/nix/ekacache/socket=<socket>.
   EKACACHED_COLD       a second, slower pack directory that takes what EKACACHED_SIZE pushes out
   EKACACHED_COLD_SIZE  its budget in GiB (default 0: unbounded)
   EKACACHED_SLOTS      concurrent compile slots (default: number of CPUs)
+  EKACACHED_CONFIG     JSON file with network listeners, the central store and identities
 ```
 
 ## Arguments
@@ -20,7 +21,8 @@ sandbox-paths /nix/var/nix/ekacache/socket=<socket>.
 |---|---|
 | `ecd <socket>` | run the daemon on `<socket>` |
 | `ecd --help`, `ecd -h` | print usage to stdout, exit 0 |
-| `ecd` with no argument, or more than one | print usage to stderr, exit 2 |
+| `ecd` with no argument, when `EKACACHED_CONFIG` has listeners | run as a [central server](../setup/central-cache.md) only, with no socket |
+| `ecd` with no argument otherwise, or more than one | print usage to stderr, exit 2 |
 
 Any single argument other than `--help`/`-h` is the socket path, even if it starts with `-`.
 `ecd --version` creates a socket named `--version`. There is no version flag.
@@ -32,16 +34,20 @@ The size budgets also accept `M`, `G` and `T` suffixes, and `0` means unbounded.
 
 | Status | Cause |
 |---|---|
-| 0 | `--help`; a clean shutdown after SIGINT or SIGTERM; an error accepting connections, such as running out of file descriptors |
-| 1 | a fatal startup error, logged on stderr: no `HOME`, the store cannot be opened, the socket cannot be created |
-| 2 | wrong number of arguments; an invalid `EKACACHED_SIZE` or `EKACACHED_COLD_SIZE` |
+| 0 | `--help`; a clean shutdown after SIGINT or SIGTERM |
+| 1 | a fatal startup error, logged on stderr: no `HOME`, the store cannot be opened, the socket cannot be created, a network listener cannot bind |
+| 2 | wrong number of arguments; an invalid `EKACACHED_SIZE` or `EKACACHED_COLD_SIZE`; an invalid `EKACACHED_CONFIG` file |
+
+An error accepting a connection, such as running out of file descriptors, does not stop
+`ecd`: it logs `accept: <error>; retrying in <delay>` and tries again, waiting from 5ms up to
+1s.
 
 ## Signals
 
 | Signal | Effect |
 |---|---|
-| SIGINT, SIGTERM | stop listening, remove the socket, finish pending demotions, seal the active pack, exit 0. Repeats are ignored |
-| SIGHUP | terminates without sealing (no reload) |
+| SIGINT, SIGTERM | stop listening, remove the socket, [drain](../setup/central-cache.md#shutting-down) if `EKACACHED_CONFIG` is set, finish pending demotions, seal the active pack, exit 0. Repeats are ignored |
+| SIGHUP | with an `EKACACHED_CONFIG` that has listeners: reloads the identities, TLS files and limits ([Rotating credentials](../setup/central-cache.md#rotating-credentials)). Otherwise terminates without sealing |
 | SIGQUIT | terminates with a core dump |
 | SIGKILL | terminates; the next start recovers the active pack |
 
@@ -53,4 +59,5 @@ To stderr, as `YYYY/MM/DD HH:MM:SS <message>`. See
 ## Protocol
 
 `ec` and `ecd` talk a line protocol over the socket. The one request that is useful by hand
-is `STATS`; see [Monitoring](../operating/monitoring.md#daemon-statistics).
+is `STATS`; see [Monitoring](../operating/monitoring.md#daemon-statistics). A central server
+speaks the network protocol, version 1, over TLS (ALPN `ekacache/1`) on its network listeners.

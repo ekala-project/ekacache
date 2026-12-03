@@ -2,7 +2,10 @@
 //! tiers with byte budgets, the demoter, and crash recovery.
 //!
 //! Specified by `behaviors/ecd-store.md` (all of it) and `spec/store.qnt`; plan
-//! `implementation/04-ecd-store.md`. Adopted changes implemented here: Q-STORE-1 (hints sorted
+//! `implementation/04-ecd-store.md`. Records carry a CRC32C, their write time and their writer;
+//! PUT bodies are written without the lock (reserve, write, publish) and GETs check the CRC
+//! (adopted Q-STORE-6, Q-STORE-16). The central store adds purge filtering
+//! (`behaviors/ecd-remote.md` §Purges). Adopted changes implemented here: Q-STORE-1 (hints sorted
 //! by record offset), Q-STORE-2 (empty packs dropped at open and close), Q-STORE-5 (demoter
 //! kicked at open), Q-STORE-7 (fsync on seal and demotion).
 //!
@@ -31,8 +34,9 @@ pub use demote::Prepared;
 pub use naming::scanf_pack_id;
 pub use pack::Loc;
 pub use read::ValueReader;
-pub use record::{HINT_HEADER, REC_HEADER};
-pub use write::{Body, validate_put};
+pub use read::is_crc_error;
+pub use record::{HINT_HEADER, MAGIC, MAGIC_DEAD, REC_HEADER};
+pub use write::{Body, Reservation, Written, validate_put};
 
 use crate::goerr::GoErr;
 use crate::log::Logger;
@@ -56,6 +60,10 @@ pub struct Tier {
     pub budget: i64,
 }
 
+/// Is an entry purged? Called with `(key, writer, write time)` under the store's lock, when a
+/// PUT publishes and once every pack is loaded (`ecd-remote.md` §Purges).
+pub type Filter = Arc<dyn Fn(&[u8], &[u8], i64) -> bool + Send + Sync>;
+
 /// How the demoter runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoterMode {
@@ -78,6 +86,8 @@ pub struct StoreConfig {
     pub demoter: DemoterMode,
     /// Never hard-link when demoting: always take the copy path (tests).
     pub force_copy: bool,
+    /// the purge rules (central shards)
+    pub filter: Option<Filter>,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -102,6 +112,7 @@ impl StoreConfig {
             logger: Logger::stderr(),
             demoter: DemoterMode::Thread,
             force_copy: false,
+            filter: None,
         }
     }
 }
@@ -113,6 +124,57 @@ pub struct Stats {
     pub packs: usize,
     pub bytes: i64,
     pub live: i64,
+}
+
+/// A store's figures for `ecd-remote.md` §Metrics; a central store sums its shards.
+#[derive(Debug, Clone, Default)]
+pub struct StoreFigures {
+    pub stats: Stats,
+    /// bytes of packs per tier
+    pub tier_bytes: Vec<i64>,
+    /// budget per tier, 0 = unbounded
+    pub budgets: Vec<i64>,
+    pub crc_errors: i64,
+    /// (prefix, keys, live bytes)
+    pub prefixes: Vec<(Vec<u8>, i64, i64)>,
+}
+
+impl StoreFigures {
+    /// Add another store's figures (a shard) to these. Prefixes are merged by name; past
+    /// [`MAX_PREFIXES`] distinct names the rest count under `_other`.
+    pub fn add(&mut self, o: StoreFigures) {
+        self.stats.keys += o.stats.keys;
+        self.stats.packs += o.stats.packs;
+        self.stats.bytes += o.stats.bytes;
+        self.stats.live += o.stats.live;
+        self.crc_errors += o.crc_errors;
+        sum_into(&mut self.tier_bytes, &o.tier_bytes);
+        sum_into(&mut self.budgets, &o.budgets);
+        for (p, k, l) in o.prefixes {
+            let named = self.prefixes.iter().filter(|e| e.0 != OTHER_PREFIX).count();
+            let p = if self.prefixes.iter().any(|e| e.0 == p) || named < MAX_PREFIXES {
+                p
+            } else {
+                OTHER_PREFIX.to_vec()
+            };
+            match self.prefixes.iter_mut().find(|e| e.0 == p) {
+                Some(e) => {
+                    e.1 += k;
+                    e.2 += l;
+                }
+                None => self.prefixes.push((p, k, l)),
+            }
+        }
+    }
+}
+
+fn sum_into(acc: &mut Vec<i64>, add: &[i64]) {
+    if acc.len() < add.len() {
+        acc.resize(add.len(), 0);
+    }
+    for (a, b) in acc.iter_mut().zip(add) {
+        *a += b;
+    }
 }
 
 impl fmt::Display for Stats {
@@ -136,6 +198,113 @@ pub(crate) struct Inner {
     /// `None` only while `open` has not rotated yet
     pub active: Option<u32>,
     pub closed: bool,
+    /// the writer names `Loc::writer` indexes; 0 is the empty name
+    pub writers: Vec<Box<[u8]>>,
+    pub writer_ids: HashMap<Box<[u8]>, u32>,
+    /// keys and live bytes per key prefix (`ecd-remote.md` §Metrics)
+    pub prefixes: Prefixes,
+}
+
+/// Most distinct prefixes a store lists; later ones count under [`OTHER_PREFIX`].
+pub const MAX_PREFIXES: usize = 256;
+/// The prefix of keys whose prefix is not listed.
+pub const OTHER_PREFIX: &[u8] = b"_other";
+
+/// Index entries and their value bytes per key prefix: the bytes before the first `/`, if
+/// they are 1 to 64 of `[A-Za-z0-9._-]`; else, and after [`MAX_PREFIXES`] distinct ones,
+/// [`OTHER_PREFIX`] (`ecd-remote.md` §Metrics).
+#[derive(Debug, Default)]
+pub struct Prefixes {
+    ids: HashMap<Box<[u8]>, usize>,
+    /// (prefix, keys, live bytes), in the order first seen
+    pub list: Vec<(Box<[u8]>, i64, i64)>,
+}
+
+impl Prefixes {
+    fn slot(&mut self, key: &[u8]) -> usize {
+        let p = match memchr_slash(key) {
+            Some(i)
+                if (1..=64).contains(&i)
+                    && key[..i]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) =>
+            {
+                &key[..i]
+            }
+            _ => OTHER_PREFIX,
+        };
+        if let Some(&i) = self.ids.get(p) {
+            return i;
+        }
+        let p = if self.list.len() >= MAX_PREFIXES {
+            if let Some(&i) = self.ids.get(OTHER_PREFIX) {
+                return i;
+            }
+            OTHER_PREFIX
+        } else {
+            p
+        };
+        let i = self.list.len();
+        self.list.push((p.into(), 0, 0));
+        self.ids.insert(p.into(), i);
+        i
+    }
+
+    fn add(&mut self, key: &[u8], keys: i64, live: i64) {
+        let i = self.slot(key);
+        self.list[i].1 += keys;
+        self.list[i].2 += live;
+    }
+}
+
+fn memchr_slash(key: &[u8]) -> Option<usize> {
+    key.iter().position(|&b| b == b'/')
+}
+
+impl Inner {
+    /// The id of a writer name, added if new. Names are never removed (there are as many as
+    /// identities that ever wrote).
+    pub fn intern(&mut self, w: &[u8]) -> u32 {
+        if let Some(id) = self.writer_ids.get(w) {
+            return *id;
+        }
+        if self.writers.is_empty() {
+            self.writers.push(Box::default());
+            self.writer_ids.insert(Box::default(), 0);
+            if w.is_empty() {
+                return 0;
+            }
+        }
+        let id = self.writers.len() as u32;
+        self.writers.push(w.into());
+        self.writer_ids.insert(w.into(), id);
+        id
+    }
+
+    /// The name of a writer id (empty if unknown).
+    pub fn writer(&self, id: u32) -> &[u8] {
+        self.writers.get(id as usize).map_or(&[][..], |w| &w[..])
+    }
+
+    /// Drop `key`'s entry, taking its bytes out of its pack's `live`.
+    pub fn unindex(&mut self, key: &[u8]) -> Option<Loc> {
+        let old = self.index.remove(key)?;
+        if let Some(p) = self.packs.get_mut(&old.pack) {
+            p.live -= i64::from(old.len);
+        }
+        self.prefixes.add(key, -1, -i64::from(old.len));
+        Some(old)
+    }
+
+    /// Make `loc` the entry of `key` (replacing any), adding its bytes to its pack's `live`.
+    pub fn index_insert(&mut self, key: &[u8], loc: Loc) {
+        self.unindex(key);
+        self.index.insert(key.into(), loc);
+        if let Some(p) = self.packs.get_mut(&loc.pack) {
+            p.live += i64::from(loc.len);
+        }
+        self.prefixes.add(key, 1, i64::from(loc.len));
+    }
 }
 
 enum Kicker {
@@ -152,6 +321,9 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn Clock>,
     pub log: Logger,
     pub force_copy: bool,
+    pub filter: Option<Filter>,
+    /// GETs that found a bad record
+    pub crc_errors: std::sync::atomic::AtomicI64,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -184,6 +356,11 @@ impl Shared {
     /// `s.name(p, ext)` for a pack id in a tier.
     pub fn name(&self, tier: usize, id: u32, ext: &str) -> Vec<u8> {
         naming::pack_path(&self.tiers[tier].dir, id, ext)
+    }
+
+    /// Is `key` purged? Always `false` without a filter.
+    pub fn purged(&self, key: &[u8], writer: &[u8], time: i64) -> bool {
+        self.filter.as_ref().is_some_and(|f| f(key, writer, time))
     }
 }
 
@@ -233,6 +410,8 @@ pub struct PackSnapshot {
     pub live: i64,
     pub used: i64,
     pub touched: i64,
+    pub outstanding: u32,
+    pub sealed: bool,
 }
 
 impl Store {
@@ -253,6 +432,8 @@ impl Store {
             clock: cfg.clock,
             log: cfg.logger,
             force_copy: cfg.force_copy,
+            filter: cfg.filter,
+            crc_errors: std::sync::atomic::AtomicI64::new(0),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()
@@ -286,9 +467,53 @@ impl Store {
         read::get(&self.shared, key)
     }
 
-    /// `Put` with a body already read (see [`Store::read_body`]).
+    /// Whether `key` would be found by [`Store::get`], without its recency effect. Not part
+    /// of Go's store: read-ahead uses it (`ecd-remote.md` §Read-ahead step 2).
+    pub fn contains(&self, key: &[u8]) -> bool {
+        read::contains(&self.shared, key)
+    }
+
+    /// `Put` with a body already read (see [`Store::read_body`]), with an empty writer name
+    /// (the local store).
     pub fn put(&self, key: &[u8], size: i64, body: Body) -> Result<(), GoErr> {
-        write::put(&self.shared, key, size, body)
+        self.put_as(key, size, body, b"")
+    }
+
+    /// `put` naming the writer (the central store: the identity).
+    pub fn put_as(&self, key: &[u8], size: i64, body: Body, writer: &[u8]) -> Result<(), GoErr> {
+        write::put(&self.shared, key, size, body, writer)
+    }
+
+    /// Step 1 of a PUT on its own (tests and the model replay): reserve the record's range and
+    /// write its head (`ecd-store.md` §Put).
+    pub fn reserve(&self, key: &[u8], size: i64, writer: &[u8]) -> Result<Reservation, GoErr> {
+        write::reserve(&self.shared, key, size, writer)
+    }
+
+    /// Step 3: publish what [`Reservation::write`] wrote.
+    pub fn publish(&self, w: Written) -> Result<(), GoErr> {
+        write::publish(&self.shared, w)
+    }
+
+    /// GETs that found a bad record since the store opened.
+    pub fn crc_errors(&self) -> i64 {
+        self.shared.crc_errors.load(Ordering::Relaxed)
+    }
+
+    /// Drop every entry `rule(stored key, writer, time)` matches; the number dropped
+    /// (`ecd-remote.md` §Purges step 3).
+    pub fn purge(&self, rule: impl Fn(&[u8], &[u8], i64) -> bool) -> usize {
+        let mut inner = self.shared.write();
+        let hit: Vec<Box<[u8]>> = inner
+            .index
+            .iter()
+            .filter(|(k, l)| rule(k, inner.writer(l.writer), l.time))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &hit {
+            inner.unindex(k);
+        }
+        hit.len()
     }
 
     /// Go's `Store.Put(key, size, r)` in one call: validate, read the body (into memory, or a
@@ -330,6 +555,34 @@ impl Store {
     /// The tiers as configured.
     pub fn tiers(&self) -> &[Tier] {
         &self.shared.tiers
+    }
+
+    /// Bytes of packs per tier, the active pack included.
+    pub fn tier_bytes(&self) -> Vec<i64> {
+        self.shared.read().totals.clone()
+    }
+
+    /// (prefix, keys, live bytes) per key prefix, in the order first seen (`ecd-remote.md`
+    /// §Metrics).
+    pub fn prefixes(&self) -> Vec<(Vec<u8>, i64, i64)> {
+        self.shared
+            .read()
+            .prefixes
+            .list
+            .iter()
+            .map(|(p, k, l)| (p.to_vec(), *k, *l))
+            .collect()
+    }
+
+    /// Everything `ecd-remote.md` §Metrics shows of a store.
+    pub fn figures(&self) -> StoreFigures {
+        StoreFigures {
+            stats: self.stats(),
+            tier_bytes: self.tier_bytes(),
+            budgets: self.tiers().iter().map(|t| t.budget).collect(),
+            crc_errors: self.crc_errors(),
+            prefixes: self.prefixes(),
+        }
     }
 
     /// `Close`: refuse further Puts, let the demoter finish every pending demotion, then seal
@@ -425,6 +678,8 @@ impl Store {
                         live: p.live,
                         used: p.used(),
                         touched: p.touched.load(Ordering::SeqCst),
+                        outstanding: p.outstanding,
+                        sealed: p.sealed,
                     };
                     (*id, snap)
                 })

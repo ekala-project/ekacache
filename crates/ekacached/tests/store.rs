@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ekacached::crc32c::crc32c;
 use ekacached::log::{LogCapture, Logger};
 use ekacached::store::{
     Body, DemoteStep, DemoterMode, HINT_HEADER, MAX_VALUE, Store, StoreConfig, TestClock, Tier,
@@ -43,33 +44,46 @@ fn read(s: &Store, key: &[u8]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// A record with no writer, written at time 0, with its CRC.
 fn record(key: &[u8], val: &[u8]) -> Vec<u8> {
     let mut r = Vec::new();
+    r.extend_from_slice(b"EKR1\0\0\0\0");
     r.extend_from_slice(&(key.len() as u32).to_le_bytes());
     r.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    r.extend_from_slice(&0i64.to_le_bytes());
+    r.push(0);
     r.extend_from_slice(key);
     r.extend_from_slice(val);
+    let crc = crc32c(&r[8..]);
+    r[4..8].copy_from_slice(&crc.to_le_bytes());
     r
 }
 
 fn hint_entry(key: &[u8], vlen: u32, off: u64) -> Vec<u8> {
     let mut r = Vec::new();
+    r.extend_from_slice(&off.to_le_bytes());
     r.extend_from_slice(&(key.len() as u32).to_le_bytes());
     r.extend_from_slice(&vlen.to_le_bytes());
-    r.extend_from_slice(&off.to_le_bytes());
+    r.extend_from_slice(&0i64.to_le_bytes());
+    r.push(0);
     r.extend_from_slice(key);
     r
 }
 
-/// `(record offset, key, vlen)` of every entry of a hint file.
+/// `(record offset, key, vlen)` of every entry of a hint file (entries with no writer).
 fn parse_hint(b: &[u8]) -> Vec<(u64, Vec<u8>, u32)> {
     let mut out = Vec::new();
     let mut at = 0;
     while at + HINT_HEADER <= b.len() {
-        let klen = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        let vlen = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
-        let off = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap());
-        out.push((off, b[at + 16..at + 16 + klen].to_vec(), vlen));
+        let off = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let klen = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+        let vlen = u32::from_le_bytes(b[at + 12..at + 16].try_into().unwrap());
+        assert_eq!(b[at + 24], 0, "writer");
+        out.push((
+            off,
+            b[at + HINT_HEADER..at + HINT_HEADER + klen].to_vec(),
+            vlen,
+        ));
         at += HINT_HEADER + klen;
     }
     assert_eq!(at, b.len(), "hint ends mid-entry");
@@ -116,9 +130,10 @@ fn seal_writes_hint_sorted_by_offset() {
     );
     for (off, key, vlen) in &hint {
         let off = *off as usize;
-        assert_eq!(&pack[off..off + 4], &(key.len() as u32).to_le_bytes());
-        assert_eq!(&pack[off + 4..off + 8], &vlen.to_le_bytes());
-        assert_eq!(&pack[off + 8..off + 8 + key.len()], &key[..]);
+        assert_eq!(&pack[off..off + 4], b"EKR1");
+        assert_eq!(&pack[off + 8..off + 12], &(key.len() as u32).to_le_bytes());
+        assert_eq!(&pack[off + 12..off + 16], &vlen.to_le_bytes());
+        assert_eq!(&pack[off + 25..off + 25 + key.len()], &key[..]);
     }
     assert!(
         !p(dir.path(), "000001.hint.tmp").exists(),
@@ -204,7 +219,7 @@ fn empty_packs_are_dropped() {
     let snap = s.snapshot();
     assert_eq!(snap.active, 8);
     assert_eq!(snap.packs.keys().copied().collect::<Vec<_>>(), [2, 8]);
-    assert_eq!(s.stats().to_string(), "keys=1 packs=2 bytes=10 live=1");
+    assert_eq!(s.stats().to_string(), "keys=1 packs=2 bytes=27 live=1");
     s.close().unwrap();
     // the active pack never got a byte: it is deleted, not sealed
     assert_eq!(names(hot.path()), ["000002.hint", "000002.pack"]);
@@ -227,7 +242,8 @@ fn over_budget_at_start_is_trimmed() {
         )
         .unwrap();
     }
-    let (cfg, cap) = config(vec![tier(dir.path(), 250)], 1 << 20);
+    // 127-byte packs: 381 bytes, one eviction brings the tier under 300
+    let (cfg, cap) = config(vec![tier(dir.path(), 300)], 1 << 20);
     let s = Store::open(cfg).unwrap();
     s.wait();
     let snap = s.snapshot();
@@ -401,10 +417,8 @@ fn demotion_by_copy() {
         names(cold.path()),
         ["000001.hint", "000001.pack", "000002.hint", "000002.pack"]
     );
-    assert_eq!(
-        std::fs::read(p(cold.path(), "000001.pack")).unwrap(),
-        record(b"k0", &[0; 150])
-    );
+    let copied = std::fs::read(p(cold.path(), "000001.pack")).unwrap();
+    assert_eq!((copied.len(), &copied[..4]), (25 + 2 + 150, &b"EKR1"[..]));
     assert_eq!(read(&s, b"k0").as_deref(), Some(&[0u8; 150][..]));
     let cold_dir = cold.path().display().to_string();
     assert_eq!(
@@ -422,15 +436,15 @@ fn demotion_by_copy() {
 #[test]
 fn manual_demoter_steps() {
     let (hot, cold) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (mut cfg, _cap) = config(vec![tier(hot.path(), 30), tier(cold.path(), 0)], 24);
+    let (mut cfg, _cap) = config(vec![tier(hot.path(), 50), tier(cold.path(), 0)], 40);
     cfg.demoter = DemoterMode::Manual;
     let s = Store::open(cfg).unwrap();
     assert!(s.kick_pending(), "adopted Q-STORE-5: kicked at open");
     assert!(matches!(s.demote_step(), DemoteStep::Idle));
     assert!(!s.kick_pending());
-    putb(&s, b"a", &[1; 9]); // 18 bytes in pack 1
-    assert!(!s.kick_pending(), "18 <= 30");
-    putb(&s, b"b", &[2; 9]); // rotates: pack 2, tier 0 holds 36
+    putb(&s, b"a", &[1; 9]); // 35 bytes in pack 1
+    assert!(!s.kick_pending(), "35 <= 50");
+    putb(&s, b"b", &[2; 9]); // rotates: pack 2, tier 0 holds 70
     assert!(s.kick_pending());
     let DemoteStep::Copied(prep) = s.demote_step() else {
         panic!("expected a copy")
@@ -442,7 +456,7 @@ fn manual_demoter_steps() {
     s.demote_commit(prep);
     assert_eq!(s.snapshot().packs[&1].tier, 1);
     assert!(!p(hot.path(), "000001.pack").exists());
-    assert_eq!(s.snapshot().totals, [18, 18]);
+    assert_eq!(s.snapshot().totals, [35, 35]);
     assert!(matches!(s.demote_step(), DemoteStep::Idle));
     assert!(!s.kick_pending());
     assert_eq!(read(&s, b"a").as_deref(), Some(&[1u8; 9][..]));
@@ -534,4 +548,212 @@ fn get_races_demotion_and_eviction() {
         }
         assert!(left > 0, "the newest values were all evicted");
     }
+}
+
+// ecd-store.md §Put, §load(tier, id): reserved ranges that never got their value
+
+fn logged(cap: &LogCapture, want: &str) -> bool {
+    cap.lines().iter().any(|l| l == want.as_bytes())
+}
+
+#[test]
+fn a_reservation_cut_off_by_a_crash_is_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    putb(&s, b"k/x", b"xx");
+    let r = s.reserve(b"k/a", 3, b"").unwrap();
+    assert_eq!((r.pack(), r.offset()), (1, 30));
+    // the head is on disk, the value is not
+    assert_eq!(
+        std::fs::metadata(p(dir.path(), "000001.pack"))
+            .unwrap()
+            .len(),
+        58
+    );
+    drop(s);
+
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert!(
+        logged(&cap, "pack 000001: truncating torn tail at 30 (was 58)"),
+        "{:?}",
+        cap.lines()
+    );
+    assert_eq!(read(&s, b"k/x").unwrap(), b"xx");
+    assert_eq!(read(&s, b"k/a"), None);
+    drop(r);
+}
+
+#[test]
+fn an_unfinished_reservation_before_a_published_one_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    let a = s.reserve(b"k/a", 3, b"").unwrap();
+    let b = s.reserve(b"k/b", 3, b"").unwrap();
+    s.publish(b.write(Body::Mem(b"bbb".to_vec()))).unwrap();
+    assert_eq!(read(&s, b"k/b").unwrap(), b"bbb");
+    drop(s);
+
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert!(
+        logged(&cap, "pack 000001: skipped 1 torn records"),
+        "{:?}",
+        cap.lines()
+    );
+    assert_eq!(read(&s, b"k/a"), None);
+    assert_eq!(read(&s, b"k/b").unwrap(), b"bbb");
+    drop(a);
+}
+
+#[test]
+fn a_failed_write_that_is_not_last_is_marked_dead() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    let a = s.reserve(b"k/a", 3, b"").unwrap();
+    let b = s.reserve(b"k/b", 3, b"").unwrap();
+    let e = s.publish(a.write(Body::Mem(b"aa".to_vec()))).unwrap_err();
+    assert_eq!(
+        String::from_utf8_lossy(&e.text()),
+        "put k/a: wrote 2 of 3: <nil>"
+    );
+    s.publish(b.write(Body::Mem(b"bbb".to_vec()))).unwrap();
+    let pack = std::fs::read(p(dir.path(), "000001.pack")).unwrap();
+    assert_eq!(&pack[..4], b"EKRD");
+    assert_eq!(&pack[31..35], b"EKR1");
+    drop(s);
+
+    // the scan steps over it without counting it as torn
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert_eq!(read(&s, b"k/a"), None);
+    assert_eq!(read(&s, b"k/b").unwrap(), b"bbb");
+    assert!(
+        !cap.lines()
+            .iter()
+            .any(|l| l.windows(4).any(|w| w == b"torn")),
+        "{:?}",
+        cap.lines()
+    );
+}
+
+#[test]
+fn a_pack_with_outstanding_reservations_is_sealed_by_its_last_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 40);
+    let s = Store::open(cfg).unwrap();
+    let a = s.reserve(b"k/a", 3, b"").unwrap();
+    // rotates: pack 1 is no longer active but cannot be sealed yet
+    putb(&s, b"k/b", b"bbb");
+    let snap = s.snapshot();
+    assert_eq!(snap.active, 2);
+    assert_eq!(
+        (snap.packs[&1].outstanding, snap.packs[&1].sealed),
+        (1, false)
+    );
+    assert!(!p(dir.path(), "000001.hint").exists());
+
+    s.publish(a.write(Body::Mem(b"aaa".to_vec()))).unwrap();
+    let snap = s.snapshot();
+    assert_eq!(
+        (snap.packs[&1].outstanding, snap.packs[&1].sealed),
+        (0, true)
+    );
+    let hint = std::fs::read(p(dir.path(), "000001.hint")).unwrap();
+    assert_eq!(parse_hint(&hint), vec![(0, b"k/a".to_vec(), 3)]);
+    assert_eq!(read(&s, b"k/a").unwrap(), b"aaa");
+    s.close().unwrap();
+}
+
+#[test]
+fn the_later_reservation_wins_whatever_the_publish_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    let one = s.reserve(b"k", 3, b"").unwrap();
+    let two = s.reserve(b"k", 3, b"").unwrap();
+    s.publish(two.write(Body::Mem(b"two".to_vec()))).unwrap();
+    s.publish(one.write(Body::Mem(b"one".to_vec()))).unwrap();
+    assert_eq!(read(&s, b"k").unwrap(), b"two");
+    assert_eq!(s.snapshot().packs[&1].live, 3);
+    drop(s);
+
+    // the scan agrees
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert_eq!(read(&s, b"k").unwrap(), b"two");
+    s.close().unwrap();
+}
+
+#[test]
+fn a_corrupt_value_fails_its_read_and_drops_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    putb(&s, b"k", b"hello");
+    s.close().unwrap();
+    drop(s);
+    let path = p(dir.path(), "000001.pack");
+    let mut pack = std::fs::read(&path).unwrap();
+    pack[26 + 2] ^= 0x20;
+    std::fs::write(&path, &pack).unwrap();
+
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    let mut r = s.get(b"k").unwrap();
+    let mut b = Vec::new();
+    let e = r.read_to_end(&mut b).unwrap_err();
+    assert!(ekacached::store::is_crc_error(&e), "{e}");
+    // the last read failed: the bytes before it were delivered, the end never was
+    assert!(b.len() < 5);
+    assert!(
+        logged(&cap, "crc k: mismatch in pack 000001"),
+        "{:?}",
+        cap.lines()
+    );
+    assert_eq!(s.crc_errors(), 1);
+    assert!(s.get(b"k").is_none());
+    // further reads of the same reader fail without logging again
+    assert!(r.read(&mut [0u8; 8]).is_err());
+    assert_eq!(s.crc_errors(), 1);
+}
+
+#[test]
+fn close_waits_for_outstanding_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Arc::new(Store::open(cfg).unwrap());
+    let r = s.reserve(b"k", 3, b"").unwrap();
+    let closer = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.close())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!closer.is_finished());
+    assert!(!p(dir.path(), "000001.hint").exists());
+    s.publish(r.write(Body::Mem(b"val".to_vec()))).unwrap();
+    closer.join().unwrap().unwrap();
+    let hint = std::fs::read(p(dir.path(), "000001.hint")).unwrap();
+    assert_eq!(parse_hint(&hint), vec![(0, b"k".to_vec(), 3)]);
+    // a reservation after close is refused
+    let e = s.reserve(b"k2", 1, b"").unwrap_err();
+    assert_eq!(String::from_utf8_lossy(&e.text()), "store closed");
+}
+
+#[test]
+fn a_rotated_pack_emptied_by_a_failed_write_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = config(vec![tier(dir.path(), 0)], 40);
+    let s = Store::open(cfg).unwrap();
+    let a = s.reserve(b"k/a", 9, b"").unwrap();
+    putb(&s, b"k/b", b"bbb");
+    assert!(s.publish(a.write(Body::Mem(Vec::new()))).is_err());
+    let snap = s.snapshot();
+    assert!(!snap.packs.contains_key(&1));
+    assert_eq!(snap.totals, vec![31]);
+    assert_eq!(names(dir.path()), ["000002.pack"]);
+    s.close().unwrap();
 }

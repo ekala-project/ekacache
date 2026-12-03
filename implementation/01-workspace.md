@@ -54,7 +54,7 @@ Each one is chosen for a reason, and adding another needs a note in this table.
 
 | Crate | Used by | Why | Notes |
 |---|---|---|---|
-| `blake3` | core | the hasher, and ecd identities | pure Rust with SIMD. Same digest as `libblake3` and `lukechampine.com/blake3`; vectors in `ec-keys.md` prove it. Disable the `rayon` feature. |
+| `blake3` | core, ekacached | the hasher, ecd identities, and the upstream's rendezvous hashing | pure Rust with SIMD. Same digest as `libblake3` and `lukechampine.com/blake3`; vectors in `ec-keys.md` prove it. Disable the `rayon` feature. |
 | `memchr` | core | substring search in `bytes::find_from`/`rfind` (`memmem`), which MaskOut/UnmaskOut run over whole objects in content mode | `default-features = false, features = ["std"]`. Linear-time SIMD search instead of the naive O(n·m) `windows()` scan; already in the lock as a transitive dependency. |
 | `zstd` (`zstd-sys`) | ec | value framing, level 1 | Build with the `pkg-config` feature so Nix links the system libzstd. Compressed bytes are **not** required to match legacy (they are opaque values), but the `ec-cache-client.md` vector pins libzstd 1.5.7, so that test runs only when the linked version matches. |
 | `serde`, `serde_json` | ec | gocacheprog JSON (adopted real parser), `ekacache.json`, derivation JSON in nix-store | default features, **without** `preserve_order`: nlohmann objects iterate in sorted key order, and serde_json's default `BTreeMap` matches that (see 09). Parity shims against nlohmann (BOM, abort-on-type-error) are listed in 06 and 09. |
@@ -64,6 +64,11 @@ Each one is chosen for a reason, and adding another needs a note in this table.
 | `object` | ec | ELF/Mach-O **type definitions and endian handling only** (`object::elf`, `object::macho`, `object::endian`), with `default-features = false` | the reloc-fixup writer is ours, because it must reproduce legacy byte for byte (see 10) |
 | `libc` | ec, ecd | the few calls rustix lacks: `strerror_r` (glibc message text), `localtime_r` (ecd log timestamps), `sigaction` for SIGPIPE (05), `getgrnam_r` if ecd must match a cgo-built Go (03) | |
 | `tokio` | ecd | features `rt-multi-thread, net, io-util, sync, signal, macros, time, fs` | not a dependency of ec |
+| `serde`, `serde_json`, `sha2` | ecd | `EKACACHED_CONFIG` (`behaviors/ecd-remote.md` §Config file); token and certificate fingerprints | same versions as ec |
+| `rustls` | ecd | the TLS 1.3 network listener (ecd-remote.md §Transport) | `default-features = false, features = ["ring", "std"]`: no aws-lc (cmake, a C toolchain per target), no TLS 1.2 in use. ring, rustls-webpki and untrusted are ISC (`deny.toml`). |
+| `tokio-rustls` | ecd | the async TLS stream over tokio's `TcpStream` | `ring` feature only |
+| `rustls-webpki` (as `webpki`) | ecd | `cert_dns`: checks a verified client certificate's DNS SAN | already in the tree through rustls; `std` only |
+| dev: `rcgen` | ecd tests | a throw-away CA, server and client certificates for `tests/remote.rs` | ring backend, as rustls |
 | dev: `tempfile`, `proptest`, `itf` (Informal Systems' ITF deserialiser), `serde_json` | tests | | not in release binaries |
 
 Rejected: `clap` (argv must be byte-exact and dispatch is by argv[0]); `anyhow`/`thiserror`
@@ -112,6 +117,9 @@ legacy binary on a cache hit of a trivial `.c` file:
   build both implementations for differential tests.
 - The legacy package is exposed as `legacy` for the harness, built from `legacy/` exactly as
   today.
+- (2026-12-02, R4.) `nixosModules.ekacache` is the NixOS module (`nixos/module.nix`,
+  `services.ekacache`), and `tests.nixos` its VM test (`nixos/test.nix`, Linux only). Both are
+  in attribute sets that `nix-build` without `-A` does not descend into.
 
 ## CI
 
@@ -124,6 +132,7 @@ legacy binary on a cache hit of a trivial `.c` file:
 | `bench` | hyperfine startup/hit latency vs legacy | nightly; gating from P10 |
 | `fuzz` | `cargo fuzz` targets for 60 s each (see 12) | nightly |
 | `macos` | `test` + `difftest` on macOS | from P9 |
+| `nixos` | `nix-build -A tests.nixos`: the NixOS module in a three-VM test | every push from R4 |
 
 Linux CI covers x86-64 and aarch64 (the protocol and on-disk formats are little-endian
 everywhere, but the aarch64 job proves that the LE header is no longer an accident).

@@ -147,7 +147,7 @@ fn torn_tail() {
     // the line the Go loader logs (not asserted by the Go test)
     assert!(
         cap.strings()
-            .contains(&"pack 000001: truncating torn tail at 14 (was 23)".to_string()),
+            .contains(&"pack 000001: truncating torn tail at 31 (was 40)".to_string()),
         "{:?}",
         cap.strings()
     );

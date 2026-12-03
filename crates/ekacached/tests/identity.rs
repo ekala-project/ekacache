@@ -246,3 +246,22 @@ fn fifo_without_writer_is_refused_promptly() {
     let ids = Identities::new(&b(store.path()));
     assert_eq!(ids.of(&b(&store.path().join("f"))), ABC);
 }
+
+/// ADOPTED Q-ID-2: a file much larger than the hashing buffer is hashed as a stream and gets
+/// the identity of its whole contents (the same as hashing it in one piece).
+#[test]
+fn large_file_hashes_while_streaming() {
+    let store = tempfile::tempdir().unwrap();
+    // 3 MiB + 7 bytes of a non-repeating pattern: many 64 KiB reads and a ragged last one
+    let data: Vec<u8> = (0u32..(3 << 20) + 7)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let path = store.path().join("big");
+    std::fs::write(&path, &data).unwrap();
+    let mut h = ekacache_core::hasher::Hasher::new();
+    h.update(&data);
+    let mut want = b"C:".to_vec();
+    want.extend_from_slice(&h.finish().to_hex());
+    let ids = Identities::new(&b(store.path()));
+    assert_eq!(s(&ids.of(&b(&path))), s(&want));
+}

@@ -1,8 +1,10 @@
 # 04: ecd store (phase P1)
 
-Specified by: `ecd-store.md` (all of it), `spec/store.qnt`, quirks Q-STORE-1..15.
+Specified by: `ecd-store.md` (all of it), `spec/store.qnt`, quirks Q-STORE-1..16.
 Adopted here: Q-STORE-1 (sorted hints), Q-STORE-2 (drop empty packs), Q-STORE-5 (kick at
-start), Q-STORE-7 (fsync on seal and demotion).
+start), Q-STORE-7 (fsync on seal and demotion), and with R2 (2026-12-01, see
+`14-ecd-remote.md` §R2 decisions) Q-STORE-6 (CRC32C, time and writer in every record) and
+Q-STORE-16 (PUT as reserve, unlocked write, publish).
 
 The store is plain synchronous Rust (`std::fs`, `std::sync`) with no tokio types in it. The
 server (03) calls into it from blocking-pool threads. This keeps the store testable without a
@@ -151,7 +153,7 @@ descriptors stay open, and `get` keeps working until the process exits.
    `TestPutAfterClose`, and the rest. Where an adopted change alters an expectation (for
    example the extra empty pack after restart), the test asserts the **adopted** result and
    says so in a comment citing the Q number.
-2. **Format compatibility (difftest):** Go jigd writes a store → Rust opens it → same `STATS`
+2. **Format compatibility (difftest, retired with the 2026-12-01 format):** Go jigd writes a store → Rust opens it → same `STATS`
    and the same `GET` bytes for every key. Then the reverse: Rust writes → Go opens. This
    includes sorted hints, a torn tail, and a two-tier layout.
 3. **Quint replay:** ITF traces from `spec/store.qnt` (with the adopted flags on) drive a

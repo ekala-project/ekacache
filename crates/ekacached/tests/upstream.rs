@@ -1,0 +1,694 @@
+//! The local role with an upstream (`behaviors/ecd-remote.md` §Upstream, R3a): local ecds on
+//! Unix sockets in this process, talking TLS to an in-process central server. Read-through
+//! and backfill, HAS forwarding, write-behind, coalescing, the breaker, uploads denied, and the
+//! STATS fields.
+
+// helpers outside #[test] fns: a panic is the failure report
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{InProc, PATIENCE, eventually};
+use ekacached::central::CentralStore;
+use ekacached::config::{Config, UpstreamCfg};
+use ekacached::log::{LogCapture, Logger};
+use ekacached::net::{self, NetCtx};
+use ekacached::upstream::Upstream;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+use tokio::sync::Notify;
+
+const CI: &str = "ci-token-0123456789abcdef";
+const RO: &str = "ro-token-0123456789abcdef";
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(b)
+        .iter()
+        .fold(String::new(), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+}
+
+/// A CA and a server certificate for 127.0.0.1, written to `dir`.
+struct Files {
+    dir: tempfile::TempDir,
+}
+
+impl Files {
+    fn new() -> Files {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p.distinguished_name.push(DnType::CommonName, "test ca");
+        let ca = p.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["cache.example".to_owned()]).unwrap();
+        p.subject_alt_names
+            .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+        std::fs::write(dir.path().join("ca.pem"), ca.pem()).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+        std::fs::write(dir.path().join("ci.token"), format!("{CI}\n")).unwrap();
+        std::fs::write(dir.path().join("ro.token"), format!("{RO}\r\n")).unwrap();
+        Files { dir }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_str().unwrap().to_owned()
+    }
+}
+
+/// The central server, on its own runtime so that stopping it drops every connection.
+struct Central {
+    rt: Option<tokio::runtime::Runtime>,
+    addr: SocketAddr,
+    ctx: Arc<NetCtx>,
+    stop: Arc<Notify>,
+}
+
+impl Central {
+    fn start(files: &Files, addr: &str) -> Central {
+        let json = format!(
+            r#"{{"listen": [{{"address": "{addr}",
+                 "tls": {{"cert": "{}", "key": "{}"}}}}],
+                "store": {{"dir": "{}", "shards": 2}},
+                "identities": [
+                  {{"name": "ci", "token_sha256": "{}", "read": ["ci"], "write": "ci"}},
+                  {{"name": "ro", "token_sha256": "{}", "read": ["ci"]}}
+                ]}}"#,
+            files.path("cert.pem"),
+            files.path("key.pem"),
+            files.path("central"),
+            sha256_hex(CI.as_bytes()),
+            sha256_hex(RO.as_bytes()),
+        );
+        let cfg = Config::parse(json.as_bytes()).unwrap();
+        let (log, _) = Logger::capture();
+        let tls = net::tls::server_config(&cfg.listen[0].tls).unwrap();
+        let store = CentralStore::open(cfg.store.as_ref().unwrap(), &log).unwrap();
+        let tcp = ekacached::daemon::listen_tcp(cfg.listen[0].address).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let ctx = Arc::new(NetCtx::new(
+            store,
+            cfg.identities,
+            cfg.limits,
+            vec![tls],
+            log,
+        ));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = {
+            let _g = rt.enter();
+            tokio::net::TcpListener::from_std(tcp).unwrap()
+        };
+        let stop = Arc::new(Notify::new());
+        let (c, s) = (Arc::clone(&ctx), Arc::clone(&stop));
+        rt.spawn(async move { net::accept_loop(&listener, 0, &c, &s).await });
+        Central {
+            rt: Some(rt),
+            addr,
+            ctx,
+            stop,
+        }
+    }
+
+    fn stats(&self) -> String {
+        String::from_utf8(self.ctx.stats_line()).unwrap()
+    }
+
+    fn stop(mut self) {
+        self.stop.notify_one();
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(5));
+        }
+        let _ = self.ctx.store.close();
+    }
+}
+
+impl Drop for Central {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+/// An upstream config: `extra` is JSON fields after `servers`, `tls` and `token_file`.
+fn upstream_cfg(files: &Files, addr: SocketAddr, token: &str, extra: &str) -> UpstreamCfg {
+    let json = format!(
+        r#"{{"upstream": {{"servers": ["{addr}"], "tls": {{"ca": "{}"}},
+             "token_file": "{}"{}{extra}}}}}"#,
+        files.path("ca.pem"),
+        files.path(token),
+        if extra.is_empty() { "" } else { ", " },
+    );
+    Config::parse(json.as_bytes()).unwrap().upstream.unwrap()
+}
+
+fn local(cfg: UpstreamCfg) -> InProc {
+    InProc::with_upstream(move |log| Upstream::new(&cfg, log).unwrap())
+}
+
+/// One `name=value` field of a STATS line.
+fn field(stats: &str, name: &str) -> i64 {
+    stats
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("{name} in {stats:?}"))
+        .parse()
+        .unwrap()
+}
+
+fn logs(l: &LogCapture) -> Vec<String> {
+    l.lines()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect()
+}
+
+#[test]
+fn a_put_on_one_host_is_a_hit_on_another() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let b = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    ca.put(b"o/k", b"value-from-a");
+    ca.put(b"o/big", &vec![9u8; 5 << 20]);
+    assert!(
+        eventually(|| field(&ca.stats(), "up_puts") == 2),
+        "{}",
+        ca.stats()
+    );
+    // §Drain: nothing queued and nothing in flight once both are uploaded
+    let up = a.ctx.upstream.as_ref().unwrap();
+    assert!(eventually(|| up.pending() == 0));
+    assert_eq!(field(&central.stats(), "keys"), 2);
+
+    let mut cb = b.connect();
+    assert_eq!(cb.get(b"o/k").unwrap(), b"value-from-a");
+    // spooled on the way in
+    assert!(cb.get(b"o/big").unwrap() == vec![9u8; 5 << 20]);
+    assert_eq!(cb.get(b"o/none"), None);
+    // backfilled: the second GET is local
+    assert_eq!(cb.get(b"o/k").unwrap(), b"value-from-a");
+    let s = cb.stats();
+    assert_eq!(
+        (
+            field(&s, "gets"),
+            field(&s, "hits"),
+            field(&s, "up_gets"),
+            field(&s, "up_hits")
+        ),
+        (4, 3, 3, 2),
+        "{s}"
+    );
+    assert_eq!(field(&s, "keys"), 2);
+    // backfilled values are not uploaded again
+    assert_eq!(
+        (field(&s, "up_puts"), field(&s, "up_queued")),
+        (0, 0),
+        "{s}"
+    );
+    assert!(s.ends_with("up_dropped=0 up_open=0"), "{s}");
+
+    // HAS asks upstream on a local miss and stores nothing
+    ca.put(b"o/h", b"h");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 3));
+    cb.send(b"HAS o/h\nHAS o/nope\n");
+    assert_eq!(cb.line_str(), "1\n");
+    assert_eq!(cb.line_str(), "0\n");
+    assert_eq!(field(&cb.stats(), "keys"), 2);
+}
+
+#[test]
+fn stats_line_is_unchanged_without_an_upstream() {
+    let plain = InProc::start(2);
+    assert!(!plain.connect().stats().contains("up_"));
+}
+
+#[test]
+fn identical_misses_share_one_fetch() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    ca.put(b"o/shared", &vec![1u8; 1 << 20]);
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 1));
+    let gets_before = field(&central.stats(), "gets");
+    let b = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let mut c = b.connect();
+            std::thread::spawn(move || c.get(b"o/shared").map(|v| v.len()))
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap(), Some(1 << 20));
+    }
+    assert_eq!(field(&central.stats(), "gets") - gets_before, 1);
+}
+
+#[test]
+fn a_dead_server_opens_the_breaker_and_a_probe_closes_it() {
+    let files = Files::new();
+    // a free port with nothing listening
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let a = local(upstream_cfg(
+        &files,
+        addr,
+        "ci.token",
+        r#""deadline_ms": 500, "breaker_failures": 2"#,
+    ));
+    let mut c = a.connect();
+    let t = Instant::now();
+    for i in 0..4 {
+        assert_eq!(c.get(format!("o/{i}").as_bytes()), None);
+    }
+    assert!(t.elapsed() < PATIENCE);
+    let s = c.stats();
+    // two failures opened it; the next GETs did not go upstream
+    assert_eq!(
+        (
+            field(&s, "up_gets"),
+            field(&s, "up_fails"),
+            field(&s, "up_open")
+        ),
+        (2, 2, 1),
+        "{s}"
+    );
+    let label = addr.to_string();
+    assert!(
+        logs(&a.logs).iter().any(
+            |l| l.starts_with(&format!("upstream {label}: unreachable ("))
+                && l.ends_with("); local only for 1s")
+        ),
+        "{:?}",
+        logs(&a.logs)
+    );
+    // a PUT while the breaker is open: queued, then dropped
+    c.put(b"o/p", b"x");
+    assert!(eventually(|| field(&c.stats(), "up_dropped") == 1));
+
+    // the server comes up on that port; after the period a probe closes the breaker
+    let central = Central::start(&files, &label);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(c.get(b"o/after"), None);
+    let s = c.stats();
+    assert_eq!((field(&s, "up_gets"), field(&s, "up_open")), (3, 0), "{s}");
+    assert!(logs(&a.logs).contains(&format!("upstream {label}: back")));
+
+    // and a server that goes away later is a miss, not an error
+    central.stop();
+    assert_eq!(c.get(b"o/gone"), None);
+    c.send(b"PING\n");
+}
+
+#[test]
+fn a_read_only_identity_stops_uploading_after_denied() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ro.token", ""));
+    let mut c = a.connect();
+    c.put(b"o/1", b"a");
+    assert!(eventually(|| field(&c.stats(), "up_dropped") == 1));
+    let line = format!("upstream {}: uploads denied", central.addr);
+    assert!(logs(&a.logs).contains(&line), "{:?}", logs(&a.logs));
+    // no longer queued, so not counted again; reads still work
+    c.put(b"o/2", b"b");
+    std::thread::sleep(Duration::from_millis(100));
+    let s = c.stats();
+    assert_eq!(
+        (
+            field(&s, "up_dropped"),
+            field(&s, "up_queued"),
+            field(&s, "up_puts")
+        ),
+        (1, 0, 0),
+        "{s}"
+    );
+    assert_eq!(logs(&a.logs).iter().filter(|l| **l == line).count(), 1);
+    assert_eq!(c.get(b"o/none"), None);
+    assert_eq!(field(&c.stats(), "up_fails"), 0);
+}
+
+#[test]
+fn a_full_queue_drops_uploads() {
+    let files = Files::new();
+    // a listener that never accepts: the kernel completes the TCP handshake, the TLS one never
+    // starts, so each upload waits out its deadline while PUTs pile up (a closed port would be
+    // refused at once and the queue could empty before the check below)
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let a = local(upstream_cfg(
+        &files,
+        addr,
+        "ci.token",
+        r#""queue_entries": 2, "upload": true, "deadline_ms": 500"#,
+    ));
+    let mut c = a.connect();
+    for i in 0..20 {
+        c.put(format!("o/{i}").as_bytes(), b"v");
+    }
+    // the drain would wait for these: queued or being uploaded
+    assert!(a.ctx.upstream.as_ref().unwrap().pending() > 0);
+    // the same key twice is queued once
+    assert!(eventually(|| {
+        let s = c.stats();
+        field(&s, "up_queued") == 0 && field(&s, "up_dropped") == 20
+    }));
+}
+
+#[test]
+fn upload_false_queues_nothing() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(
+        &files,
+        central.addr,
+        "ci.token",
+        r#""upload": false"#,
+    ));
+    let mut c = a.connect();
+    c.put(b"o/1", b"a");
+    std::thread::sleep(Duration::from_millis(100));
+    let s = c.stats();
+    assert_eq!(
+        (
+            field(&s, "up_queued"),
+            field(&s, "up_dropped"),
+            field(&s, "up_puts")
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(field(&central.stats(), "keys"), 0);
+}
+
+#[test]
+fn bad_files_are_config_errors() {
+    let files = Files::new();
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let mut cfg = upstream_cfg(&files, addr, "ci.token", "");
+    std::fs::write(files.path("empty.token"), "\n").unwrap();
+    cfg.token_file = Some(files.path("empty.token"));
+    let e = Upstream::new(&cfg, Logger::capture().0).err().unwrap();
+    assert_eq!(
+        e,
+        format!(
+            "upstream token_file {}: bad token",
+            files.path("empty.token")
+        )
+    );
+    cfg.token_file = Some(files.path("none.token"));
+    let e = Upstream::new(&cfg, Logger::capture().0).err().unwrap();
+    assert_eq!(
+        e,
+        format!(
+            "upstream token_file {0}: open {0}: no such file or directory",
+            files.path("none.token")
+        )
+    );
+    cfg.token_file = None;
+    cfg.ca = files.path("key.pem");
+    let e = Upstream::new(&cfg, Logger::capture().0).err().unwrap();
+    assert!(
+        e.starts_with(&format!("upstream tls ca {}: ", files.path("key.pem"))),
+        "{e}"
+    );
+}
+
+#[test]
+fn rendezvous_spreads_keys_and_is_stable() {
+    let files = Files::new();
+    let json = format!(
+        r#"{{"upstream": {{"servers": ["10.0.0.1:1", "10.0.0.2:1", "10.0.0.3:1"],
+             "tls": {{"ca": "{}"}}}}}}"#,
+        files.path("ca.pem")
+    );
+    let cfg = Config::parse(json.as_bytes()).unwrap().upstream.unwrap();
+    let up = Upstream::new(&cfg, Logger::capture().0).unwrap();
+    let mut counts = [0usize; 3];
+    for i in 0..3000 {
+        counts[up.server_for(format!("o/{i}").as_bytes())] += 1;
+    }
+    assert!(counts.iter().all(|&n| n > 800), "{counts:?}");
+    // removing a server only moves the keys it had
+    let json2 = json.replace(r#", "10.0.0.3:1""#, "");
+    let cfg2 = Config::parse(json2.as_bytes()).unwrap().upstream.unwrap();
+    let up2 = Upstream::new(&cfg2, Logger::capture().0).unwrap();
+    for i in 0..3000 {
+        let k = format!("o/{i}");
+        let before = up.server_for(k.as_bytes());
+        if before != 2 {
+            assert_eq!(up2.server_for(k.as_bytes()), before, "{k}");
+        }
+    }
+}
+
+/// A TCP proxy that delays every chunk by `delay` in each direction, like a WAN link: what
+/// shows whether pipelined misses cost one round trip or one each.
+fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    fn pump(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 << 10];
+            loop {
+                match from.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for (at, b) in rx {
+                std::thread::sleep((at + delay).saturating_duration_since(Instant::now()));
+                if to.write_all(&b).is_err() {
+                    return;
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(c) = c else { return };
+            let Ok(s) = TcpStream::connect(to) else {
+                continue;
+            };
+            pump(c.try_clone().unwrap(), s.try_clone().unwrap(), delay);
+            pump(s, c, delay);
+        }
+    });
+    addr
+}
+
+/// Send `keys` as pipelined GETs and read the replies in order.
+fn get_pipelined(c: &mut common::Client, keys: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+    let mut req = Vec::new();
+    for k in keys {
+        req.extend_from_slice(b"GET ");
+        req.extend_from_slice(k);
+        req.push(b'\n');
+    }
+    c.send(&req);
+    keys.iter()
+        .map(|_| {
+            let line = c.line_str();
+            if line == "MISS\n" {
+                return None;
+            }
+            let n: usize = line
+                .strip_prefix("OK ")
+                .unwrap()
+                .trim_end()
+                .parse()
+                .unwrap();
+            Some(c.exact(n))
+        })
+        .collect()
+}
+
+#[test]
+fn pipelined_misses_cost_one_round_trip() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    for k in ["r/1", "o/1", "d/1", "e/1", "o/big"] {
+        ca.put(k.as_bytes(), format!("value of {k}").as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
+
+    // 100 ms each way: a round trip is at least 200 ms
+    let slow = slow_link(central.addr, Duration::from_millis(100));
+    let b = local(upstream_cfg(
+        &files,
+        slow,
+        "ci.token",
+        r#""deadline_ms": 5000"#,
+    ));
+    let mut cb = b.connect();
+    // open the pooled connection first (TLS and HELLO take round trips of their own)
+    assert_eq!(cb.get(b"o/warm"), None);
+
+    let t = Instant::now();
+    let got = get_pipelined(
+        &mut cb,
+        &[b"r/1", b"o/1", b"d/1", b"e/1", b"o/none", b"x/1"],
+    );
+    let took = t.elapsed();
+    let want: Vec<Option<Vec<u8>>> = ["r/1", "o/1", "d/1", "e/1"]
+        .iter()
+        .map(|k| Some(format!("value of {k}").into_bytes()))
+        .chain([None, None])
+        .collect();
+    assert_eq!(got, want);
+    // six requests one at a time would be 1.2 s
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    let s = cb.stats();
+    // o/none and x/1 were asked once, in the batch, not again by their own GETs
+    assert_eq!(
+        (
+            field(&s, "gets"),
+            field(&s, "hits"),
+            field(&s, "up_gets"),
+            field(&s, "up_hits")
+        ),
+        (7, 4, 7, 4),
+        "{s}"
+    );
+}
+
+#[test]
+fn read_ahead_skips_local_keys_and_stops_at_another_verb() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    for k in ["o/1", "o/2", "o/3", "o/4"] {
+        ca.put(k.as_bytes(), k.as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 4));
+    let b = local(upstream_cfg(
+        &files,
+        central.addr,
+        "ci.token",
+        r#""upload": false"#,
+    ));
+    let mut cb = b.connect();
+    cb.put(b"o/2", b"local copy");
+    // o/2 is local, so it is not asked; the HAS ends the GET run, so o/4 is asked on its own
+    cb.send(b"GET o/1\nGET o/2\nHAS o/3\nGET o/4\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/1");
+    assert_eq!(cb.line_str(), "OK 10\n");
+    assert_eq!(cb.exact(10), b"local copy");
+    assert_eq!(cb.line_str(), "1\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/4");
+    let s = cb.stats();
+    assert_eq!((field(&s, "up_gets"), field(&s, "up_hits")), (2, 2), "{s}");
+    // a key read-ahead found missing is asked again once the run is over
+    cb.send(b"GET o/1\nGET o/5\n");
+    assert_eq!(cb.line_str(), "OK 3\n");
+    assert_eq!(cb.exact(3), b"o/1");
+    assert_eq!(cb.line_str(), "MISS\n");
+    assert_eq!(field(&cb.stats(), "up_gets"), 3);
+    ca.put(b"o/5", b"late");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
+    assert_eq!(cb.get(b"o/5").unwrap(), b"late");
+}
+
+#[test]
+fn pipelined_has_misses_go_up_together() {
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let mut ca = a.connect();
+    ca.put(b"o/1", b"1");
+    ca.put(b"o/3", b"3");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 2));
+    let slow = slow_link(central.addr, Duration::from_millis(100));
+    let b = local(upstream_cfg(
+        &files,
+        slow,
+        "ci.token",
+        r#""deadline_ms": 5000"#,
+    ));
+    let mut cb = b.connect();
+    cb.send(b"HAS o/warm\n");
+    assert_eq!(cb.line_str(), "0\n");
+    let t = Instant::now();
+    cb.send(b"HAS o/1\nHAS o/2\nHAS o/3\nHAS o/1\nHAS o/4\n");
+    let answers: Vec<String> = (0..5).map(|_| cb.line_str()).collect();
+    assert_eq!(answers, ["1\n", "0\n", "1\n", "1\n", "0\n"]);
+    assert!(
+        t.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        t.elapsed()
+    );
+    // nothing was stored
+    assert_eq!(field(&cb.stats(), "keys"), 0);
+}
+
+#[test]
+fn read_ahead_spreads_over_servers_in_order() {
+    let files = Files::new();
+    let c1 = Central::start(&files, "127.0.0.1:0");
+    let files2 = Files::new();
+    // the second server uses the same CA and tokens
+    for f in ["ca.pem", "cert.pem", "key.pem"] {
+        std::fs::copy(files.path(f), files2.path(f)).unwrap();
+    }
+    let c2 = Central::start(&files2, "127.0.0.1:0");
+    let json = format!(
+        r#"{{"upstream": {{"servers": ["{}", "{}"], "tls": {{"ca": "{}"}},
+             "token_file": "{}"}}}}"#,
+        c1.addr,
+        c2.addr,
+        files.path("ca.pem"),
+        files.path("ci.token"),
+    );
+    let cfg = Config::parse(json.as_bytes()).unwrap().upstream.unwrap();
+    let a = local(cfg.clone());
+    let mut ca = a.connect();
+    let keys: Vec<String> = (0..20).map(|i| format!("o/{i}")).collect();
+    for k in &keys {
+        ca.put(k.as_bytes(), k.as_bytes());
+    }
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 20));
+    // both servers hold some
+    assert!(field(&c1.stats(), "keys") > 0 && field(&c2.stats(), "keys") > 0);
+    let b = local(cfg);
+    let mut cb = b.connect();
+    let refs: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
+    let got = get_pipelined(&mut cb, &refs);
+    for (k, v) in keys.iter().zip(got) {
+        assert_eq!(v.as_deref(), Some(k.as_bytes()));
+    }
+    assert_eq!(field(&cb.stats(), "up_gets"), 20);
+}

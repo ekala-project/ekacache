@@ -20,6 +20,7 @@ use ekacached::peer::Auth;
 use ekacached::server::{self, Ctx};
 use ekacached::slots::Slots;
 use ekacached::store::{Store, StoreConfig, Tier};
+use ekacached::upstream::Upstream;
 use tokio::sync::Notify;
 
 /// How long a read waits before the test calls the daemon stuck.
@@ -288,6 +289,21 @@ impl InProc {
     }
 
     pub fn with_auth(slots: i64, auth: Auth) -> InProc {
+        InProc::build(slots, auth, None)
+    }
+
+    /// A server whose local role has an upstream (`ecd-remote.md` §Upstream), made from the
+    /// server's logger; its uploader runs on the server's runtime.
+    pub fn with_upstream(make: impl FnOnce(Logger) -> Upstream) -> InProc {
+        InProc::build(4, Auth::from_system(), Some(Box::new(make)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build(
+        slots: i64,
+        auth: Auth,
+        up: Option<Box<dyn FnOnce(Logger) -> Upstream + '_>>,
+    ) -> InProc {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().as_os_str().as_encoded_bytes().to_vec();
         let (log, logs) = Logger::capture();
@@ -298,7 +314,9 @@ impl InProc {
         cfg.logger = log.clone();
         let store = Store::open(cfg).unwrap();
         let idents = Identities::new(&root);
-        let ctx = Arc::new(Ctx::new(store, idents, Slots::new(slots), auth, log));
+        let mut ctx = Ctx::new(store, idents, Slots::new(slots), auth, log.clone());
+        ctx.upstream = up.map(|make| Arc::new(make(log)));
+        let ctx = Arc::new(ctx);
         let sock = dir.path().join("s");
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -313,6 +331,9 @@ impl InProc {
         let stop = Arc::new(Notify::new());
         let (c, s) = (Arc::clone(&ctx), Arc::clone(&stop));
         rt.spawn(async move { server::accept_loop(&listener, &c, &s).await });
+        if let Some(u) = &ctx.upstream {
+            rt.spawn(Arc::clone(u).uploader(Arc::downgrade(&ctx)));
+        }
         InProc {
             rt: Some(rt),
             ctx,

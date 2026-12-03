@@ -1,6 +1,7 @@
 //! The socket server: the accept loop and one task per connection (`behaviors/ecd-protocol.md`
 //! all of it, `ecd-slots.md` §Per-connection bookkeeping, `ecd-daemon.md` §Signals and shutdown
-//! (Q-DAEMON-5 kept); `implementation/03-ecd-server.md` §Connection task, §Commands, §SLOT with
+//! (Q-DAEMON-5 adopted: accept errors are retried, `ecd-remote.md` §Accept errors);
+//! `implementation/03-ecd-server.md` §Connection task, §Commands, §SLOT with
 //! cancellation).
 //!
 //! A connection reads one line, dispatches it on verb and field count
@@ -10,11 +11,12 @@
 //! sorted build order; Go's map order is random, Q-SLOT-4).
 //!
 //! Adopted here: HELLO (only as the first request, H11) and Q-SLOT-1 (a queued SLOT whose peer
-//! hangs up is dequeued). Store calls and IDS hashing run off the async workers ([`blocking`]).
+//! hangs up is dequeued). With an upstream, GET and HAS misses read through and look ahead at
+//! the pipelined requests (`ecd-remote.md` §Local GET, §Local HAS, §Read-ahead). Store calls and IDS hashing run off the async workers ([`blocking`]).
 
 pub mod bufio;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::Read;
 use std::sync::Arc;
@@ -26,18 +28,34 @@ use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
+use crate::backoff::{self, Backoff};
 use crate::goerr::GoErr;
 use crate::identity::Identities;
 use crate::log::Logger;
 use crate::peer::Auth;
 use crate::slots::{Acquire, Slots};
-use crate::store::{Body, SPOOL_MIN, Store, ValueReader, validate_put};
+use crate::store::{Body, SPOOL_MIN, Store, ValueReader, is_crc_error, validate_put};
+use crate::upstream::Upstream;
 use bufio::{GoBufWriter, LineError, LineReader};
 
 /// GET bodies and spooled PUT bodies move in chunks of this size.
-const CHUNK: usize = 256 << 10;
+pub(crate) const CHUNK: usize = 256 << 10;
 /// IDS paths already buffered are hashed together, up to this many per blocking call.
 const IDS_BATCH: usize = 256;
+/// `ecd-remote.md` §Read-ahead step 1: most candidates after the trigger, and most request
+/// bytes in a batch.
+const AHEAD_KEYS: usize = 63;
+const AHEAD_BYTES: usize = 32 << 10;
+
+/// What read-ahead already asked upstream for the requests still to come on a connection
+/// (`ecd-remote.md` §Read-ahead).
+enum Ahead {
+    None,
+    /// GET candidates that were sent upstream
+    Get(HashSet<Vec<u8>>),
+    /// HAS candidates that were sent upstream, with their answers
+    Has(HashMap<Vec<u8>, bool>),
+}
 
 /// Everything a connection needs: the daemon's globals in Go (`store`, `idents`, `slots`, the
 /// counters).
@@ -47,6 +65,8 @@ pub struct Ctx {
     pub slots: Slots,
     pub auth: Auth,
     pub log: Logger,
+    /// §Upstream (R3a): `None` without an `upstream` config section
+    pub upstream: Option<Arc<crate::upstream::Upstream>>,
     gets: AtomicI64,
     hits: AtomicI64,
     puts: AtomicI64,
@@ -60,10 +80,20 @@ impl Ctx {
             slots,
             auth,
             log,
+            upstream: None,
             gets: AtomicI64::new(0),
             hits: AtomicI64::new(0),
             puts: AtomicI64::new(0),
         }
+    }
+
+    /// STATS `gets`, `hits` and `puts` (for `ecd-remote.md` §Metrics).
+    pub fn counts(&self) -> (i64, i64, i64) {
+        (
+            self.gets.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+            self.puts.load(Ordering::Relaxed),
+        )
     }
 
     /// The STATS reply: each part read separately, not a snapshot (Q-PROTO-10).
@@ -74,17 +104,24 @@ impl Ctx {
         let ids = self.idents.len();
         let (out, waiting) = self.slots.stats();
         let store = self.store.stats();
+        // ecd-remote.md §Upstream §STATS: seven fields more with an upstream
+        let up = self
+            .upstream
+            .as_ref()
+            .map(|u| u.stats_suffix())
+            .unwrap_or_default();
         format!(
-            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}\n"
+            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}{up}\n"
         )
         .into_bytes()
     }
 }
 
-/// Accept until `stop` is notified or accept fails. Go retries `ECONNABORTED` and `EINTR`
-/// inside `Accept`; any other error ends the loop, and the daemon then shuts down cleanly
-/// (Q-DAEMON-5 kept).
+/// Accept until `stop` is notified. Go retries `ECONNABORTED` and `EINTR` inside `Accept`.
+/// Adopted Q-DAEMON-5 (2026-11-30): any other error is logged and retried after a backoff
+/// (`crate::backoff`) instead of ending the loop.
 pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify) {
+    let mut backoff = Backoff::new();
     loop {
         let res = tokio::select! {
             biased;
@@ -93,11 +130,43 @@ pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify)
         };
         match res {
             Ok((stream, _)) => {
+                backoff.reset();
                 tokio::spawn(serve_conn(stream, Arc::clone(ctx)));
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::EINTR)) => {}
-            Err(_) => return,
+            Err(e) => {
+                let d = backoff.failed();
+                ctx.log
+                    .log(&backoff::log_line(&accept_error(listener, &e).text(), d));
+                tokio::select! {
+                    biased;
+                    () = stop.notified() => return,
+                    () = tokio::time::sleep(d) => {}
+                }
+            }
         }
+    }
+}
+
+/// Go's `*net.OpError` for a failed accept: `accept unix <local>: accept4: <errno>` (`accept`
+/// on macOS, which has no `accept4`).
+fn accept_error(listener: &UnixListener, e: &io::Error) -> GoErr {
+    let local = rustix::net::getsockname(listener)
+        .ok()
+        .map(|a| go_unix_name(&a));
+    #[cfg(target_os = "linux")]
+    let name = "accept4";
+    #[cfg(target_vendor = "apple")]
+    let name = "accept";
+    GoErr::Op {
+        op: "accept",
+        net: "unix",
+        source: None,
+        addr: local,
+        err: Box::new(match e.raw_os_error() {
+            Some(errno) => GoErr::Syscall { name, errno },
+            None => GoErr::from_io(e),
+        }),
     }
 }
 
@@ -116,6 +185,7 @@ pub async fn serve_conn(mut stream: UnixStream, ctx: Arc<Ctx>) {
         wr: GoBufWriter::new(w),
         held: BTreeMap::new(),
         line: Vec::new(),
+        ahead: Ahead::None,
     };
     let Hangup = conn.run().await;
     for (build, n) in std::mem::take(&mut conn.held) {
@@ -147,6 +217,7 @@ struct Conn<'a> {
     /// serve()'s `held`: tokens per build this connection owns (sorted for the release order)
     held: BTreeMap<Vec<u8>, u64>,
     line: Vec<u8>,
+    ahead: Ahead,
 }
 
 /// Run `f`, which may block, without stalling other connections. `None` only if it panicked
@@ -160,7 +231,9 @@ struct Conn<'a> {
 /// round trip took about 22 µs, against 15 µs for Go's ecd. `block_in_place` brings that to
 /// about 13 µs, and a pipelined GET from 12 µs to 4 µs (Go: 7 µs). Anywhere else (a
 /// current-thread runtime, where `block_in_place` panics), it is still `spawn_blocking`.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     use tokio::runtime::{Handle, RuntimeFlavor};
     if Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread {
         let f = std::panic::AssertUnwindSafe(|| tokio::task::block_in_place(f));
@@ -196,7 +269,15 @@ impl Conn<'_> {
 
     async fn dispatch(&mut self, line: &[u8], first: bool) -> Result<(), Hangup> {
         let ctx = self.ctx;
-        match wire::parse_request(line).ok_or(Hangup)? {
+        let req = wire::parse_request(line).ok_or(Hangup)?;
+        // §Read-ahead: the memory lasts until a request of another verb
+        match (&req, &self.ahead) {
+            (Request::Get(_), Ahead::Get(_))
+            | (Request::Has(_), Ahead::Has(_))
+            | (_, Ahead::None) => {}
+            _ => self.ahead = Ahead::None,
+        }
+        match req {
             Request::Hello(n) => {
                 // adopted HELLO: only as the first request (H11)
                 if !first {
@@ -209,9 +290,31 @@ impl Conn<'_> {
             Request::Has(key) => {
                 // Q-PROTO-1: the same recency side effect as a GET hit, no counters
                 let (c, k) = (Arc::clone(ctx), key.to_vec());
-                let found = blocking(move || c.store.get(&k).is_some())
+                let mut found = blocking(move || c.store.get(&k).is_some())
                     .await
                     .ok_or(Hangup)?;
+                let asked = match &mut self.ahead {
+                    Ahead::Has(m) => m.remove(key),
+                    _ => None,
+                };
+                // ecd-remote.md §Local HAS, §Read-ahead
+                if !found && let Some(up) = &ctx.upstream {
+                    found = if let Some(a) = asked {
+                        a
+                    } else {
+                        let cands = self.candidates(false, key.len() + 5);
+                        let (a, more) = Upstream::has(up, ctx, key, cands).await;
+                        if !more.is_empty() {
+                            if !matches!(self.ahead, Ahead::Has(_)) {
+                                self.ahead = Ahead::Has(HashMap::new());
+                            }
+                            if let Ahead::Has(m) = &mut self.ahead {
+                                m.extend(more);
+                            }
+                        }
+                        a
+                    };
+                }
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
             Request::Put(key, size) => {
@@ -225,6 +328,10 @@ impl Conn<'_> {
                     msg.extend_from_slice(&e.text());
                     ctx.log.log(&msg);
                     return Err(Hangup);
+                }
+                // ecd-remote.md §Write-behind
+                if let Some(up) = &ctx.upstream {
+                    up.enqueue(key);
                 }
                 self.wr.write(b"OK\n").await?;
             }
@@ -261,17 +368,30 @@ impl Conn<'_> {
     async fn get(&mut self, key: &[u8]) -> Result<(), Hangup> {
         let ctx = self.ctx;
         ctx.gets.fetch_add(1, Ordering::Relaxed);
-        let (c, k) = (Arc::clone(ctx), key.to_vec());
-        // the lookup and the first chunk in one blocking call
-        let found = blocking(move || {
-            c.store.get(&k).map(|mut v| {
-                let mut buf = Vec::new();
-                let res = read_chunk(&mut v, &mut buf);
-                (v, buf, res)
-            })
-        })
-        .await
-        .ok_or(Hangup)?;
+        let asked = match &mut self.ahead {
+            Ahead::Get(s) => s.remove(key),
+            _ => false,
+        };
+        let mut found = Self::lookup(ctx, key).await?;
+        // ecd-remote.md §Local GET, §Read-ahead: a miss reads through, with the GETs pipelined
+        // behind it, then the local store answers. A key read-ahead asked about is not asked
+        // again.
+        if found.is_none()
+            && !asked
+            && let Some(up) = &ctx.upstream
+        {
+            let cands = self.candidates(true, key.len() + 5);
+            let sent = Upstream::fill(up, ctx, key, cands).await;
+            if !sent.is_empty() {
+                if !matches!(self.ahead, Ahead::Get(_)) {
+                    self.ahead = Ahead::Get(HashSet::new());
+                }
+                if let Ahead::Get(s) = &mut self.ahead {
+                    s.extend(sent);
+                }
+            }
+            found = Self::lookup(ctx, key).await?;
+        }
         let Some((mut val, mut buf, mut res)) = found else {
             self.wr.write(b"MISS\n").await?;
             return Ok(());
@@ -283,6 +403,10 @@ impl Conn<'_> {
         self.wr.flush().await?;
         let sock = self.wr.get_mut();
         loop {
+            // ecd-store.md §Integrity: the chunk that failed the check is not sent
+            if res.as_ref().is_err_and(is_crc_error) {
+                return Err(Hangup);
+            }
             sock.write_all(&buf).await?;
             if res.is_err() {
                 return Err(Hangup);
@@ -301,6 +425,50 @@ impl Conn<'_> {
             .await
             .ok_or(Hangup)?;
         }
+    }
+
+    /// §Read-ahead step 1: the keys of the `GET` (or `HAS`) lines already buffered after the
+    /// current request, up to the first other line, [`AHEAD_KEYS`] keys, or [`AHEAD_BYTES`]
+    /// of requests counting the trigger's `used` bytes.
+    fn candidates(&self, get: bool, used: usize) -> Vec<Vec<u8>> {
+        let mut left = AHEAD_BYTES.saturating_sub(used);
+        let mut out = Vec::new();
+        for line in self.rd.peek_lines(AHEAD_KEYS) {
+            let key = match wire::parse_request(line) {
+                Some(Request::Get(k)) if get => k,
+                Some(Request::Has(k)) if !get => k,
+                _ => break,
+            };
+            let cost = key.len() + 5;
+            if cost > left {
+                break;
+            }
+            left -= cost;
+            out.push(key.to_vec());
+        }
+        out
+    }
+
+    /// The lookup and the first chunk in one blocking call. A record that fails its check in
+    /// the first chunk is a miss (ecd-store.md §Integrity).
+    #[allow(clippy::type_complexity)]
+    async fn lookup(
+        ctx: &Arc<Ctx>,
+        key: &[u8],
+    ) -> Result<Option<(ValueReader, Vec<u8>, io::Result<()>)>, Hangup> {
+        let (c, k) = (Arc::clone(ctx), key.to_vec());
+        blocking(move || {
+            c.store.get(&k).and_then(|mut v| {
+                let mut buf = Vec::new();
+                let res = read_chunk(&mut v, &mut buf);
+                if res.as_ref().is_err_and(is_crc_error) {
+                    return None;
+                }
+                Some((v, buf, res))
+            })
+        })
+        .await
+        .ok_or(Hangup)
     }
 
     /// `Store.Put` from the connection: validate, read the body (memory below 4 MiB, else an
@@ -450,11 +618,15 @@ impl Conn<'_> {
 
 /// Fill `buf` with the next bytes of the value, up to `CHUNK`; empty at the end of the value or
 /// of the pack file.
-fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<()> {
     let want = usize::try_from(v.remaining())
         .unwrap_or(usize::MAX)
         .min(CHUNK);
     buf.resize(want, 0);
+    if want == 0 {
+        // an empty value (or the end of one): the reader still checks the record
+        return v.read(&mut []).map(|_| ());
+    }
     let mut done = 0;
     while done < want {
         match v.read(&mut buf[done..]) {

@@ -63,6 +63,11 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         &self.inner
     }
 
+    /// The stream, dropping whatever is buffered.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
     /// `ReadSlice('\n')` minus the `\n`.
     pub async fn read_line(&mut self) -> Result<&[u8], LineError> {
         let mut s = 0;
@@ -85,6 +90,19 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
             Scan::Failed(e) => Some(Err(e)),
             Scan::NeedMore => None,
         }
+    }
+
+    /// Up to `max` lines that are complete in the buffer after the read position, without
+    /// consuming them or reading (`ecd-remote.md` §Read-ahead step 1).
+    pub fn peek_lines(&self, max: usize) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &self.buf[self.r..self.w];
+        std::iter::from_fn(move || {
+            let i = memchr(b'\n', rest)?;
+            let line = &rest[..i];
+            rest = &rest[i + 1..];
+            Some(line)
+        })
+        .take(max)
     }
 
     /// One pass of `ReadSlice`'s loop body over the buffer, from offset `s` of the unread bytes.
@@ -293,6 +311,11 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.inner
     }
+
+    /// The stream, dropping whatever is buffered.
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
 }
 
 #[cfg(test)]
@@ -379,6 +402,23 @@ mod tests {
             assert_eq!(r.read_line().await.unwrap(), b"DONE b");
             assert_eq!(r.read_line().await.unwrap(), b"STATS");
             assert!(matches!(r.read_line().await, Err(LineError::Eof)));
+        });
+    }
+
+    #[test]
+    fn peek_lines_leaves_the_buffer_alone() {
+        rt().block_on(async {
+            let mut r = LineReader::new(chunks(&[b"GET a\nGET b\nGET c\nGET d"]));
+            assert_eq!(r.read_line().await.unwrap(), b"GET a");
+            let seen: Vec<&[u8]> = r.peek_lines(63).collect();
+            assert_eq!(
+                seen,
+                [&b"GET b"[..], b"GET c"],
+                "the partial last line is not complete"
+            );
+            assert_eq!(r.peek_lines(1).count(), 1);
+            assert_eq!(r.read_line().await.unwrap(), b"GET b");
+            assert_eq!(r.peek_lines(63).collect::<Vec<_>>(), [&b"GET c"[..]]);
         });
     }
 
