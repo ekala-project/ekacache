@@ -1,8 +1,11 @@
 # AGENTS.md
 
 ekacache is a compile cache for Nix builds. It was ported to Rust from jig (C++) and jigd (Go)
-and has two binaries: `ec`, the compiler launcher, and `ecd`, the per-machine daemon. The
-legacy code and compatibility with jig deployments are gone.
+and has two binaries: `ec`, the compiler launcher, and `ecd`, the per-machine daemon. ecd can
+also be a central cache shared over TCP + TLS and use one as its upstream
+([`behaviors/ecd-remote.md`](behaviors/ecd-remote.md),
+[`implementation/14`](implementation/14-ecd-remote.md)). The legacy code and compatibility
+with jig deployments are gone.
 
 ## Read first
 
@@ -45,6 +48,7 @@ Run everything inside `nix-shell`:
 $ nix-shell --run 'cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings'
 $ nix-shell --run 'cargo test --workspace'
 $ nix-shell --run scripts/check-macos.sh     # type-check the macOS cfg branches from Linux
+$ nix-build -A tests.nixos                   # NixOS VM test of nixos/module.nix (needs KVM)
 ```
 
 The end-to-end tests skip unless `EC_RUST_ECD`, `EKACACHE_TEST_GCC` and `EKACACHE_TEST_CLANG`
