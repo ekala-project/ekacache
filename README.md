@@ -2,7 +2,8 @@
 
 A compile cache for Nix builds, packaged for use with
 [ekapkgs](https://github.com/ekala-project) (core-pkgs). The commands are `ec` (the compiler
-launcher) and `ecd` (the per-machine daemon).
+launcher) and `ecd` (the per-machine daemon, which can also serve or use a shared central
+cache).
 
 This is the Rust rewrite of jig and jigd. It does not interoperate with jig deployments: the
 environment (`EKACACHE_*`, `EKACACHED_*`), the socket (`/nix/var/nix/ekacache/socket`), the pack
@@ -27,7 +28,11 @@ license and copyright are kept, see [LICENSE](LICENSE).
   (`GOCACHEPROG`). It also provides `cache`, `slot`, `reloc-fixup` and `nix-store` modes.
 - **ecd** (`crates/ekacached`): the per-machine daemon behind the cache socket. It holds an
   append-only pack store and hands out compiler slots, so N sandboxes × `make -jN` don't
-  oversubscribe the machine.
+  oversubscribe the machine. With a config file (`EKACACHED_CONFIG`) it can also be a
+  **central cache** shared by many hosts (TCP + TLS 1.3, token or mTLS identities,
+  namespaces, rate limits, Prometheus metrics), and a host's ecd can use central servers as
+  its **upstream** (read-through and background uploads). Builds still talk only to the
+  host's Unix socket: the sandbox has no network.
 - **ekacache-core** (`crates/ekacache-core`): what both sides share: hashing, keys, value
   framing and the wire codec.
 
@@ -50,7 +55,11 @@ files are identified by path, build-tree files by content.
 ```console
 $ nix-build -A ekacache       # bin/ec, libexec/ekacache/<mode> symlinks; ecd in the .ekacached output
 $ nix-build -A ekacached     # bin/ecd
+$ nix-build -A tests.nixos   # NixOS VM test of the module (Linux with KVM)
 ```
+
+`nixosModules.ekacache` in `default.nix` is a NixOS module (`services.ekacache`) for the local
+and central roles.
 
 Or with cargo, inside `nix-shell`:
 
@@ -92,6 +101,12 @@ extra-sandbox-paths = /nix/var/nix/ekacache
 ecd only serves its own user, root, and Nix build users. **Any build that can reach the socket
 can write entries that other builds will replay**, so run it only where you trust everyone who
 can start a build.
+
+For a cache shared between hosts, see the book's
+[central cache](https://ekala-project.github.io/ekacache/setup/central-cache.html) and
+[NixOS](https://ekala-project.github.io/ekacache/setup/nixos.html) pages. On a central server,
+each identity reads an ordered list of namespaces and writes at most one, so a host can be
+kept from writing what CI hosts read.
 
 ## License
 

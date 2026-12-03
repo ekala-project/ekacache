@@ -11,6 +11,7 @@ cargo-fuzz, hyperfine, strace). `EKACACHE_STORE_DIR` is read at
 $ nix-shell --run 'cargo build'
 $ nix-build -A ekacache          # bin/ec, libexec/ekacache/<mode> symlinks
 $ nix-build -A ekacached         # bin/ecd
+$ nix-build -A tests.nixos       # NixOS VM test of nixos/module.nix (Linux with KVM)
 ```
 
 ## Before committing
@@ -33,6 +34,10 @@ The full description is in [12-testing.md](../implementation/12-testing.md).
 | L4 Quint MBT | replay ITF traces from `spec/` against the code | `*_itf.rs`, `nix_store_quint.rs`, `gocache_mbt.rs`, `scripts/gen-itf.sh` |
 | L5 fuzzing | 12 targets, no panics and oracle checks | `fuzz/`, `scripts/fuzz.sh` |
 | perf | hit latency and daemon round trips | `scripts/bench.sh` |
+| remote | in-process central servers and upstreams with rcgen certificates | `crates/ekacached/tests/remote.rs`, `upstream.rs`, `daemon.rs` |
+| remote model | `spec/remote.qnt` invariants by simulation (no replay) | the `quint` CI job |
+| load | N TLS clients pipelining PUT/GET at a release `ecd`; throughput and peak RSS | `crates/ekacached/examples/load.rs` |
+| NixOS VM | `services.ekacache` under systemd: central + two build hosts, sandbox socket, reload, drain | `nixos/test.nix` |
 
 A plain `cargo test` covers L1, L2, unit tests and fake-daemon transcripts. Tests that need
 real binaries **skip and print a message** unless these are set:
@@ -51,6 +56,14 @@ $ nix-shell --run 'cargo build -p ekacached && EC_RUST_ECD=$PWD/target/debug/ecd
     cargo test --workspace --no-fail-fast'
 ```
 
+The load test is run by hand, against a release build (results are recorded in
+[STATUS.md](../implementation/STATUS.md)):
+
+```console
+$ nix-shell --run 'cargo build --release -p ekacached && \
+    cargo run --release -p ekacached --example load -- target/release/ecd 64 10 4096 32'
+```
+
 ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 `scripts/gen-itf.sh` before the replay tests, or they pass with a "no traces" message.
 
@@ -63,6 +76,7 @@ ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 - **quint:** the model tests, invariants and trace replay.
 - **e2e:** both architectures, with ecd and real compilers (GCC 15, clang 20).
 - **macOS:** macos-15 and macos-15-intel, the workspace tests with ecd.
+- **nixos:** the NixOS VM test (`nix-build -A tests.nixos`).
 - **nightly:** bench and fuzz.
 
 To read a failed job's log:
