@@ -27,6 +27,8 @@ tokio-rustls.workspace = true
 webpki.workspace = true
 
 [dev-dependencies]
+# examples/dups.rs --decoded
+ekacache-core = { workspace = true, features = ["frame"] }
 ekacache-testkit.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
