@@ -7,8 +7,9 @@ build has finished, so the daemon memoises identities by path and guards each en
 (inode, size, mtime) for paths that are garbage-collected and rebuilt. Any sandboxed build can
 reach the socket, so the daemon answers only for regular files that really lie inside the
 store. Otherwise `IDS` would be a way to read host files. This document specifies what an
-identity is, which paths get one, and how the memo behaves. Wire framing is in
-[ecd-protocol.md §IDS](ecd-protocol.md#ids).
+identity is, which paths get one, and how the memo behaves. A path Nix has registered is
+answered from the memo without opening it again ([§Trusted store roots](#trusted-store-roots),
+Q-ID-7). Wire framing is in [ecd-protocol.md §IDS](ecd-protocol.md#ids).
 
 Sources: `jigd/identity.go` (`NewIdentities`, `stampOf`, `Identities.Of`, `Identities.Len`),
 `jigd/peer_linux.go:fdUnder`, `jigd/peer_other.go:fdUnder`, `jigd/main.go` (`ids`, `NIX_STORE_DIR`,
@@ -116,6 +117,52 @@ Details a reimplementation MUST keep:
   gives a new stamp, so the file is hashed again and the entry overwritten).
 - When two connections miss on the same path at the same time, both hash the file, and the
   last write wins (Q-ID-4).
+- An entry may also record the trusted store roots its answer depends on (§Trusted store
+  roots). Such an entry is still one entry for `ids=`.
+
+## Trusted store roots
+
+Adopted 2026-12-04 (Q-ID-7). A store path Nix has registered never changes: before
+registering it, Nix canonicalises the tree (owner root, no write bits, mtime 1), and a build
+user cannot make a root-owned tree. So an answer that depends only on registered paths can be
+memoised against those paths' roots and given again without walking the path or opening the
+file.
+
+- The **root** of a path under the store (configured or real prefix) is the prefix plus the
+  first component: `/nix/store/<hash>-<name>`. A file directly in the store is its own root.
+- A root is **trusted** when `lstat` shows it is not a symlink, is owned by uid 0, and has no
+  write bits (`mode & 0222 == 0`). Its **root stamp** is (device, inode, ctime ns) from that
+  `lstat`. Nix sets the ctime when it canonicalises, so a path collected and rebuilt gets a
+  new stamp even on a reused inode. An output still being built (owned by its build user,
+  writable) and every root of a single-user store are not trusted.
+
+`Of(path)` becomes:
+
+```
+1.  lexical check, as before                             # fail -> return ""
+1a. if memo[path] has trusted roots R, and every root in R is trusted now with the stamp
+    recorded for it: return memo[path].id                # one lstat per root; no open, no read
+2.  real = EvalSymlinks(path), recording each symlink it reads; real under realStore, as before
+2a. R = the roots of path, of each symlink read and of real, without repeats, each with its
+    stamp; R is empty if one of them is not under the store or not trusted
+3-8 open, fstat, fdUnder, stamp, memo check by stamp or read and hash, as before
+8a. keep R only if the opened file is itself owned by uid 0 with no write bits, and path still
+    resolves to real through the same roots with the same stamps (a second EvalSymlinks)
+9.  memo[path] = (stamp, id, R)                          # not written when nothing changed
+10. return id
+```
+
+- Step 1a gives exactly the answer step 2-10 would give, as long as the roots are unchanged:
+  every byte the answer depends on (the symlinks followed and the file) lies in a trusted
+  root.
+- A symlink that leaves the store is still refused at step 2: an entry is only ever recorded
+  for an answer the full algorithm gave. A resolution that passes through a symlink outside
+  the store (for example `/nix/store/a/x -> /tmp/y -> /nix/store/b/f`) is answered as before
+  and never trusted.
+- Root stamps are taken before the open (2a) and checked again after the read (8a), so a root
+  replaced while the file is read leaves an entry that step 1a refuses.
+- The daemon must be able to `lstat` the store roots; nothing else changes for paths that are
+  not trusted.
 
 ---
 
@@ -159,7 +206,9 @@ plus an equal size is enough.
 rebuilt at the same path. Store paths are input-addressed or content-addressed, so the same
 path usually means the same content.
 
-**Recommendation**: keep as-is.
+**Recommendation**: keep as-is. Since Q-ID-7 (adopted 2026-12-04) it applies only to paths
+that are not under a trusted root; entries under one are guarded by the root's device, inode
+and ctime.
 
 ### Q-ID-4: Concurrent misses hash twice
 
@@ -192,6 +241,27 @@ at once and gets `""` from the `fstat` check, as sockets, devices and directorie
 Identities of regular files are unchanged.
 
 **Tests**: `crates/ekacached/tests/identity.rs` `fifo_without_writer_is_refused_promptly`.
+
+### Q-ID-7: A memoised path is walked and opened again on every lookup (adopted 2026-12-04)
+
+**Current behavior** (jigd): every lookup runs steps 1 to 6, `EvalSymlinks` (an `lstat` per
+component), `open`, `fstat` and `readlink(/proc/self/fd/N)`, before it can use the memo. A
+hit in content mode asks about every header of the translation unit, a few hundred for C++,
+so about 7 µs per path made `IDS` the largest part of a hit (about 2 ms of 4 for 287
+headers).
+
+**Impact**: Slower hits in content mode only; path mode does not ask.
+
+**Adopted behavior**: §Trusted store roots. A path whose answer depends only on registered
+store paths is answered from the memo after one `lstat` per root. Answers are unchanged: the
+full algorithm still gives every first answer, and anything not under a trusted root takes it
+every time. `IDS` for 100 memoised headers went from 0.37 ms to 0.055 ms, a content-mode hit
+with 287 headers from 3.9 ms to 2.0 ms.
+
+**Tests**: `crates/ekacached/tests/identity.rs` `trusted_root_answers_from_the_memo`,
+`trusted_file_root`, `rebuilt_root_is_noticed`, `untrusted_roots_take_the_full_path`,
+`trusted_roots_and_symlinks` (trusting the test user's uid, as tests cannot make root-owned
+files).
 
 ## Open questions
 
