@@ -1,5 +1,6 @@
 //! File identities for `IDS` (`behaviors/ecd-identities.md` §The identity value,
-//! §Configuration, §Algorithm, §The memo; `implementation/03-ecd-server.md` §Identities).
+//! §Configuration, §Algorithm, §The memo, §Trusted store roots; `implementation/03-ecd-server.md`
+//! §Identities).
 //!
 //! An identity is `C:` + the first 128 bits of BLAKE3 over the file, in lowercase hex, for a
 //! regular file that really lies under the store, and `""` for anything else. Errors are never
@@ -8,12 +9,20 @@
 //!
 //! Q-ID-2 (adopted 2026-11-30): the file is hashed as a stream, not read into memory first. The bytes hashed (exactly
 //! `st_size` of them, a shorter file gives `""`) and the result are the same as Go's.
+//!
+//! Q-ID-7 (adopted 2026-12-04): a store path Nix has registered is immutable. Its root
+//! (`<store>/<name>`) is owned by root with no write bits, which no build user can arrange. An
+//! answer that depends only on such roots (the asked path's, each symlink's on the way, the
+//! file's) and is for a file that is itself root-owned and read-only is memoised against the
+//! roots' (device, inode, ctime ns). While those are unchanged, a lookup answers from the memo
+//! with one `lstat` per root: no path walk, no open, no read. Everything else takes the full
+//! algorithm, as before.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::gofs;
 use crate::gopath;
@@ -29,10 +38,25 @@ struct Stamp {
     mtime_ns: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Q-ID-7: what pins a trusted store root. Nix sets the ctime when it canonicalises a path, so a
+/// path collected and rebuilt (even on a reused inode) gets a new stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootStamp {
+    dev: u64,
+    ino: u64,
+    ctime_ns: i64,
+}
+
+/// The trusted roots an answer depends on, with their stamps, in the order the resolution met
+/// them.
+type Roots = Arc<[(Box<[u8]>, RootStamp)]>;
+
+#[derive(Debug, Clone)]
 struct Entry {
     stamp: Stamp,
     id: [u8; ID_LEN],
+    /// Q-ID-7: empty unless the answer may be given from the roots' stamps alone.
+    roots: Roots,
 }
 
 /// `Identities`: the store prefixes and the memo.
@@ -43,12 +67,20 @@ pub struct Identities {
     /// `Clean(EvalSymlinks(storeDir)) + "/"`, or `Clean(storeDir) + "/"` if that failed;
     /// resolved once (Q-ID-5)
     real_store: Vec<u8>,
+    /// Q-ID-7: the owner of registered store paths (root); `None` turns the fast path off.
+    trusted_owner: Option<u32>,
     known: RwLock<HashMap<Vec<u8>, Entry>>,
 }
 
 impl Identities {
-    /// `NewIdentities(storeDir)`.
+    /// `NewIdentities(storeDir)`, trusting root-owned read-only store roots (Q-ID-7).
     pub fn new(store_dir: &[u8]) -> Identities {
+        Self::with_trusted_owner(store_dir, Some(0))
+    }
+
+    /// `new` with another owner for registered store paths, or `None` for no trusted roots.
+    /// Tests use it: they cannot make root-owned files.
+    pub fn with_trusted_owner(store_dir: &[u8], trusted_owner: Option<u32>) -> Identities {
         let real = gofs::eval_symlinks(store_dir).unwrap_or_else(|| store_dir.to_vec());
         let mut store = gopath::clean(store_dir);
         store.push(b'/');
@@ -57,6 +89,7 @@ impl Identities {
         Identities {
             store,
             real_store,
+            trusted_owner,
             known: RwLock::new(HashMap::new()),
         }
     }
@@ -75,11 +108,18 @@ impl Identities {
         if !path.starts_with(&self.store) || gopath::clean(path) != path {
             return None;
         }
+        if let Some(id) = self.trusted_hit(path) {
+            return Some(id);
+        }
         // store trees hold symlinks, also ones a hostile build pointed out of the store
-        let real = gofs::eval_symlinks(path)?;
+        let mut links = Vec::new();
+        let real = gofs::eval_symlinks_with(path, &mut |l| links.push(l.to_vec()))?;
         if !real.starts_with(&self.real_store) {
             return None;
         }
+        // Q-ID-7: stamped before the open, so a root replaced while the file is read cannot
+        // pin the old contents under its new stamp
+        let roots = self.trusted_roots(path, &links, &real);
         // type and location are checked on the opened descriptor: a build owns directories
         // under its $out and can swap one for a symlink between any two path lookups
         // ADOPTED Q-ID-6: O_NONBLOCK, so a FIFO with no writer cannot block the open (and pin a
@@ -107,28 +147,118 @@ impl Identities {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(path)
-            .copied();
-        if let Some(e) = memo
-            && e.stamp == stamp
-        {
-            return Some(e.id);
+            .cloned();
+        let id = match &memo {
+            Some(e) if e.stamp == stamp => e.id,
+            _ => {
+                // exactly st_size bytes: a file that grew is hashed up to the stat size, one
+                // that shrank reads short and has no identity
+                let want = u64::try_from(stamp.size).ok()?;
+                let (digest, n) = ekacache_core::hasher::hash_reader(&mut (&f).take(want)).ok()?;
+                if n != want {
+                    return None;
+                }
+                let mut id = [0u8; ID_LEN];
+                id[..2].copy_from_slice(b"C:");
+                id[2..].copy_from_slice(&digest.to_hex());
+                id
+            }
+        };
+        let roots: Roots = roots
+            .filter(|r| self.is_canonical(&meta) && self.still_resolves(path, &real, r))
+            .map_or_else(|| Arc::from([]), Arc::from);
+        // a memo hit with nothing new to record writes nothing
+        if memo.is_some_and(|e| e.stamp == stamp && e.roots == roots) {
+            return Some(id);
         }
-        // exactly st_size bytes: a file that grew is hashed up to the stat size, one that
-        // shrank reads short and has no identity
-        let want = u64::try_from(stamp.size).ok()?;
-        let (digest, n) = ekacache_core::hasher::hash_reader(&mut (&f).take(want)).ok()?;
-        if n != want {
-            return None;
-        }
-        let mut id = [0u8; ID_LEN];
-        id[..2].copy_from_slice(b"C:");
-        id[2..].copy_from_slice(&digest.to_hex());
         // Q-ID-4: concurrent misses both hash, the last write wins
         self.known
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_vec(), Entry { stamp, id });
+            .insert(path.to_vec(), Entry { stamp, id, roots });
         Some(id)
+    }
+
+    /// Q-ID-7: the memoised answer for `path` if it depends only on trusted roots that still
+    /// carry the stamps it was recorded under.
+    fn trusted_hit(&self, path: &[u8]) -> Option<[u8; ID_LEN]> {
+        self.trusted_owner?;
+        let (id, roots) = {
+            let memo = self.known.read().unwrap_or_else(PoisonError::into_inner);
+            let e = memo.get(path)?;
+            (e.id, Arc::clone(&e.roots))
+        };
+        let current = !roots.is_empty()
+            && roots
+                .iter()
+                .all(|(root, stamp)| self.root_stamp(root) == Some(*stamp));
+        current.then_some(id)
+    }
+
+    /// Q-ID-7: `<store>/<name>` (or `<real store>/<name>`) of a path under the store.
+    fn root_of<'a>(&self, p: &'a [u8]) -> Option<&'a [u8]> {
+        for prefix in [&self.store, &self.real_store] {
+            if let Some(rest) = p.strip_prefix(prefix.as_slice()) {
+                let name = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+                return (name > 0).then(|| &p[..prefix.len() + name]);
+            }
+        }
+        None
+    }
+
+    /// Q-ID-7: the stamp of a root Nix has registered: not a symlink, owned by the trusted
+    /// owner, no write bits. `None` for anything else (a build's output in progress, a
+    /// single-user store).
+    fn root_stamp(&self, root: &[u8]) -> Option<RootStamp> {
+        let meta = std::fs::symlink_metadata(gofs::nul_free(root)?).ok()?;
+        if meta.file_type().is_symlink() || !self.is_canonical(&meta) {
+            return None;
+        }
+        Some(RootStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime_ns: meta
+                .ctime()
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(meta.ctime_nsec()),
+        })
+    }
+
+    /// Owned by the trusted owner, no write bits (what Nix's canonicalisation leaves).
+    fn is_canonical(&self, meta: &Metadata) -> bool {
+        self.trusted_owner == Some(meta.uid()) && meta.mode() & 0o222 == 0
+    }
+
+    /// Q-ID-7: the roots a resolution of `path` to `real` through the symlinks `links`
+    /// depended on, stamped, without repeats. `None` when one is not a trusted store root.
+    fn trusted_roots(
+        &self,
+        path: &[u8],
+        links: &[Vec<u8>],
+        real: &[u8],
+    ) -> Option<Vec<(Box<[u8]>, RootStamp)>> {
+        self.trusted_owner?;
+        let mut roots: Vec<(Box<[u8]>, RootStamp)> = Vec::new();
+        let all = std::iter::once(path)
+            .chain(links.iter().map(Vec::as_slice))
+            .chain(std::iter::once(real));
+        for p in all {
+            let root = self.root_of(p)?;
+            if roots.iter().any(|(r, _)| **r == *root) {
+                continue;
+            }
+            roots.push((root.into(), self.root_stamp(root)?));
+        }
+        Some(roots)
+    }
+
+    /// Q-ID-7: after the read, `path` still resolves to `real` through roots with the same
+    /// stamps, so the answer cannot mix a resolution through a replaced root with the file.
+    fn still_resolves(&self, path: &[u8], real: &[u8], roots: &[(Box<[u8]>, RootStamp)]) -> bool {
+        let mut links = Vec::new();
+        let again = gofs::eval_symlinks_with(path, &mut |l| links.push(l.to_vec()));
+        again.as_deref() == Some(real)
+            && self.trusted_roots(path, &links, real).as_deref() == Some(roots)
     }
 
     /// `Len()`: memo entries, reported as `ids=` in STATS.
