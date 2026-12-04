@@ -393,6 +393,12 @@ fn last_slash(dest: &[u8], from: usize) -> Option<usize> {
 /// step 2 needs only success or failure). This is not `fs::canonicalize`, which treats `..` and
 /// dangling links differently.
 pub fn eval_symlinks(path: &[u8]) -> Option<Vec<u8>> {
+    eval_symlinks_with(path, &mut |_| {})
+}
+
+/// `eval_symlinks`, handing `on_link` the path of each symlink it reads, in order (the identity
+/// fast path, Q-ID-7, records which store roots a resolution depended on).
+pub fn eval_symlinks_with(path: &[u8], on_link: &mut dyn FnMut(&[u8])) -> Option<Vec<u8>> {
     let mut path = path.to_vec();
     let mut vol_len = usize::from(path.first() == Some(&b'/'));
     let mut vol = path[..vol_len].to_vec();
@@ -448,8 +454,9 @@ pub fn eval_symlinks(path: &[u8]) -> Option<Vec<u8>> {
         if links_walked > 255 {
             return None; // "EvalSymlinks: too many links"
         }
-        let link = std::fs::read_link(nul_free(&dest)?).ok()?;
-        let link = link.as_os_str().as_encoded_bytes();
+        on_link(&dest);
+        let target = std::fs::read_link(nul_free(&dest)?).ok()?;
+        let link = target.as_os_str().as_encoded_bytes();
         let mut next = link.to_vec();
         next.extend_from_slice(&path[end..]);
         path = next;
