@@ -146,6 +146,14 @@ Go (vectors generated once). Then `realStore` prefix, `open`, `fstat` regular-fi
 `fdUnder` via `readlink(/proc/self/fd/N)`, the stamp `(ino, size, mtime_ns)`, and the memo
 (`Mutex<HashMap<Vec<u8>, (Stamp, [u8; 34])>>`, never pruned; `ids=` reports its length).
 
+Trusted store roots (Q-ID-7, adopted 2026-12-04): each memo entry also holds the roots its
+answer depended on (`<store>/<name>` of the asked path, of every symlink `eval_symlinks_with`
+read, and of the real path) with their `(dev, ino, ctime_ns)`, recorded only when every root
+is root-owned with no write bits and so is the file. A lookup checks those roots with one
+`lstat` each before anything else and answers from the memo if all still match. The trusted
+owner is a constructor argument (`Identities::with_trusted_owner`) so tests can trust their
+own uid.
+
 Hashing streams the file through `ekacache_core::hasher` and checks that it read exactly `st_size`
 bytes, so a short read gives `""`. The bytes hashed and the result are identical to Go, so
 Q-ID-2 (whole file in memory) needs no sign-off to change. It is an internal resource fix.

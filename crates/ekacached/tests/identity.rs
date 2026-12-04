@@ -265,3 +265,208 @@ fn large_file_hashes_while_streaming() {
     let ids = Identities::new(&b(store.path()));
     assert_eq!(s(&ids.of(&b(&path))), s(&want));
 }
+
+// ADOPTED Q-ID-7: trusted store roots. Tests cannot make root-owned files, so they trust the
+// test user's uid and "canonicalise" a tree the way Nix does: no write bits anywhere.
+
+fn me(dir: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).unwrap().uid()
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Read-only (`0444` files, `0555` directories) or writable again, depth first; symlinks
+/// untouched.
+fn chmod_tree(p: &Path, writable: bool) {
+    let meta = std::fs::symlink_metadata(p).unwrap();
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        set_mode(p, 0o755);
+        for e in std::fs::read_dir(p).unwrap() {
+            chmod_tree(&e.unwrap().path(), writable);
+        }
+        set_mode(p, if writable { 0o755 } else { 0o555 });
+    } else {
+        set_mode(p, if writable { 0o644 } else { 0o444 });
+    }
+}
+
+/// Rewrite a file in place, its mode restored: what no registered path ever sees, so only the
+/// fast path keeps answering the old identity.
+fn tamper(file: &Path, data: &[u8]) {
+    set_mode(file, 0o644);
+    std::fs::write(file, data).unwrap();
+    set_mode(file, 0o444);
+}
+
+/// A store whose trees are made writable again before the temporary directory is removed.
+struct Store(tempfile::TempDir);
+
+impl Store {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+    /// `<store>/<name>/<rel>` holding `data`, the root left writable.
+    fn put(&self, name: &str, rel: &str, data: &[u8]) -> std::path::PathBuf {
+        let p = self.path().join(name).join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, data).unwrap();
+        p
+    }
+    fn register(&self, name: &str) {
+        chmod_tree(&self.path().join(name), false);
+    }
+    fn unregister(&self, name: &str) {
+        chmod_tree(&self.path().join(name), true);
+    }
+    fn ids(&self) -> Identities {
+        Identities::with_trusted_owner(&b(self.path()), Some(me(self.path())))
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        chmod_tree(self.0.path(), true);
+    }
+}
+
+/// A registered root: later lookups answer from the memo without opening the file, as long as
+/// the root's stamp is unchanged; the full algorithm still answers the first time.
+#[test]
+fn trusted_root_answers_from_the_memo() {
+    let st = Store::new();
+    let h = st.put("aaaa-glibc-dev", "include/h.h", b"abc");
+    st.register("aaaa-glibc-dev");
+    let ids = st.ids();
+    assert_eq!(s(&ids.of(&b(&h))), s(ABC));
+    tamper(&h, b"abcd");
+    assert_eq!(
+        s(&ids.of(&b(&h))),
+        s(ABC),
+        "trusted root: answered from the memo"
+    );
+    // with the fast path off, the same tree is re-read as before
+    let plain = Identities::with_trusted_owner(&b(st.path()), None);
+    assert_ne!(s(&plain.of(&b(&h))), s(ABC));
+    // the memo still counts one entry per path (ids= in STATS)
+    assert_eq!(ids.len(), 1);
+}
+
+/// A file directly in the store is its own root.
+#[test]
+fn trusted_file_root() {
+    let st = Store::new();
+    let f = st.path().join("bbbb-config.h");
+    std::fs::write(&f, b"abc").unwrap();
+    set_mode(&f, 0o444);
+    let ids = st.ids();
+    assert_eq!(s(&ids.of(&b(&f))), s(ABC));
+    // rewriting it in place changes its ctime, which is the root's stamp
+    tamper(&f, b"xyz");
+    assert_ne!(s(&ids.of(&b(&f))), s(ABC));
+}
+
+/// A root that is collected and rebuilt with other contents gets a new stamp.
+#[test]
+fn rebuilt_root_is_noticed() {
+    let st = Store::new();
+    let h = st.put("cccc-lib", "include/h.h", b"abc");
+    st.register("cccc-lib");
+    let ids = st.ids();
+    assert_eq!(s(&ids.of(&b(&h))), s(ABC));
+    st.unregister("cccc-lib");
+    std::fs::remove_dir_all(st.path().join("cccc-lib")).unwrap();
+    st.put("cccc-lib", "include/h.h", b"");
+    st.register("cccc-lib");
+    assert_eq!(s(&ids.of(&b(&h))), s(EMPTY));
+    // and the new answer is trusted in turn
+    tamper(&h, b"abc");
+    assert_eq!(s(&ids.of(&b(&h))), s(EMPTY));
+}
+
+/// What is not a registered path keeps the per-file stamp: a writable root (a build's output
+/// in progress), a writable file in a read-only root, a root owned by someone else.
+#[test]
+fn untrusted_roots_take_the_full_path() {
+    let st = Store::new();
+    let building = st.put("dddd-out", "h.h", b"abc");
+    let ids = st.ids();
+    assert_eq!(s(&ids.of(&b(&building))), s(ABC));
+    std::fs::write(&building, b"abcd").unwrap();
+    assert_ne!(s(&ids.of(&b(&building))), s(ABC), "writable root trusted");
+
+    let writable = st.put("eeee-mixed", "h.h", b"abc");
+    st.register("eeee-mixed");
+    set_mode(&writable, 0o644);
+    assert_eq!(s(&ids.of(&b(&writable))), s(ABC));
+    std::fs::write(&writable, b"abcd").unwrap();
+    assert_ne!(s(&ids.of(&b(&writable))), s(ABC), "writable file trusted");
+
+    let other = st.put("ffff-other", "h.h", b"abc");
+    st.register("ffff-other");
+    let strangers = Identities::with_trusted_owner(&b(st.path()), Some(me(st.path()) + 1));
+    assert_eq!(s(&strangers.of(&b(&other))), s(ABC));
+    tamper(&other, b"abcd");
+    assert_ne!(
+        s(&strangers.of(&b(&other))),
+        s(ABC),
+        "foreign owner trusted"
+    );
+}
+
+/// Symlinks: one that leaves the store is still refused under a registered root; one into
+/// another registered root ties the answer to both roots; one through a directory outside
+/// the store is answered but never trusted.
+#[test]
+fn trusted_roots_and_symlinks() {
+    let st = Store::new();
+    let home = tempfile::tempdir().unwrap();
+    let secret = home.path().join("id_ed25519");
+    std::fs::write(&secret, b"key").unwrap();
+
+    let target = st.put("gggg-glibc", "include/stdio.h", b"abc");
+    st.register("gggg-glibc");
+    let env = st.path().join("hhhh-env");
+    std::fs::create_dir_all(env.join("include")).unwrap();
+    symlink(&target, env.join("include/stdio.h")).unwrap();
+    symlink(&secret, env.join("include/secret.h")).unwrap();
+    // out of the store and back in: answered today, so answered still
+    let hop = home.path().join("hop");
+    symlink(&target, &hop).unwrap();
+    symlink(&hop, env.join("include/hop.h")).unwrap();
+    st.register("hhhh-env");
+    let ids = st.ids();
+
+    let secret_h = b(&env.join("include/secret.h"));
+    assert!(ids.of(&secret_h).is_empty(), "leaked");
+    assert!(ids.of(&secret_h).is_empty(), "leaked from the memo");
+
+    let linked = b(&env.join("include/stdio.h"));
+    assert_eq!(s(&ids.of(&linked)), s(ABC));
+    tamper(&target, b"abcd");
+    assert_eq!(s(&ids.of(&linked)), s(ABC), "both roots unchanged");
+    // the target's root rebuilt: noticed through the link
+    st.unregister("gggg-glibc");
+    std::fs::remove_dir_all(st.path().join("gggg-glibc")).unwrap();
+    st.put("gggg-glibc", "include/stdio.h", b"");
+    st.register("gggg-glibc");
+    assert_eq!(s(&ids.of(&linked)), s(EMPTY));
+
+    let hopped = b(&env.join("include/hop.h"));
+    assert_eq!(s(&ids.of(&hopped)), s(EMPTY));
+    tamper(&target, b"abc");
+    assert_eq!(
+        s(&ids.of(&hopped)),
+        s(ABC),
+        "a resolution through a directory outside the store was trusted"
+    );
+}

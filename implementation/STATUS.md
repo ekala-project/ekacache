@@ -137,7 +137,8 @@ the runs found:
 | ecd GET hit, 4 KiB, one at a time | 9.0–9.2 µs | 11.4–14.5 µs |
 | ecd GET hit, 4 KiB, pipelined | 3.3–4.1 µs | 5.2–7.1 µs |
 | `IDS` for 100 paths, first (hashing) | ~3.5 ms | ~8.5 ms |
-| `IDS` for 100 paths, memoised | 0.5–0.6 ms | ~1.0 ms |
+| `IDS` for 100 paths, memoised | 0.5–0.6 ms; 0.055 ms under trusted roots (Q-ID-7) | ~1.0 ms |
+| Content-mode hit, C++ with 287 store headers (GCC 14, `-O2 -c`, 2.3 s cold) | 2.0 ms (3.9 ms before Q-ID-7) | |
 
 - The HELLO round trip costs about 33 µs per ec process, and is included in the hit latency.
 - Before `8fcd88f`, ecd ran its store calls through `spawn_blocking`, as 03 §Runtime shape
@@ -205,6 +206,8 @@ Each was a default chosen during the port. All twelve were confirmed as built:
 - `IDS` hashes the path lines already in the buffer before writing their answers. The bytes on
   the wire are the same, but the timing differs.
 - `IDS` hashes files as a stream (Q-ID-2). The result is the same, with less memory.
+- `IDS` answers memoised paths under trusted (root-owned, read-only) store roots after one
+  `lstat` per root (Q-ID-7). The answers are the same; Go walks and opens every path.
 - GET reads the first chunk of the value together with the lookup.
 - No `SHUT_WR` when a connection ends.
 - fsync error texts differ.

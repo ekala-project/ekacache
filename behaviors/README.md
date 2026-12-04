@@ -36,7 +36,7 @@ that source; ec and ecd behave the same.
 | [ecd-daemon.md](ecd-daemon.md) | CLI, socket creation, peer authentication, signals, logging, slot limit | Q-DAEMON-1..13 |
 | [ecd-protocol.md](ecd-protocol.md) | line protocol: GET HAS PUT IDS SLOT DONE STATS, framing, hang-up rules | Q-PROTO-1..12 |
 | [ecd-store.md](ecd-store.md) | bitcask packs and hints, index, tiers, budgets, demotion, eviction, recovery | Q-STORE-1..16 |
-| [ecd-identities.md](ecd-identities.md) | IDS: store-file identities and the memo | Q-ID-1..6 |
+| [ecd-identities.md](ecd-identities.md) | IDS: store-file identities and the memo | Q-ID-1..7 |
 | [ecd-slots.md](ecd-slots.md) | host-wide compile slots, fairness, hang-up release | Q-SLOT-1..5 |
 | [ecd-remote.md](ecd-remote.md) | `EKACACHED_CONFIG`, the TCP+TLS listener, the network protocol, identities and namespaces, the central store, purges, upstream | Q-REMOTE-1..6 |
 | **ec** | | |
@@ -102,6 +102,12 @@ R3a (§Upstream) was adopted with the go-ahead for R3 on the same day; R3b (§Re
 | Per-identity rate limits (`requests_per_second`, `bytes_per_second`, `throttle_max_ms`): throttle, then `ERR busy` (R4, 2026-12-02) | ecd-remote.md §Rate limits | only for identities with a rate |
 | Graceful drain on SIGINT/SIGTERM (`drain_timeout_ms`), including the upload queue (R4, 2026-12-02) | ecd-remote.md §Drain, ecd-daemon.md §Signals and shutdown | only with `EKACACHED_CONFIG`; without it shutdown is unchanged |
 | SIGHUP also reloads TLS files and `limits` (R4, 2026-12-02) | ecd-remote.md §Reload | the "need a restart" log line is reworded |
+
+## Adopted changes (signed off 2026-12-04)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| IDS answers a memoised path under a trusted (root-owned, read-only) store root after one `lstat` per root, without walking or opening it again (Q-ID-7) | ecd-identities.md §Trusted store roots, Q-ID-7 | identities unchanged; Q-ID-3 no longer applies under trusted roots |
 
 ## Proposed changes awaiting sign-off
 

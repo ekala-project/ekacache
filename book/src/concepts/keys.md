@@ -41,6 +41,10 @@ a new store path, so it gives new keys.
 With `EKACACHE_STORE_IDENTITY=content`, store hashes are masked out of keys and store files
 are identified by their contents instead (`ecd` computes and remembers those hashes). Two
 builds whose dependencies changed store path but not content can then share entries.
+Paths Nix has registered (owned by root, read-only) never change, so `ecd` hashes each
+header once and afterwards only checks that its store path is still the same one; a hit
+costs about the same as in path mode. Outputs still being built, and single-user stores,
+are checked file by file on every hit.
 `EKACACHE_STORE_ROOTS` (a space-separated list of store paths) lets `ec` map masked paths
 back to real ones when it replays a result. Only the exact value `content` selects content
 mode; any other value means path mode.
