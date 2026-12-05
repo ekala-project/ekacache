@@ -2,7 +2,7 @@
 //! study. Read-only; safe to run against a live store (as a user who can read its packs).
 //!
 //! ```console
-//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] <dir>...
+//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] [--blocks[=SIZES]] <dir>...
 //! ```
 //!
 //! Pass every directory of **one** store: a local store's tier directories (by default
@@ -11,7 +11,15 @@
 //! Values are compared by their stored bytes, which is what ecd could deduplicate without
 //! reading them; `--decoded` also compares the bytes ec compressed, which shows whether
 //! different zstd builds hide duplicates. `--top N` lists the N most wasteful duplicated values
-//! (default 10, with up to three of their keys). See `ekacached::store::survey`.
+//! (default 10, with up to three of their keys).
+//!
+//! `--blocks` also simulates a content-addressed block store: every live value is decoded
+//! (implies `--decoded`), split into content-defined blocks (`ekacached::store::chunk`), and the
+//! distinct blocks counted, for all values and for `o/` values alone. `SIZES` is a
+//! comma-separated list of average block sizes in KiB (default `1,2,4,8,16,32`); each row
+//! compares the block store's size (distinct blocks plus recipes) with the values' decoded
+//! size and with what the store holds today, uncompressed and with each distinct block
+//! compressed (zstd level 1). See `ekacached::store::survey`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +29,7 @@ use ekacached::store::survey::{Decoder, Survey};
 fn main() -> ExitCode {
     let mut decoded = false;
     let mut top = 10;
+    let mut block_sizes: Option<Vec<usize>> = None;
     let mut dirs = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -30,6 +39,17 @@ fn main() -> ExitCode {
                 Some(n) => top = n,
                 None => return usage(),
             },
+            Some("--blocks") => block_sizes = Some(vec![1, 2, 4, 8, 16, 32]),
+            Some(s) if s.starts_with("--blocks=") => {
+                match s["--blocks=".len()..]
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<usize>, _>>()
+                {
+                    Ok(v) if !v.is_empty() && v.iter().all(|&k| k > 0) => block_sizes = Some(v),
+                    _ => return usage(),
+                }
+            }
             Some("-h" | "--help") => return usage(),
             Some(s) if s.starts_with('-') => return usage(),
             _ => dirs.push(PathBuf::from(a)),
@@ -38,6 +58,7 @@ fn main() -> ExitCode {
     if dirs.is_empty() {
         return usage();
     }
+    let decoded = decoded || block_sizes.is_some();
     let decoder: Option<Decoder> =
         decoded.then(|| -> Decoder { Box::new(ekacache_core::frame::decode) });
     let mut survey = Survey::new(decoder);
@@ -48,10 +69,27 @@ fn main() -> ExitCode {
         }
     }
     print!("{}", survey.report(top));
+    if let Some(sizes) = block_sizes {
+        let mut avgs = vec![0];
+        avgs.extend(sizes.iter().map(|k| k << 10));
+        // zstd level 1 per distinct block, as ecd might store it (the frame's 4-byte header
+        // left out)
+        let zstd = |b: &[u8]| {
+            ekacache_core::frame::encode(b)
+                .map_or(b.len(), |f| f.len() - ekacache_core::frame::HEADER)
+        };
+        match survey.blocks(&avgs, Some(&zstd)) {
+            Ok(b) => print!("\n{b}"),
+            Err(e) => {
+                eprintln!("dups: reading values: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: dups [--decoded] [--top N] <store dir>...");
+    eprintln!("usage: dups [--decoded] [--top N] [--blocks[=KIB,...]] <store dir>...");
     ExitCode::from(2)
 }

@@ -18,8 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use super::chunk::{Params, blocks};
 use super::record::{MAGIC, MAGIC_DEAD, REC_HEADER, parse_record_header};
 use super::{MAX_KEY, MAX_VALUE};
 use crate::crc32c::Crc;
@@ -100,6 +102,8 @@ pub fn scan_pack(path: &Path, mut f: impl FnMut(Record<'_>)) -> io::Result<PackS
 }
 
 type Hash = [u8; 16];
+/// A live entry's key: its store (a central shard, or the local store) and the stored key.
+type LiveKey = (u16, Box<[u8]>);
 
 fn hash(b: &[u8]) -> Hash {
     let mut h = [0u8; 16];
@@ -113,6 +117,8 @@ pub type Decoder = Box<dyn Fn(&[u8]) -> Option<Vec<u8>>>;
 struct Live {
     pack: u32,
     off: u64,
+    /// Offset of the value in the pack.
+    voff: u64,
     time: i64,
     len: u32,
     hash: Hash,
@@ -126,8 +132,8 @@ struct Live {
 pub struct Survey {
     decoder: Option<Decoder>,
     groups: Vec<Vec<u8>>,
-    packs: HashSet<(u16, u32)>,
-    live: HashMap<(u16, Box<[u8]>), Live>,
+    packs: HashMap<(u16, u32), PathBuf>,
+    live: HashMap<LiveKey, Live>,
     pub pack_files: u64,
     /// Pack files whose id another tier already had (a leftover of an interrupted demotion,
     /// which the daemon deletes) or that could not be read.
@@ -147,7 +153,7 @@ impl Survey {
         Survey {
             decoder,
             groups: Vec::new(),
-            packs: HashSet::new(),
+            packs: HashMap::new(),
             live: HashMap::new(),
             pack_files: 0,
             skipped_packs: 0,
@@ -194,10 +200,11 @@ impl Survey {
         let Some(id) = pack_id(path) else { return };
         self.pack_files += 1;
         let g = self.group(path);
-        if !self.packs.insert((g, id)) {
+        if self.packs.contains_key(&(g, id)) {
             self.skipped_packs += 1;
             return;
         }
+        self.packs.insert((g, id), path.to_path_buf());
         let Survey {
             decoder,
             live,
@@ -214,6 +221,7 @@ impl Survey {
             let new = Live {
                 pack: id,
                 off: r.off,
+                voff: r.off + (REC_HEADER + r.writer.len() + r.key.len()) as u64,
                 time: r.time,
                 len: r.value.len() as u32,
                 hash: stored,
@@ -363,6 +371,232 @@ impl Survey {
             tail_packs: self.tail_packs,
         };
         rep
+    }
+}
+
+impl Survey {
+    /// Simulate a block store over the live values: each value (decoded, with a decoder) is
+    /// split into content-defined blocks of each average size in `avgs` (0 = whole values),
+    /// and the distinct blocks counted, for all values and for `o/` values alone. With a
+    /// `compressor` (bytes to compressed length), each distinct block's compressed size is
+    /// counted too. Reads every live value again.
+    pub fn blocks(
+        &self,
+        avgs: &[usize],
+        compressor: Option<&Compressor>,
+    ) -> io::Result<BlockReport> {
+        let mut order: Vec<_> = self.live.iter().collect();
+        order.sort_by_key(|((g, _), l)| (*g, l.pack, l.voff));
+        let mut scopes: [Scope; 2] = [Scope::new("all", avgs), Scope::new("o", avgs)];
+        let mut file: Option<((u16, u32), File)> = None;
+        let mut buf = Vec::new();
+        for ((g, key), l) in order {
+            let at = (*g, l.pack);
+            if file.as_ref().is_none_or(|(k, _)| *k != at) {
+                file = Some((at, File::open(&self.packs[&at])?));
+            }
+            let Some((_, f)) = file.as_ref() else {
+                continue;
+            };
+            buf.resize(l.len as usize, 0);
+            f.read_exact_at(&mut buf, l.voff)?;
+            let decoded = self.decoder.as_ref().and_then(|d| d(&buf));
+            let raw = decoded.as_deref().unwrap_or(&buf);
+            let central = !self.groups[*g as usize].is_empty();
+            let n = if class(key, central) == "o" { 2 } else { 1 };
+            for sc in &mut scopes[..n] {
+                sc.add(raw, u64::from(l.len), compressor);
+            }
+        }
+        let [all, objects] = scopes;
+        Ok(BlockReport {
+            decoded: self.decoder.is_some(),
+            compressed: compressor.is_some(),
+            all: all.rows,
+            objects: objects.rows,
+        })
+    }
+}
+
+struct Scope {
+    rows: Vec<BlockRow>,
+    seen: Vec<HashSet<Hash>>,
+}
+
+impl Scope {
+    fn new(name: &str, avgs: &[usize]) -> Scope {
+        Scope {
+            rows: avgs
+                .iter()
+                .map(|&avg| BlockRow {
+                    scope: name.to_owned(),
+                    avg: if avg == 0 {
+                        0
+                    } else {
+                        Params::with_average(avg).min * 2
+                    },
+                    ..BlockRow::default()
+                })
+                .collect(),
+            seen: avgs.iter().map(|_| HashSet::new()).collect(),
+        }
+    }
+
+    fn add(&mut self, raw: &[u8], stored: u64, compressor: Option<&Compressor>) {
+        for (row, seen) in self.rows.iter_mut().zip(&mut self.seen) {
+            row.values += 1;
+            row.raw_bytes += raw.len() as u64;
+            row.today_bytes += stored;
+            let mut one = |b: &[u8]| {
+                row.refs += 1;
+                if seen.insert(hash(b)) {
+                    row.distinct += 1;
+                    row.distinct_bytes += b.len() as u64;
+                    if let Some(c) = compressor {
+                        row.compressed_bytes += c(b) as u64;
+                    }
+                }
+            };
+            if row.avg == 0 {
+                if !raw.is_empty() {
+                    one(raw);
+                }
+            } else {
+                blocks(raw, Params::with_average(row.avg)).for_each(one);
+            }
+        }
+    }
+}
+
+/// A compressor for [`Survey::blocks`]: bytes to their compressed length.
+pub type Compressor = dyn Fn(&[u8]) -> usize;
+
+/// Bytes of a block reference in a recipe (a BLAKE3-256 hash).
+pub const REF_BYTES: u64 = 32;
+/// Rough bytes of memory per distinct block in an in-memory block index (hash, location,
+/// map overhead).
+pub const INDEX_BYTES: u64 = 64;
+
+/// One scope and block size of [`Survey::blocks`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockRow {
+    pub scope: String,
+    /// The average block size; 0 for whole values.
+    pub avg: usize,
+    pub values: u64,
+    /// The values' bytes as a block store would see them (decoded).
+    pub raw_bytes: u64,
+    /// The same values' bytes in the store today.
+    pub today_bytes: u64,
+    /// Block references: the recipes' total length in blocks.
+    pub refs: u64,
+    pub distinct: u64,
+    pub distinct_bytes: u64,
+    /// The distinct blocks' compressed bytes, with a compressor.
+    pub compressed_bytes: u64,
+}
+
+impl BlockRow {
+    /// Distinct blocks plus recipes.
+    pub fn block_store_bytes(&self) -> u64 {
+        self.distinct_bytes + self.refs * REF_BYTES
+    }
+
+    /// Compressed distinct blocks plus recipes.
+    pub fn compressed_store_bytes(&self) -> u64 {
+        self.compressed_bytes + self.refs * REF_BYTES
+    }
+}
+
+/// The result of [`Survey::blocks`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockReport {
+    /// Whether values were decoded first.
+    pub decoded: bool,
+    /// Whether blocks were also compressed.
+    pub compressed: bool,
+    pub all: Vec<BlockRow>,
+    pub objects: Vec<BlockRow>,
+}
+
+impl fmt::Display for BlockReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "block store, over {} bytes (recipes {REF_BYTES} B per block; index ~{INDEX_BYTES} B per distinct block)",
+            if self.decoded { "decoded" } else { "stored" }
+        )?;
+        writeln!(
+            f,
+            "{:<6} {:>9} {:>9} {:>10} {:>10} {:>11} {:>8} {:>9} {:>10}{}",
+            "values",
+            "blocks",
+            "mean",
+            "refs",
+            "distinct",
+            "store",
+            "vs raw",
+            "vs today",
+            "index",
+            if self.compressed {
+                format!(" {:>11} {:>9}", "zstd store", "vs today")
+            } else {
+                String::new()
+            }
+        )?;
+        for rows in [&self.all, &self.objects] {
+            let Some(first) = rows.first() else { continue };
+            if first.values == 0 {
+                continue;
+            }
+            writeln!(
+                f,
+                "{}: {} values, {} decoded, {} stored today",
+                first.scope,
+                first.values,
+                human(first.raw_bytes),
+                human(first.today_bytes)
+            )?;
+            for r in rows {
+                let size = if r.avg == 0 {
+                    "whole".to_owned()
+                } else {
+                    human(r.avg as u64)
+                };
+                let zstd = if self.compressed {
+                    format!(
+                        " {:>11} {:>9}",
+                        human(r.compressed_store_bytes()),
+                        ratio(r.compressed_store_bytes(), r.today_bytes)
+                    )
+                } else {
+                    String::new()
+                };
+                writeln!(
+                    f,
+                    "{:<6} {:>9} {:>9} {:>10} {:>10} {:>11} {:>8} {:>9} {:>10}{zstd}",
+                    "",
+                    size,
+                    human(r.raw_bytes / r.refs.max(1)),
+                    r.refs,
+                    r.distinct,
+                    human(r.block_store_bytes()),
+                    pct(r.block_store_bytes(), r.raw_bytes),
+                    ratio(r.block_store_bytes(), r.today_bytes),
+                    human(r.distinct * INDEX_BYTES),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ratio(a: u64, b: u64) -> String {
+    if b == 0 {
+        "-".to_owned()
+    } else {
+        format!("{:.2}x", a as f64 / b as f64)
     }
 }
 
