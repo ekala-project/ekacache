@@ -338,8 +338,8 @@ argument follow them (`:676-683`). Vector: `-O2 -c foo.c -o out/foo.o -MD -MF ou
 
 ### Artifact slots under k2
 
-All values are stored zstd-compressed on the wire by the client (`ec-cache-client.md`). The
-table gives the uncompressed value.
+The table gives the value itself. How it travels on the socket (raw on protocol version 2,
+framed with zstd before it) is in `ec-cache-client.md` §Value encoding.
 
 | Key | Written when | Value (exact bytes) |
 |---|---|---|

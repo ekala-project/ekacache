@@ -5,7 +5,13 @@ TCP+TLS listener, the network protocol, identities and namespaces, the central s
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
 adopted on 2026-11-30 (decisions D1 to D7 there), §Read-ahead and §Central store (R2) on
-2026-12-01, and §Operations (R4) on 2026-12-02.
+2026-12-01, §Operations (R4) on 2026-12-02, and the block store on 2026-12-05.
+
+**Block store (adopted 2026-12-05;** phase B2 of
+[`implementation/15-block-store.md`](../implementation/15-block-store.md)): every shard keeps
+its values in blocks with its own block pool (§Central store layout), network bodies are framed
+values that the server decodes and builders encode (§Bodies), the error code `badvalue`, the
+upstream changes in §Local GET and §Write-behind, and the block metrics.
 
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
@@ -193,6 +199,13 @@ ecd: config <path>: <message>\n
 
 - Records carry the identity that wrote them (ecd-store.md §Pack file format). Stores
   written before 2026-12-01 are not readable and must be started again empty.
+- (B2.) **Blocks are pooled per shard.** Each shard stores values longer than 2 047 bytes as
+  recipes over its own blocks (ecd-store.md §Pack file format). The pool is shared by every
+  namespace in the shard: a block is stored once whichever namespaces' values contain it.
+  Blocks carry no writer and no namespace, and no request reads or lists them, so a namespace
+  cannot learn what another stores. Identical values under keys in different shards are
+  stored once per shard. Packs written before B2 are removed when the shard opens
+  (ecd-store.md §Old packs).
 
 ## Network protocol
 
@@ -297,6 +310,25 @@ Bodies of 4 MiB and more are spooled to a temp file in the shard's hot tier, as 
 socket, and
 do not count against `max_put_memory`.
 
+### Bodies
+
+(B2.) A PUT body and the bytes of a GET hit are a **framed value** on every network protocol
+version: a u32 little-endian raw length and one or more zstd frames that decode to exactly that
+many bytes ([ec-cache-client.md §Value encoding](ec-cache-client.md#value-encoding)). `<size>`
+and `<len>` are the framed length. Before B2 the server stored bodies opaquely; since every
+builder's body was what ec framed, the format on the wire is unchanged, and builders and servers
+from either side of B2 work together.
+
+- **PUT.** After the body is read (check 5 above), the server decodes it. Fewer than 4 bytes, a
+  raw length over `2<<30`, or frames that do not decode to exactly the raw length are
+  `ERR badvalue\n`, with the log line `put <ns>/<key>: bad value`, and the connection stays
+  open; nothing is stored. Otherwise the decoded value is stored, so check 6 applies to it.
+- **GET.** The server reads the value from the shard (ecd-store.md §Get) and frames it, with
+  `ZSTD_compress` level 1 or by sending the stored compressed blocks as frames, then writes
+  `OK <len>\n` and the framed value. It builds the framed value before the header (in memory
+  below 4 MiB, else in a spool file), so a bad record found while reading is always a `MISS`.
+- `HAS` is unchanged.
+
 ### Error codes
 
 | Code | Meaning | Connection after it |
@@ -311,6 +343,7 @@ do not count against `max_put_memory`.
 | `badreq` | malformed line, wrong field count, unknown or host-local verb, misplaced AUTH | closed |
 | `badkey` | PUT key too long with its namespace | open |
 | `toolarge` | PUT size above `2<<30` | closed |
+| `badvalue` | (B2) the PUT body is not a framed value (§Bodies) | open |
 | `internal` | the store failed the PUT, or a purge rule could not be written | open |
 
 A client MUST treat any `ERR` reply to GET or HAS as a miss and to PUT as a failed upload.
@@ -452,6 +485,8 @@ R2 made the store fit for many concurrent clients. These changes are in
   the last of them and is never a victim (ecd-store.md §Put, adopted Q-STORE-16).
 - A scan skips records whose CRC does not match, and a GET checks the CRC as it streams
   (ecd-store.md §Integrity).
+- (B2.) Purges drop index entries (recipes and small values). Blocks stay until their pack is
+  evicted, as superseded records do.
 
 What is particular to the central store is purges and the STATS and log lines below.
 
@@ -600,8 +635,9 @@ On a local miss for a key the local store accepts (§validate_put rules of ecd-s
    (that fetch is bounded by the deadlines of §Connections), then look the key up locally again; the
    result is the reply.
 3. Otherwise send `GET <key>`. `MISS` is a local `MISS`. `OK <n>`: read the `n` bytes (into
-   memory below 4 MiB, else into an unlinked spool file in tier 0, as a local PUT body), store
-   them with a local PUT, then reply as for a local hit, from the local store.
+   memory below 4 MiB, else into an unlinked spool file in tier 0, as a local PUT body), decode
+   them as a framed value (§Bodies; B2), store the value with a local PUT, then reply as for a
+   local hit, from the local store. A body that does not decode is logged as `upstream fill <key>: bad value` and is `MISS`.
 4. A failure at any step is `MISS`. A local PUT that fails is logged as
    `upstream fill <key>: <error>` and is `MISS`.
 
@@ -620,8 +656,10 @@ not merged.
   the server's uploads are not disabled, and the key is not already queued. A full queue
   (`queue_entries`) drops the key, counted in `up_dropped`.
 - One uploader takes keys in order. For each key it reads the value from the local store
-  (a key no longer there is skipped and counted in `up_dropped`), and sends
-  `PUT <key> <n>` and the bytes on the server's upload connection. A key whose server's
+  (a key no longer there is skipped and counted in `up_dropped`), frames it with
+  `ZSTD_compress` level 1 (§Bodies; B2), and sends `PUT <key> <n>` and the framed value on the
+  server's upload connection, `<n>` being its length. `ERR badvalue` drops the key like
+  `ERR internal`. A key whose server's
   breaker is open is dropped and counted.
 - Replies: `OK` counts in `up_puts`. `ERR denied` logs `upstream <addr>: uploads denied`
   and disables uploads to that server until the process restarts. `ERR busy`, `ERR badkey`
@@ -796,7 +834,11 @@ Each running store, with `role` `local` or `central` (a central value sums its s
 | `ekacache_store_live_bytes` | gauge | `role` | STATS `live` |
 | `ekacache_store_crc_errors_total` | counter | `role` | GETs that found a bad record (ecd-store.md §Integrity) |
 | `ekacache_store_namespace_keys` | gauge | `role`, `namespace` | index entries whose key's prefix is `namespace` |
-| `ekacache_store_namespace_live_bytes` | gauge | `role`, `namespace` | their value bytes |
+| `ekacache_store_namespace_live_bytes` | gauge | `role`, `namespace` | their value bytes; for a recipe, the recipe's bytes (its blocks are shared and counted below) |
+| `ekacache_store_blocks` | gauge | `role` | (B2) block entries |
+| `ekacache_store_block_bytes` | gauge | `role` | (B2) their stored bytes (`s`, compressed or not) |
+| `ekacache_store_block_raw_bytes` | gauge | `role` | (B2) their raw bytes (`r`) |
+| `ekacache_store_dangling_total` | counter | `role` | (B2) GETs and HASes that found a recipe naming a block no longer stored |
 
 A key's **prefix** is its bytes before the first `/`: the namespace in a central store, the
 entry kind (`o`, `r`, `m`, …) in a local one. A prefix that is not 1 to 64 bytes of
@@ -835,8 +877,8 @@ The central role:
 | `ekacache_net_put_memory_bytes` | gauge | | PUT body bytes held in memory now |
 | `ekacache_net_requests_total` | counter | `identity`, `verb` | GET, HAS and PUT requests read from authenticated connections, `verb` `get`, `has`, `put`, whatever the reply |
 | `ekacache_net_hits_total` | counter | `identity` | GETs answered `OK` |
-| `ekacache_net_received_bytes_total` | counter | `identity` | PUT body bytes read, stored or not |
-| `ekacache_net_sent_bytes_total` | counter | `identity` | GET value bytes written |
+| `ekacache_net_received_bytes_total` | counter | `identity` | PUT body bytes read, stored or not (framed bytes, B2) |
+| `ekacache_net_sent_bytes_total` | counter | `identity` | GET value bytes written (framed bytes, B2) |
 | `ekacache_net_rate_busy_total` | counter | `identity` | `ERR busy` from the rate limit |
 | `ekacache_net_throttled_seconds_total` | counter | `identity` | time requests waited for the rate limit |
 

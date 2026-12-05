@@ -15,6 +15,14 @@ record carries a CRC32C, its write time and its writer, and a PUT writes its val
 holding the store lock. Packs written by the Go daemon or by earlier ekacache builds are not
 readable; a store directory from before that date must be emptied.
 
+**Block store (adopted 2026-12-05;** [implementation/15](../implementation/15-block-store.md),
+phase B2): values are stored raw; a value of 2 048 bytes or more is stored as a **recipe** over
+**content-addressed blocks**, each compressed with zstd level 1, so identical and similar values
+share space. This changes §Constants, §Cutting blocks (new), §Pack file format, §Hint file
+format, §In-memory state, §Put, §Seal, §Get, §Integrity, §Recency, §load, §moveDown and
+§Durability; the earlier text is at commit `5f4737e`. Packs of the 2026-12-01 format are
+removed at load (§Old packs).
+
 Sources: `jigd/store.go` (`OpenStore`, `load`, `seal`, `rotate`, `Get`, `Put`, `kick`,
 `demoter`, `victim`, `moveDown`, `moveFile`, `Stats`, `Close`), `jigd/main.go:main` (tier
 construction), `jigd/store_test.go` (all tests). Formal model: [`spec/store.qnt`](../spec/store.qnt).
@@ -35,6 +43,10 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 | `touchEvery` | 1 minute | minimum interval between mtime updates of one pack on reads | `store.go:30` |
 | max key length | 4 096 bytes | longer keys get `bad put` | `store.go:264` |
 | max value length | 2 147 483 648 (`2<<30`), inclusive | longer values get `bad put` | `store.go:264` |
+| `inlineMax` | 2 047 | values up to this length are stored in a value record; longer ones as a recipe over blocks | B2 |
+| `blockMin`, `blockAvg`, `blockMax` | 2 048, 4 096, 16 384 | block lengths (§Cutting blocks) | B2 |
+| `spanHeader` | 16 | bytes of span header (§Pack file format) | B2 |
+| `blockHeader` | 49 | bytes of block header | B2 |
 
 ## Directory layout and naming
 
@@ -57,77 +69,152 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 Pack ids are `uint32`, assigned in increasing order, and unique across tiers. A pack keeps its
 id when it is demoted.
 
+## Cutting blocks
+
+(B2.) A value longer than `inlineMax` is cut into blocks by content-defined chunking, so that an
+insertion or deletion changes only the blocks around it. Readers MUST NOT depend on where blocks
+end: any cut whose blocks are 1 ..= `blockMax` bytes is readable. Writers SHOULD cut exactly as
+below, since blocks are shared only when they are cut the same way.
+
+```
+GEAR[0..256] = 256 successive outputs of SplitMix64 from state 0
+               (GEAR[0] = 0xe220a8397b1dcdaf, GEAR[1] = 0x6e789e6aa1b965f4)
+cut(data):                                   # the length of the first block
+    n = min(len(data), blockMax)
+    if n <= blockMin: return n
+    h = 0                                    # u64, wrapping arithmetic
+    for i in blockMin - 64 .. n - 1:
+        h = (h << 1) + GEAR[data[i]]
+        if i + 1 >= blockMin and h >> 53 == 0: return i + 1   # top 11 bits zero
+    return n
+blocks(data): repeat cut on the rest until it is empty
+```
+
+Every block is at least `blockMin` bytes except the last, and at most `blockMax`; the mean is
+about `blockMin + 2^11` = 4 KiB. The code is `ekacached::store::chunk`
+(`Params::with_average(4096)`).
+
 ## Pack file format
 
-A pack is a concatenation of records with no file header, footer, padding or alignment
-(adopted Q-STORE-6, 2026-12-01). All integers are little-endian.
+A pack is a concatenation of records and spans with no file header, footer, padding or
+alignment. All integers are little-endian. The first four bytes of each item say what it is:
+
+| Magic | Bytes | Item |
+|---|---|---|
+| `EKV1` | `45 4B 56 31` | value record: a key and a value of 0 ..= `inlineMax` bytes |
+| `EKS1` | `45 4B 53 31` | span: the block records and the recipe record one PUT wrote |
+| `EKC1` | `45 4B 43 31` | recipe record: a key and the hashes of its value's blocks; only inside a span |
+| `EKB1` | `45 4B 42 31` | block record; only inside a span |
+| `EKVD`, `EKSD` | | a dead value record or span: its PUT failed after its range was reserved. Only the magic changed; the item is stepped over |
+| `EKR1`, `EKRD` | | a record of the 2026-12-01 format. Never written (§Old packs) |
+
+**Value and recipe records** (`EKV1`, `EKC1`):
 
 | Offset in record | Size | Field |
 |---|---|---|
-| 0 | 4 | magic: `EKR1` (`45 4B 52 31`) for a record, `EKRD` (`45 4B 52 44`) for a dead record |
+| 0 | 4 | magic |
 | 4 | 4 | u32 CRC32C (Castagnoli, reflected polynomial `0x82F63B78`, as in iSCSI and ext4) of bytes 8 .. end of record |
 | 8 | 4 | u32 key length `k`, 1 ..= 4 096 |
-| 12 | 4 | u32 value length `v`, 0 ..= `2<<30` |
+| 12 | 4 | u32 value length `v`: 0 ..= `inlineMax` for `EKV1`; `8 + 32n` with `n ≥ 1` for `EKC1` |
 | 16 | 8 | i64 write time: unix ns when the PUT reserved the record (§Put) |
 | 24 | 1 | u8 writer length `w` |
 | 25 | `w` | writer: empty in the local store; the identity name of the PUT in a central shard |
 | 25 + `w` | `k` | key |
-| 25 + `w` + `k` | `v` | value, exactly as the client sent it (ec compresses with zstd; the store neither knows nor cares) |
+| 25 + `w` + `k` | `v` | `EKV1`: the value, exactly as the client sent it. `EKC1`: the recipe |
 
-Record length = `25 + w + k + v`. The same key may appear many times, in one pack and across
-packs; the index decides which record is current. A **dead** record is one whose PUT failed
-after its range was reserved; only its magic is meaningful.
+Record length = `25 + w + k + v`. The **recipe** is a u64 total value length `T`
+(`inlineMax` < `T` ≤ `2<<30`) followed by the `n` block hashes in value order. A hash may appear
+more than once. The value is the concatenation of those blocks' raw bytes, and their raw lengths
+sum to `T`.
+
+**Block records** (`EKB1`):
+
+| Offset in record | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `EKB1` |
+| 4 | 4 | u32 CRC32C of bytes 8 .. end of record |
+| 8 | 4 | u32 stored length `s`, 1 ..= `r` |
+| 12 | 4 | u32 raw length `r`, 1 ..= `blockMax` |
+| 16 | 1 | u8 flags: bit 0 set = the bytes are zstd-compressed; bits 1-7 are 0 |
+| 17 | 32 | BLAKE3-256 of the raw bytes: the block's **hash** |
+| 49 | `s` | bit 0 clear: the raw bytes (`s == r`); bit 0 set: one zstd frame that decodes to exactly `r` bytes (`s < r`) |
+
+Record length = `49 + s`. A block has no key, writer or write time. A writer compresses each
+block with `ZSTD_compress(level = 1)` and libzstd defaults, and stores the frame only if it is
+shorter than the block; readers MUST accept any valid frame.
+
+**Spans** (`EKS1`): one PUT of a value longer than `inlineMax` writes one span.
+
+| Offset in span | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `EKS1` (or `EKSD`) |
+| 4 | 4 | u32 CRC32C of bytes 8 .. 16 |
+| 8 | 8 | u64 body length `L`, at most 2³² |
+| 16 | `L` | the PUT's new block records in value order, then its recipe record |
+
+Span length = `16 + L`. The span header is written under the store lock when the range is
+reserved; what is inside it is written afterwards (§Put), so a crash can leave a span whose
+inside is incomplete, and a scan steps over it by its length.
+
+The same key may appear many times, in one pack and across packs, and so may a block hash; the
+index decides which record is current.
 
 Examples:
 
-- local `PUT k 3` with body `abc` at time 0 is the 29 bytes
-  `45 4B 52 31 | crc | 01 00 00 00 03 00 00 00 | 00 00 00 00 00 00 00 00 | 00 | 6B | 61 62 63`.
-- the central record of `ci/o` = `xyz`, writer `ci`, time 1 ns is the 34 bytes
-  `45 4B 52 31 68 98 50 7B 04 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 02 63 69 63 69 2F 6F 78 79 7A`
-  (CRC `0x7B509868`).
+- local `PUT k 3` with body `abc` at time 0 is the 29-byte value record
+  `45 4B 56 31 | crc | 01 00 00 00 03 00 00 00 | 00 00 00 00 00 00 00 00 | 00 | 6B | 61 62 63`.
+- the central value record of `ci/o` = `xyz`, writer `ci`, time 1 ns is the 34 bytes
+  `45 4B 56 31 68 98 50 7B 04 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 02 63 69 63 69 2F 6F 78 79 7A`
+  (CRC `0x7B509868`; the CRC does not cover the magic, so it is the 2026-12-01 record's).
+- span, block and recipe vectors: `tests/vectors/store.toml` (written with the B2 code).
 
 ## Hint file format
 
-A hint lists the index entries that pointed into its pack **at the moment it was sealed**,
-with no values.
+A hint lists the index entries and block entries that pointed into its pack **at the moment it
+was sealed**, with no values. It starts with the 4 bytes `EKH2` (`45 4B 48 32`); a hint file
+that does not is ignored, as if it did not exist (§load). Then come entries, each starting with
+a u8 kind:
 
-| Offset in entry | Size | Field |
+| Kind | Entry after the kind byte | Entry length |
 |---|---|---|
-| 0 | 8 | u64 offset in the pack of the **record** (its magic), not of the value |
-| 8 | 4 | u32 `k` |
-| 12 | 4 | u32 `v` |
-| 16 | 8 | i64 write time |
-| 24 | 1 | u8 `w` |
-| 25 | `w` | writer |
-| 25 + `w` | `k` | key |
+| 1 (value record) or 2 (recipe record) | u64 offset of the record in the pack, u32 `k`, u32 `v`, i64 write time, u8 `w`, writer, key | `1 + 25 + w + k` |
+| 3 (block record) | u64 offset of the record in the pack, u32 `s`, u32 `r`, u8 flags, hash[32] | 50 |
 
-Entry length = `25 + w + k`. The file has no header and no count. Entries are sorted by record
-offset (adopted Q-STORE-1); readers accept any order. Each key appears at most once per hint.
-Superseded records within the pack are left out. An empty hint (0 bytes) is valid.
+Offsets are of the record's magic, not of its value or bytes. Entries are sorted by record
+offset (adopted Q-STORE-1); readers accept any order. Each key and each hash appears at most
+once per hint. Superseded records within the pack are left out. A hint with no entries (4 bytes)
+is valid.
 
-Example: the hint of the local pack above is 26 bytes:
-`00 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 6B`.
+Example: the hint of the local pack above is the 31 bytes
+`45 4B 48 32 | 01 | 00 00 00 00 00 00 00 00 01 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 6B`.
 
 ## In-memory state
 
 ```
-loc    = { pack: u32, off: u32 /* offset of the VALUE in the pack */, len: u32,
-           writer: interned bytes, time: i64 }
+loc    = { pack: u32, off: u32 /* offset of the VALUE (or recipe) in the pack */, len: u32,
+           kind: value | recipe, writer: interned bytes, time: i64 }
+bloc   = { pack: u32, off: u32 /* offset of the block RECORD */, s: u32, r: u32, flags: u8 }
 pack   = { id: u32, tier: int, file: fd, size: i64, live: i64,
            used: atomic i64 /* unix ns of last read */, touched: atomic i64 /* mtime as last set */,
            outstanding: u32 /* reservations not yet published */, sealed: bool /* has its hint */ }
 Tier   = { Dir, Budget: i64, total: i64 }
-Store  = { tiers, index: map<bytes, loc>, packs: map<u32, pack>, active: pack, closed: bool,
-           demote: channel(cap 1), mu: RWMutex }
+Store  = { tiers, index: map<bytes, loc>, blocks: map<hash[32], bloc>, packs: map<u32, pack>,
+           active: pack, closed: bool, demote: channel(cap 1), mu: RWMutex }
 ```
+
+`len` of a recipe entry is the recipe's length (`8 + 32n`), not the value's; the value's length
+is in the recipe. `blocks` holds one copy of each block hash.
 
 - `size` is the pack's byte length as the daemon tracks it, reserved ranges included (a
   range whose value is still being written may extend past the file's current end).
-- `live` is the sum of `len` over index entries that point into the pack (`spec/store.qnt`
-  invariant `liveAccounting`).
+- `live` is the sum of `len` over index entries that point into the pack plus the sum of `s`
+  over block entries that point into it (`spec/store.qnt` invariant `liveAccounting`).
 - `tiers[t].total` is the sum of `size` over the packs in tier `t`, the active pack included
   (invariant `tierTotals`).
-- `Stats()` returns `keys=len(index) packs=len(packs) bytes=Σ total live=Σ live`.
+- `Stats()` returns `keys=len(index) packs=len(packs) bytes=Σ total live=Σ live`, unchanged by
+  B2: `keys` counts keys, not blocks. The block figures are in the metrics
+  ([ecd-remote.md §Metrics](ecd-remote.md#metrics)).
+- `dangling` counts GETs and HASes that found a recipe whose block is not in `blocks` (§Get).
 - `crc_errors` counts GETs that found a bad record since the store opened (§Integrity); only the
   central STATS line prints it ([ecd-remote.md §STATS](ecd-remote.md#stats)).
 
@@ -135,8 +222,9 @@ Store  = { tiers, index: map<bytes, loc>, packs: map<u32, pack>, active: pack, c
 
 ### Put
 
-`Put(key, size, r)` reads the body, then writes it in three steps (adopted Q-STORE-16,
-2026-12-01; the Go daemon did all of it under the lock, `store.go:263-328`):
+`Put(key, size, r)` reads the body, then writes it in steps (adopted Q-STORE-16, 2026-12-01;
+B2 for values longer than `inlineMax`; the Go daemon did all of it under the lock,
+`store.go:263-328`):
 
 ```
 if len(key)==0 or len(key)>4096 or key contains '\n' or ' ' or size<0 or size>2<<30:
@@ -145,42 +233,102 @@ if size < spoolMin: body = read exactly size bytes from r into memory    # error
 else:
     tmp = CreateTemp(tiers[0].Dir, "put-*.tmp"); unlink(tmp)             # error -> return it
     copy exactly size bytes r -> tmp; body = tmp                          # error -> return it
+if size <= inlineMax: putValue() else: putBlocks()
+```
 
+A value of at most `inlineMax` bytes is one value record:
+
+```
+putValue():
 # 1. reserve, under mu (exclusive)
 if closed: return error "store closed"
 recLen = 25 + len(writer) + len(key) + size
-if active.size + recLen > packLimit and active.size > 0:
-    rotate(active.id + 1)                                                # error -> return it
-at = active.size; time = clock()
-pwrite(active.file, head(time, writer, key, size) with crc 0, at)     # bytes 0 .. 25+w+k
-                                       # on error: truncate(at), return the error
-active.size += recLen; tiers[0].total += recLen; active.outstanding += 1
-if tiers[0].Budget > 0 and tiers[0].total > tiers[0].Budget: kick()
+reserveRange(recLen)                                                     # error -> return it
+pwrite(active.file, head("EKV1", time, writer, key, size) with crc 0, at)   # bytes 0 .. 25+w+k
+                                       # on error: truncate(at), give the range back, return the error
 
 # 2. write, without the lock
 pwrite the body at at+25+w+k, computing crc32c(bytes 8 .. end) as it goes
-                                       # a spool body is copied in 1 MiB pread/pwrite pieces
 if all size bytes were written: pwrite(crc, at+4)
 
 # 3. publish, under mu (exclusive)
-p = the reservation's pack; p.outstanding -= 1
-if step 2 failed or came up short:
-    if p.tier == 0 and p.size == at + recLen and truncate(at) succeeds:  # nothing reserved after it
-        p.size -= recLen; tiers[0].total -= recLen
-    else:
-        pwrite(p.file, "EKRD", at)                                       # error ignored
-    sealIfDone(p); kick if tier 0 is over budget
-    return "put <key>: wrote <n> of <size>: <err>"     # <err> is <nil> for a short body (Q-DAEMON-12)
-l = { p.id, at + 25 + w + k, size, writer, time }
-if key in index and (index[key].pack, index[key].off) > (l.pack, l.off): pass   # a later record wins
-else:
-    if key in index: packs[index[key].pack].live -= index[key].len
-    if not purged(key, writer, time):               # central shards only (ecd-remote.md §Purges)
-        index[key] = l; p.live += size
-    else: delete index[key]
-sealIfDone(p)
-if tiers[0].Budget > 0 and tiers[0].total > tiers[0].Budget: kick()
+publish(range, failed = step 2 failed or came up short, dead magic "EKVD")  # failure -> return it
+indexKey(key, { p.id, at + 25 + w + k, size, value, writer, time })
+sealIfDone(p); kick if tier 0 is over budget
 ```
+
+A longer value is cut into blocks (§Cutting blocks) and written as a span:
+
+```
+putBlocks():
+# 0. without the lock
+bs = blocks(body); hs = [BLAKE3-256(b) for b in bs]
+# 1. probe, under mu (shared)
+fresh = the distinct hashes of hs, in order of first appearance, that are not in blocks
+        or whose block is in a pack with tier > 0
+# 2. without the lock
+for h in fresh: z = ZSTD_compress(block of h, level 1)
+                store z with flag 1 if len(z) < len(block), else the block with flag 0
+                # kept in memory for an in-memory body; for a spooled body, appended to a
+                # second unlinked put-*.tmp spool in tier 0, so RAM per PUT stays below 4 MiB
+# 3. reserve, under mu (exclusive)
+if closed: return error "store closed"
+for h in the distinct hashes of hs:
+    if h in blocks and packs[blocks[h].pack].tier == 0:
+        drop h from fresh                              # another PUT wrote it since the probe
+        touch(packs[blocks[h].pack])                   # §Recency: a reference counts as a read
+    elif h not in fresh:
+        add h to fresh in its place, stored raw (flag 0)   # evicted or demoted since the probe
+recipe = u64(size) + concat(hs)
+L = Σ over fresh (49 + s) + 25 + len(writer) + len(key) + len(recipe)
+reserveRange(16 + L)                                                     # error -> return it
+pwrite(active.file, span head("EKS1", crc32c(L), L), at)
+                                       # on error: truncate(at), give the range back, return the error
+
+# 4. write, without the lock
+at at+16, pwrite each fresh block record, then the recipe record ("EKC1", time), each with its
+crc32c                    # a block stored raw is re-read from the body (or its spool)
+
+# 5. publish, under mu (exclusive)
+publish(range, failed = step 4 failed, dead magic "EKSD")               # failure -> return it
+for each fresh block record b at offset o:
+    if b.hash not in blocks or packs[blocks[b.hash].pack].tier > 0:
+        if b.hash in blocks: packs[blocks[b.hash].pack].live -= blocks[b.hash].s
+        blocks[b.hash] = { p.id, o, b.s, b.r, b.flags }; p.live += b.s
+    # else another PUT published the same block first: this copy is never indexed
+indexKey(key, { p.id, offset of the recipe, len(recipe), recipe, writer, time })
+sealIfDone(p); kick if tier 0 is over budget
+```
+
+The shared steps:
+
+```
+reserveRange(n):                       # under mu (exclusive)
+    if active.size + n > packLimit and active.size > 0:
+        rotate(active.id + 1)                                            # error -> return it
+    at = active.size; time = clock()
+    active.size += n; tiers[0].total += n; active.outstanding += 1
+    if tiers[0].Budget > 0 and tiers[0].total > tiers[0].Budget: kick()
+
+publish(range [at, at+n) in pack p, failed, dead):     # under mu (exclusive)
+    p.outstanding -= 1
+    if failed:
+        if p.tier == 0 and p.size == at + n and truncate(at) succeeds:  # nothing reserved after it
+            p.size -= n; tiers[0].total -= n
+        else:
+            pwrite(p.file, dead, at)                                     # error ignored
+        sealIfDone(p); kick if tier 0 is over budget
+        return "put <key>: wrote <m> of <size>: <err>"  # <err> is <nil> for a short body (Q-DAEMON-12)
+
+indexKey(key, l):                                      # under mu (exclusive)
+    if key in index and (index[key].pack, index[key].off) > (l.pack, l.off): return   # a later record wins
+    if key in index: packs[index[key].pack].live -= index[key].len
+    if not purged(key, writer, time):                  # central shards only (ecd-remote.md §Purges)
+        index[key] = l; packs[l.pack].live += l.len
+    else: delete index[key]
+```
+
+In `putBlocks` step 4, `<m>` in the error counts the value's bytes whose blocks were written.
 
 `sealIfDone(p)`: if `p` is not the active pack, has `outstanding == 0` and is not sealed, seal
 it (§Seal); a seal error is logged as `pack %06d: <err>` and the pack stays unsealed. A pack
@@ -196,21 +344,34 @@ sealed, as an empty active pack is at Close (adopted Q-STORE-2).
   record and is larger than `packLimit` (model test `oversizedRecordTest`). A pack may end up
   exactly `packLimit` bytes, because the test is `>`.
 - Writing the same key again always appends a new record, even when the value is identical.
+  For a value longer than `inlineMax` the new record is a recipe, and its blocks are written
+  again only if they are not already in tier 0.
+- **Blocks are shared, recipes are not.** A block is written once per store while a copy of it
+  is in tier 0, whichever keys (and, in a central shard, whichever namespaces) refer to it. A
+  block whose only copy is in a slower tier is written again into the active pack, so that the
+  values that use it do not depend on a pack about to be evicted.
+- **Recipes can dangle.** A block entry is dropped when its pack is evicted (§moveDown), and
+  nothing counts references, so a recipe can outlive a block it names. Reading such a recipe is
+  a miss (§Get). Between the probe and the publish, a block a recipe reuses can be evicted too;
+  the recipe is indexed anyway and misses.
+- **Work done outside the lock.** Cutting, hashing and compressing happen before the reserve and
+  writing after it; under the lock a PUT only looks up its hashes, reserves one range and writes
+  one header.
 - `kick()` does a non-blocking send on the 1-slot `demote` channel, so repeated kicks
   coalesce. A reservation and every publish (failed or not) kick when tier 0 is over budget:
   a publish can make a pack a victim by ending its last reservation. Opening the store kicks
   once (adopted Q-STORE-5).
 - The body is read before the lock is taken, and written without it. A slow uploader or a
   slow disk does not block other writers or readers, and the RAM held per PUT stays below
-  4 MiB.
-- `Store::reserve` and `Store::publish` expose steps 1 and 3 (with `Reservation::write` as
-  step 2) for the model replay; `Put` is the three in a row.
+  4 MiB (plus the hashes of a spooled value: 32 bytes per block).
+- `Store::reserve` and `Store::publish` expose the reserve and publish steps (with
+  `Reservation::write` as the write step) for the model replay; `Put` runs them in a row.
 
 ### Seal
 
-`seal(p)` (`store.go:199-225`) writes `%06d.hint.tmp` with one entry for each index entry
-whose `pack == p.id`, sorted by record offset (adopted Q-STORE-1). The record offset written is
-`loc.off − 25 − w − k`. The
+`seal(p)` (`store.go:199-225`) writes `%06d.hint.tmp`: the `EKH2` header, then one entry for
+each index entry and each block entry whose `pack == p.id`, sorted by record offset (adopted
+Q-STORE-1). The record offset of an index entry is `loc.off − 25 − w − k`. The
 function then flushes, closes, and renames the file to `%06d.hint`. Write errors show up at
 Flush (Go's bufio errors are sticky), and Flush, Close and Rename errors are returned. On a
 Flush error the temp file stays behind. Nothing is fsynced, neither the file nor the
@@ -241,18 +402,38 @@ never has a hint while the daemon runs normally.
 
 ### Get
 
-`Get(key)` (`store.go:246-260`) holds the read lock throughout:
+`Get(key)` (`store.go:246-260`) holds the read lock while it uses the index. A value record is
+looked up in one hold; a recipe (B2) in two, with the recipe read from the pack between them, so
+that no disk read happens under the lock:
 
 ```
+# under mu (shared)
 l = index[key] or return nil
-p = packs[l.pack]
-now = clock()
-p.used = now
-last = p.touched
-if now - last > touchEvery and CAS(p.touched, last, now):
-    chtimes(path of p's .pack in its current tier, atime = unchanged, mtime = now)  # error ignored
-return a checking reader over p.file at [l.off, l.off + l.len)     # §Integrity
+p = packs[l.pack]; touch(p)
+if l.kind == value:
+    return a checking reader over p.file at [l.off, l.off + l.len)  # §Integrity
+# a recipe, without the lock
+read the recipe record from p.file and check it (§Integrity)     # failure -> as §Integrity, nil
+T, hs = the recipe
+# under mu (shared)
+bs = [blocks[h] for h in hs]
+if some h is not in blocks:
+    dangling += 1
+    under mu (exclusive): if index[key] is still l: unindex(key)   # its pack's live falls by l.len
+    return nil
+if Σ b.r over bs != T: a recipe failure (§Integrity), return nil
+for each distinct pack of bs: touch(it)
+return a reader over bs, in order                                # §Integrity
+
+touch(p):
+    now = clock(); p.used = now
+    last = p.touched
+    if now - last > touchEvery and CAS(p.touched, last, now):
+        chtimes(path of p's .pack in its current tier, atime = unchanged, mtime = now)  # error ignored
 ```
+
+The reader keeps each block's pack file, offset and lengths as they were under the lock, so an
+eviction after the lookup does not affect it.
 
 - The reader is positional (`pread`/`sendfile` with an offset), so it does not depend on the
   file position that `Put` moves.
@@ -260,32 +441,48 @@ return a checking reader over p.file at [l.off, l.off + l.len)     # §Integrity
   closed explicitly. Go's finalizer closes it once it is unreachable (`store.go:51-52`,
   `TestGetSurvivesEviction`). The Rust code MUST keep the file alive while any reader exists,
   for example with `Arc<File>`.
-- `HAS` goes through the same function (see [ecd-protocol.md](ecd-protocol.md#has)) and reads
-  nothing from the pack, so it does not check the record.
+- `HAS` goes through the same function (see [ecd-protocol.md](ecd-protocol.md#has)). For a
+  value record it reads nothing from the pack, so it does not check the record. For a recipe it
+  reads and checks the recipe record and looks its blocks up, as above, so a dangling recipe is
+  `0` (and is unindexed); it reads no block. `Store::contains` (read-ahead) does the same
+  without `touch`.
 - `Get` does not check whether the store is closed.
 
 ### Integrity
 
-(Adopted Q-STORE-6, 2026-12-01.) The reader `Get` returns checks the record as the value is
-read:
+(Adopted Q-STORE-6, 2026-12-01; blocks and recipes B2.) The reader `Get` returns checks the
+record as the value is read:
 
-- Its first read reads the record's head (bytes 0 .. `25 + w + k`) and compares it with the
-  index entry: magic `EKR1`, `k`, `v`, the writer and the key. It then starts a CRC32C over
-  bytes 8 .. `25 + w + k`.
-- Every value byte read goes into the CRC. The read that would deliver the last bytes of the
-  value fails instead if the CRC does not match the record's.
+- **Value record.** Its first read reads the record's head (bytes 0 .. `25 + w + k`) and
+  compares it with the index entry: magic `EKV1`, `k`, `v`, the writer and the key. It then
+  starts a CRC32C over bytes 8 .. `25 + w + k`. Every value byte read goes into the CRC. The
+  read that would deliver the last bytes of the value fails instead if the CRC does not match
+  the record's.
+- **Recipe record.** `Get` reads the whole record before it returns and checks it the same
+  way (magic `EKC1`, `k`, `v`, writer, key, CRC), and that `v = 8 + 32n` with `n ≥ 1` and
+  `inlineMax < T ≤ 2<<30`. A recipe whose blocks' `r` do not sum to `T` fails the same way.
+- **Block record.** The reader reads each block record whole (at most `49 + blockMax` bytes)
+  before it delivers any of its bytes, and checks the magic `EKB1`, that `s`, `r`, flags and
+  the hash equal the block entry and the recipe, and the CRC. A compressed block must decode to
+  exactly `r` bytes. The BLAKE3 hash is not recomputed.
 - A read that finds the file shorter than the record fails the same way.
 
-A failure drops the index entry if it still points at that record (its pack's `live` falls by
-`v`), adds 1 to `crc_errors`, logs `crc <key>: mismatch in pack %06d` once per reader, and
-returns an error that the servers tell apart from I/O errors. On the Unix socket and the
-network, a bad record found before the reply header (the first chunk read, up to 256 KiB) is a
+A value or recipe failure drops the index entry if it still points at that record (its pack's
+`live` falls by `v`), adds 1 to `crc_errors`, logs `crc <key>: mismatch in pack %06d` once per
+reader, and returns an error that the servers tell apart from I/O errors. A block failure drops
+the block entry if it still points at that record (its pack's `live` falls by `s`), adds 1 to
+`crc_errors`, logs `crc <key>: block <hash as 64 lowercase hex digits> mismatch in pack %06d`,
+and returns the same error; the key's entry stays, and its next GET finds the block missing.
+
+On the Unix socket and the network, a bad record found before the reply header (the first chunk read, up to 256 KiB) is a
 miss (`MISS\n`); one found later stops the copy before the failing chunk and hangs up, as a
 short copy does (Q-PROTO-8). Values nobody reads are not checked.
 
 ### Recency
 
-- `used` is updated on every hit (GET or HAS) and orders victims.
+- `used` is updated on every hit (GET or HAS) and orders victims. A hit on a recipe also
+  updates `used` of every pack that holds one of its blocks, and a PUT that reuses a block
+  updates `used` of that block's pack (§Put step 3), with the same mtime rule (`touch`).
 - The pack's **mtime** stores recency across restarts. `load` initialises both `used` and
   `touched` from the mtime (`store.go:132-133`). `Get` moves the mtime at most once per
   `touchEvery` per pack, and the CAS ensures only one of several concurrent readers does it.
@@ -347,34 +544,59 @@ scanned fast first, the fast copy wins (`TestReopenNewestAcrossTiers`). The chec
 ```
 file = open(Dir/%06d.pack(id), O_RDWR)              # error -> return it (nothing registered)
 size = fstat(file).size                             # error -> close, return it
+if size >= 4 and the first 4 bytes are EKR1 or EKRD:   # §Old packs (B2)
+    log "pack %06d: old format, removed"; close
+    remove Dir/%06d.pack(id) and Dir/%06d.hint(id)  # errors ignored
+    return ok                                       # nothing registered; `last` is updated
 p = { id, tier, file, size, live 0, used = touched = mtime }
 packs[id] = p                                       # registered from here on
 add(key, l):                                        # the later record wins, whatever the load order
     if key in index and (index[key].pack, index[key].off) > (l.pack, l.off): return
     if key in index: packs[index[key].pack].live -= index[key].len
     index[key] = l; p.live += l.len
-if open(Dir/%06d.hint(id)) succeeds:                # sealed
+addBlock(h, b):                                     # likewise, by (pack, offset)
+    if h in blocks and (blocks[h].pack, blocks[h].off) > (b.pack, b.off): return
+    if h in blocks: packs[blocks[h].pack].live -= blocks[h].s
+    blocks[h] = b; p.live += b.s
+if open(Dir/%06d.hint(id)) succeeds and its first 4 bytes are EKH2:   # sealed
     loop:
-        read 25 bytes (off, k, v, time, w)           # short/EOF/error -> stop silently
-        read w bytes writer, k bytes key             # short/error -> stop silently
-        if off + 25 + w + k + v > size: continue     # entry past EOF: skip it
-        add(key, { id, u32(off) + 25 + w + k, v, writer, time })
+        read the kind byte                           # EOF/error -> stop silently
+        kind 1 or 2:
+            read 25 bytes (off, k, v, time, w)       # short/error -> stop silently
+            read w bytes writer, k bytes key         # short/error -> stop silently
+            if off + 25 + w + k + v > size: continue # entry past EOF: skip it
+            add(key, { id, u32(off) + 25 + w + k, v, value if kind 1 else recipe, writer, time })
+        kind 3:
+            read 49 bytes (off, s, r, flags, hash)   # short/error -> stop silently
+            if off + 49 + s > size: continue
+            addBlock(hash, { id, u32(off), s, r, flags })
+        other kind: stop silently
     p.sealed = true
     tiers[tier].total += size
     return ok                                        # a hinted pack is never truncated or rewritten
 else:                     # unsealed: active, or its seal deferred, when the daemon stopped
     off = 0; skipped = 0
     loop:
-        if size - off < 25: stop
-        read the 25-byte header at off
-        if magic not in (EKR1, EKRD) or k == 0 or k > 4096 or v > 2<<30: stop
-        end = off + 25 + w + k + v
-        if end > size: stop
-        if magic == EKR1:
-            read the record; if crc32c(bytes 8 .. end) == crc:
-                add(key, { id, off + 25 + w + k, v, writer, time })
-            else: skipped += 1                       # a reservation whose value never arrived
-        off = end                                    # dead records are stepped over
+        if size - off < 16: stop
+        read the magic at off
+        EKV1 or EKVD:
+            if size - off < 25: stop
+            read the 25-byte header
+            if k == 0 or k > 4096 or v > inlineMax: stop
+            end = off + 25 + w + k + v
+            if end > size: stop
+            if magic == EKV1:
+                read the record; if crc32c(bytes 8 .. end) == crc:
+                    add(key, { id, off + 25 + w + k, v, value, writer, time })
+                else: skipped += 1                   # a reservation whose value never arrived
+        EKS1 or EKSD:
+            read the 16-byte span header
+            if crc32c(L) != crc or L > 2^32: stop
+            end = off + 16 + L
+            if end > size: stop
+            if magic == EKS1: scanSpan(off + 16, end)
+        anything else: stop
+        off = end                                    # dead records and spans are stepped over
     if skipped > 0: log "pack %06d: skipped %d torn records"
     if off != size:
         log "pack %06d: truncating torn tail at %d (was %d)"
@@ -382,6 +604,25 @@ else:                     # unsealed: active, or its seal deferred, when the dae
         p.size = off
     tiers[tier].total += p.size
     return seal(p)                                   # error -> return it (partial state stays)
+
+scanSpan(o, end):                                    # the records one PUT wrote
+    while o < end:
+        EKB1, with o + 49 <= end:
+            read the 49-byte header
+            if not (1 <= s <= r <= blockMax) or flags not in (0, 1) or (flags == 0 and s != r)
+               or o + 49 + s > end: skipped += 1; return
+            read the record; if crc32c(bytes 8 .. 49 + s) == crc: addBlock(hash, { id, o, s, r, flags })
+            else: skipped += 1
+            o += 49 + s
+        EKC1, with o + 25 <= end:
+            read the 25-byte header
+            if k == 0 or k > 4096 or v < 40 or (v - 8) % 32 != 0 or o + 25 + w + k + v > end:
+                skipped += 1; return
+            read the record; if crc32c(bytes 8 .. end of record) == crc:
+                add(key, { id, o + 25 + w + k, v, recipe, writer, time })
+            else: skipped += 1
+            o += 25 + w + k + v
+        anything else: skipped += 1; return          # the rest of the span was never written
 ```
 
 Notes:
@@ -389,6 +630,11 @@ Notes:
 - **Torn tail truncation.** Only an unsealed pack is scanned and truncated, after the last
   record that fits (`TestTornTail`: a 9-byte half record is cut off and the file returns to
   31 bytes). The pack is then sealed and never written again. New writes go to a new pack.
+- **Torn spans.** A span whose inside was not all written (the daemon died between its reserve
+  and its publish) is stepped over by its length; the complete block records inside it are
+  indexed, since a block is valid on its own, and the scan stops inside the span at the first
+  item it cannot parse. A recipe is indexed only if its own CRC matches; its blocks were
+  written before it, and a block that is not there makes it dangle (§Get).
 - **Torn records.** A reservation whose value never arrived (the daemon died between steps 1
   and 3) leaves a head with a CRC of zero. If it is the last record, the file ends before the
   record does: it is the torn tail. Otherwise later bytes cover its range, the CRC does not
@@ -397,13 +643,23 @@ Notes:
 - **Hint entries past EOF are skipped.** The check uses the pack size at open time
   (`TestHintPastEOF`). Hint entries are never checked against the pack's contents.
 - **The later record wins:** higher pack id, then higher offset. The replaced bytes leave the
-  old pack's `live`.
+  old pack's `live`. Blocks follow the same rule, so after a restart the indexed copy of a
+  block can be one that a PUT wrote but did not index (§Put step 5); the bytes are the same.
 - A run of zero bytes at the end of an unsealed pack (common after power loss) has no magic:
   the scan stops there and it is truncated. Lengths are bounded before anything is read, so a
-  corrupt header allocates at most `25 + 255 + 4096` bytes plus the value it claims, which must
-  fit in the file.
+  corrupt header allocates at most `25 + 255 + 4096` bytes plus the value or recipe it claims,
+  which must fit in the file; a block record is at most `49 + blockMax` bytes. A span's body is
+  not read as a whole.
 - In a central shard, every entry a purge rule matches is dropped once all packs are loaded
   ([ecd-remote.md §Purges](ecd-remote.md#purges)).
+
+### Old packs
+
+(B2.) A pack whose first record is `EKR1` or `EKRD` was written before B2: its values are what
+ec sent then (a length header and a zstd frame), which version-2 clients would take as raw
+bytes. `load` removes such a pack and its hint and logs `pack %06d: old format, removed`, once
+per pack. A store from before B2 therefore starts empty, without any manual step. A pack that
+starts with anything else is loaded as above.
 
 ### Each start makes a new pack
 
@@ -458,13 +714,16 @@ The last tier evicts (`store.go:391-405`). Everything below runs under `mu`:
 
 ```
 delete every index entry with pack == p.id        # walks the whole index
+delete every block entry with pack == p.id        # walks the whole block index (B2)
 remove .pack and .hint                            # errors ignored
 delete packs[p.id]; tiers[last].total -= p.size
 log "evicted pack %06d (%d MiB, %d MiB live)" (p.size>>20, p.live>>20)
 ```
 
 Older records of the same keys in other packs are **not** re-indexed. Those keys miss until a
-restart brings them back (Q-STORE-8).
+restart brings them back (Q-STORE-8). Recipes in other packs that name an evicted block are left
+in the index and miss when read (§Get). Demotion changes no block entry: they name the pack by
+id.
 
 Any other tier demotes (`store.go:406-427`):
 
@@ -515,7 +774,10 @@ This section describes the Go daemon. The Rust port adds fsync on seal and demot
   GET checks the CRC of what it sends (§Integrity). Hint entries are not checked against the
   pack at load; the first GET of each entry is.
 - What recovery guarantees: `Get` never promises bytes beyond EOF as seen at load. Index
-  entries come only from complete-looking records or from hint entries that fit. The model
+  entries and block entries come only from complete-looking records or from hint entries that
+  fit. Every block a GET sends is checked against its CRC, its recipe's hash and its raw length,
+  and the blocks must add up to the recipe's length, so a value is either served whole or not
+  at all. The model
   invariant `indexSound` holds even after power loss: every served value is one that was
   acknowledged under that key, as long as the bytes on disk are the bytes written.
 - What it does not guarantee: after power loss a key can come back with an **older** value
@@ -780,6 +1042,8 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
   and no GET-time CRC failures (the bytes on disk are the bytes written). Its `openStore`
   iterates ids `1..maxId` numerically, which matches the code's lexical order only while every
   id is at most 999 999.
+- **Blocks are not modeled yet** (B2): the model has value records only. B2 adds spans, block
+  records, recipes, the block index and dangling recipes before the code changes.
 - **CRCs are abstract.** A record's state says whether its value and CRC were written; a CRC
   computed over a range that was never written is taken never to match. Power loss drops whole
   records, not parts of one.

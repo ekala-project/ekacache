@@ -2,7 +2,7 @@
 
 This document specifies how ec talks to the ecd daemon: how the socket is found, what happens
 when it cannot be reached, the exact request bytes for each command, how replies are parsed, the
-value encoding (u32 length header plus a zstd frame), pipelining, identity (`IDS`) batching, and
+value encoding (raw on protocol version 2; a u32 length header plus a zstd frame before it), pipelining, identity (`IDS`) batching, and
 the job-slot protocol (`SLOT`/`DONE`) as used by the `Slot` guard in `process.cc`, including
 `EKACACHE_SLOT` propagation to child processes. The daemon side is described only as far as the
 client depends on it.
@@ -80,9 +80,10 @@ EOF on the first read, which behaves as above for every operation (miss, no slot
 
 Signed off 2026-11-17. The wire format is in `ecd-protocol.md` §HELLO.
 
-1. After `connect` succeeds, the Rust client MUST send `HELLO 1\n` as its first request. It
-   MUST NOT pipeline anything behind it until it has read the reply.
-2. `OK <v>\n` with `v >= 1`: the connection speaks version `min(v, 1)`.
+1. After `connect` succeeds, the Rust client MUST send `HELLO 2\n` as its first request (the
+   block store, adopted 2026-12-05; before it, `HELLO 1\n`). It MUST NOT pipeline anything
+   behind it until it has read the reply.
+2. `OK <v>\n` with `v >= 1`: the connection speaks version `min(v, 2)`.
 3. EOF or a read error before any reply means an older (Go) ecd that hung up on the unknown
    verb. The client MUST close the socket, reconnect once to the same path, and speak version
    0 on the new connection without sending HELLO. If the reconnect fails, apply the normal
@@ -91,8 +92,10 @@ Signed off 2026-11-17. The wire format is in `ecd-protocol.md` §HELLO.
 5. A client process MAY remember a version-0 result for the rest of its lifetime and skip
    HELLO on later connections. It MUST NOT persist that result anywhere else.
 
-Version 1 changes nothing else on the wire. The step exists so later protocol changes can be
-negotiated rather than breaking mixed C++/Rust fleets. It is not modelled in
+Version 1 changes nothing else on the wire. Version 2 sends values raw (§Value encoding). The
+step exists so that protocol changes are negotiated rather than breaking mixed fleets: an ec
+built before B2 speaks version 1 to a newer ecd, and a newer ec speaks version 1 to an ecd built
+before B2, and both work. It is not modelled in
 `spec/ecd_protocol.qnt`.
 
 ## Framing primitives
@@ -110,15 +113,26 @@ Reads share one 64 KiB buffer, so pipelined replies are consumed in order.
 
 ## Value encoding
 
-Every value sent with `PUT` and received with `GET` is wrapped (`cache_client.cc:105-139`):
+(The block store, adopted 2026-12-05; [implementation/15](../implementation/15-block-store.md).)
+The encoding depends on the connection's protocol version (§Version negotiation):
+
+- **Version 2: raw.** The bytes after `PUT k <len>\n` and after `OK <len>\n` are the value
+  itself, and `<len>` is its length. ec does not compress; ecd stores values in compressed
+  blocks itself ([ecd-store.md](ecd-store.md#pack-file-format)). A value over `kMaxObjectSize`
+  (2 GiB) is not stored (`Put` returns false without sending, `PutMany` stops) and a longer
+  reply closes the connection (§RecvValue).
+- **Versions 0 and 1: framed**, as below. ecd decodes the frame on PUT and frames the value on
+  GET ([ecd-protocol.md §GET, §PUT](ecd-protocol.md#get)).
+
+A **framed value** (`cache_client.cc:105-139`) is:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | raw (uncompressed) length as `uint32`, **host byte order** (little-endian on x86-64 and aarch64), truncated modulo 2³² |
 | 4 | rest | one zstd frame from `ZSTD_compress(level = 1)` with libzstd defaults (content size in the frame header, no checksum, no dictionary) |
 
-The daemon stores and returns these bytes opaquely. The `<len>` on the wire is the length of
-this whole wrapped value.
+On versions 0 and 1 the `<len>` on the wire is the length of this whole framed value. (Before
+B2 the daemon stored and returned these bytes opaquely.)
 
 Encoding: if `ZSTD_compress` reports an error, the result is empty and the caller sends
 nothing (`Put`) or stops (`PutMany`).
@@ -176,7 +190,7 @@ nothing. `GetMany`, `HasMany`, `Identities` and `PutMany` also send nothing for 
    must be digits. If that fails, or the length exceeds `kMaxObjectSize` = 2³¹ (2 GiB), the
    client **closes the connection** (later operations behave as unconnected) and returns *none*.
 3. `RecvExactly(len)`. *none* → *none* (the connection is not closed, Q-CLIENT-5).
-4. `Decompress`.
+4. Version 2: the bytes are the value. Versions 0 and 1: `Decompress`.
 
 ### IDS (`cache_client.cc:179-200`)
 
@@ -312,6 +326,10 @@ decompress to the exact header length, but later lookups may miss.
 **Recommendation**: keep as-is. A Rust port MAY close the connection on any framing error,
 since that only turns would-be misses into misses.
 
+(B2.) On version 2 there is no frame to reject a desynchronised reply, so a Rust client MUST
+close the connection when `RecvExactly` fails or a reply line to GET is neither `OK <len>` nor
+`MISS`; later operations behave as unconnected.
+
 ### Q-CLIENT-6: `EINTR` is a hard failure
 
 **Current behavior**: `send`/`read` returning −1 with `EINTR` is treated like any error (miss,
@@ -331,7 +349,7 @@ checking anything. `kMaxObjectSize` bounds only the compressed length.
 since ec is built without exceptions).
 
 **Recommendation**: keep as-is. A Rust port SHOULD cap `size`, for example at
-`kMaxObjectSize`, and treat a larger value as a miss.
+`kMaxObjectSize`, and treat a larger value as a miss. (B2: version 2 has no claimed size.)
 
 ### Q-CLIENT-8: Values over 4 GiB, and puts over 2 GiB
 

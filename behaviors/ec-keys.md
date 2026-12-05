@@ -96,7 +96,7 @@ k2 values cannot coincide except by hash collision.
 
 Server-side keys (the only place the prefixes are written, `keys.h:53-62`, and `dir_mode.cc:36`):
 
-| Key | Written by | Value (before compression, see `ec-cache-client.md`) |
+| Key | Written by | Value (as ec stores it; the wire encoding is in `ec-cache-client.md` §Value encoding) |
 |---|---|---|
 | `m/<k1-text>` | cc, rustc | manifest text (§Manifest). For rustc this is `m/rs/<hex>` |
 | `o/<k2>` | cc (success) | `MaskOut(object bytes)`: the `-o` output, or the `-E` text |
