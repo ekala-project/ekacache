@@ -25,7 +25,9 @@ removed at load (§Old packs).
 
 Sources: `jigd/store.go` (`OpenStore`, `load`, `seal`, `rotate`, `Get`, `Put`, `kick`,
 `demoter`, `victim`, `moveDown`, `moveFile`, `Stats`, `Close`), `jigd/main.go:main` (tier
-construction), `jigd/store_test.go` (all tests). Formal model: [`spec/store.qnt`](../spec/store.qnt).
+construction), `jigd/store_test.go` (all tests). Formal models: [`spec/store.qnt`](../spec/store.qnt) (value records, budgets, demotion,
+recency) and [`spec/blocks.qnt`](../spec/blocks.qnt) (spans, blocks, recipes, the block
+index, dangling recipes).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119. Where this
 document says "current behavior", that behavior is normative. The Rust implementation MUST
@@ -208,7 +210,8 @@ is in the recipe. `blocks` holds one copy of each block hash.
 - `size` is the pack's byte length as the daemon tracks it, reserved ranges included (a
   range whose value is still being written may extend past the file's current end).
 - `live` is the sum of `len` over index entries that point into the pack plus the sum of `s`
-  over block entries that point into it (`spec/store.qnt` invariant `liveAccounting`).
+  over block entries that point into it (`spec/store.qnt` and `spec/blocks.qnt` invariant
+  `liveAccounting`).
 - `tiers[t].total` is the sum of `size` over the packs in tier `t`, the active pack included
   (invariant `tierTotals`).
 - `Stats()` returns `keys=len(index) packs=len(packs) bytes=Σ total live=Σ live`, unchanged by
@@ -1030,7 +1033,7 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
 
 ---
 
-## Disagreements with `spec/store.qnt`
+## Disagreements with `spec/store.qnt` and `spec/blocks.qnt`
 
 - **Demotion onto an existing file.** The model's `demoteEffect` overwrites any destination
   (`files.put(...)`). The code keeps an existing destination (Q-STORE-10). This only matters
@@ -1042,8 +1045,14 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
   and no GET-time CRC failures (the bytes on disk are the bytes written). Its `openStore`
   iterates ids `1..maxId` numerically, which matches the code's lexical order only while every
   id is at most 999 999.
-- **Blocks are not modeled yet** (B2): the model has value records only. B2 adds spans, block
-  records, recipes, the block index and dangling recipes before the code changes.
+- **Two models.** `store.qnt` has value records only, and its traces drive
+  `tests/store_itf.rs`; `blocks.qnt` models spans, block and recipe records, the block index,
+  reuse at reserve, publish, dangling recipes, torn spans and the torn tail, but not value
+  records, budgets, victim order, recency or the unlocked copy of a demotion (any sealed, idle
+  pack may be demoted or evicted, and a demotion is one step). Its blocks are their hashes and
+  its lengths are abstract; compression and the probe of `putBlocks` steps 1 and 2 are not
+  modelled, since step 3 decides what is fresh whatever the probe saw. It has no trace replay
+  yet.
 - **CRCs are abstract.** A record's state says whether its value and CRC were written; a CRC
   computed over a range that was never written is taken never to match. Power loss drops whole
   records, not parts of one.

@@ -95,6 +95,7 @@ jobs:
         run: |
           quint test --main=slots spec/slots.qnt
           quint test spec/store.qnt
+          quint test spec/blocks.qnt
           quint test spec/ecd_protocol.qnt
           quint test spec/twokey.qnt
           quint test spec/builder_rpc.qnt
@@ -104,6 +105,7 @@ jobs:
           quint run --main=slots       --invariant=safety       --max-steps=60 --max-samples=5000  spec/slots.qnt
           quint run --main=slotNesting --invariant=noNestedWait --max-steps=20                     spec/slots.qnt
           quint run --invariant=safety --max-steps=50 --max-samples=3000  spec/store.qnt
+          quint run --invariant=safety --max-steps=40 --max-samples=3000  spec/blocks.qnt
           quint run --invariant=safety --max-steps=40 --max-samples=5000  spec/ecd_protocol.qnt
           quint run --invariant=sound  --max-steps=30 --max-samples=20000 spec/twokey.qnt
           quint run --invariant=entriesSound --max-steps=30 --max-samples=20000 spec/twokey.qnt

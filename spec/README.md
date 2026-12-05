@@ -14,6 +14,7 @@ the original C++ and Go implementation (under `legacy/` until commit `86ea083`).
 | `slots.qnt` (`slots`) | ecd's job-slot semaphore: grant rule, fewest-held-first fairness, hang-up release | `jigd/slots.go` | `ecd-slots.md` |
 | `slots.qnt` (`slotNesting`) | why a child ec must not take a slot while its parent holds one (`EKACACHE_SLOT`) | `jig/src/process.cc` | `ecd-slots.md`, `environment.md` |
 | `store.qnt` | the bitcask store: packs, hints, index, live accounting, tiers, demotion, reservations with deferred seals, failed writes, torn records, crash/restart | `jigd/store.go`, then `crates/ekacached/src/store/` for Q-STORE-16 | `ecd-store.md` |
+| `blocks.qnt` | the block store: spans, block and recipe records, the block index, reuse at reserve, dangling recipes, torn spans and tails, eviction, crash/restart | new in the port (B2) | `ecd-store.md` |
 | `ecd_protocol.qnt` | the line protocol per connection: pipelining, reply shapes, hang up on malformed input | `jigd/main.go` | `ecd-protocol.md` |
 | `twokey.qnt` | soundness of the two-key (k1 manifest → k2 artifacts) cache, absent-path tracking | `jig/src/manifest.cc`, `cc_mode.cc` | `ec-keys.md`, `ec-cc-mode.md` |
 | `gocache.qnt` | GOCACHEPROG put/get over ecd with concurrent go commands and eviction | `jig/src/gocache_mode.cc` | `ec-gocacheprog.md` |
@@ -26,6 +27,7 @@ the original C++ and Go implementation (under `legacy/` until commit `86ea083`).
 # scenario tests (each module's `run ...Test` definitions)
 quint test --main=slots spec/slots.qnt
 quint test spec/store.qnt
+quint test spec/blocks.qnt
 quint test spec/ecd_protocol.qnt
 quint test spec/twokey.qnt
 quint test spec/builder_rpc.qnt
@@ -35,6 +37,7 @@ quint test spec/remote.qnt
 quint run --main=slots       --invariant=safety       --max-steps=60 --max-samples=5000  spec/slots.qnt
 quint run --main=slotNesting --invariant=noNestedWait --max-steps=20                     spec/slots.qnt
 quint run --invariant=safety --max-steps=50 --max-samples=3000  spec/store.qnt
+quint run --invariant=safety --max-steps=40 --max-samples=3000  spec/blocks.qnt
 quint run --invariant=safety --max-steps=40 --max-samples=5000  spec/ecd_protocol.qnt
 quint run --invariant=sound  --max-steps=30 --max-samples=20000 spec/twokey.qnt
 quint run --invariant=entriesSound --max-steps=30 --max-samples=20000 spec/twokey.qnt
@@ -59,6 +62,8 @@ is reachable, so the safety properties are not holding vacuously.
 | store | `witnessPowerLossFallback` | after power loss an older value is served: with `FSYNC_ON_SEAL = false` (Go) because a sealed pack's hint points past its truncated end; with fsync because a deferred seal left the key out of an older pack's hint before the newer, unsynced record was lost (Q-STORE-16) |
 | store | `witnessDeferredSeal`, `witnessTornSkipped`, `witnessDead` | a pack sealed by its last publish; a scan that skipped a torn record; a failed write marked dead |
 | store | `idleWithinBudgetEvenAfterStart` | only with `KICK_AT_START = false` (Go): an idle store stays over budget after a restart |
+| blocks | `witnessDangling`, `witnessRecopy`, `witnessShared` | a GET of a dangling recipe; a block whose only copy was in the cold tier written again; two keys' recipes sharing a stored block |
+| blocks | `witnessTornSpanBlock`, `witnessDeadSpan` | a block indexed from a span whose recipe was never written; a failed span marked dead |
 | twokey | `witnessReplay`, `witnessCachedFailure` | a replayed hit, and a replayed deterministic failure |
 | gocache | `witnessHit` | a get that returns a body |
 | builder_rpc | `witnessSubmitSuccess` | `submit` exits 0. Needs `--max-samples=200000` |
