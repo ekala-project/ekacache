@@ -85,7 +85,7 @@ Grammar: `ec cache <verb> <key> <path>`. Exactly three arguments are required.
 
 ### Storage layout
 
-| Key | Value (before client compression) |
+| Key | Value (see `ec-cache-client.md` §Value encoding for the wire) |
 |---|---|
 | `<key>` (caller-chosen, verbatim) | the **listing** text (below) |
 | `b/<hash>` | one regular file's **stored** content |
@@ -99,10 +99,10 @@ This happens in **both** identity modes (Q-DIR-1). Otherwise ("binary") the byte
 unchanged.
 
 **Compression**: neither format is compressed by `dir_mode` itself. Like every ec value, the
-listing and each blob go on the wire as a 4-byte host-order uncompressed length followed by
-one zstd frame produced by `ZSTD_compress(…, level 1)` (`cache_client.cc:285-301`). See
-`ec-cache-client.md`. Keys and hashes are computed over the uncompressed bytes, so the exact
-compressed bytes do not affect compatibility as long as they decompress to the same value.
+listing and each blob go on the wire as `ec-cache-client.md` §Value encoding says: raw on
+protocol version 2 (the block store, adopted 2026-12-05), and before it as a 4-byte uncompressed length followed by
+one zstd frame produced by `ZSTD_compress(…, level 1)` (`cache_client.cc:285-301`). Keys and
+hashes are computed over the uncompressed bytes, so the wire encoding does not affect them.
 
 ### Listing format
 

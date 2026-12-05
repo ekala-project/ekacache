@@ -1,11 +1,8 @@
 # 15. A content-addressed block store
 
-Status: design accepted 2026-12-04 (§Decisions, B-D5 to B-D8); only phase B0 (measurement) is
-implemented, on branch `store-dups`. The normative formats are still
-[`behaviors/ecd-store.md`](../behaviors/ecd-store.md),
-[`ec-cache-client.md`](../behaviors/ec-cache-client.md) §Value encoding and
-[`ecd-remote.md`](../behaviors/ecd-remote.md): B2 starts by changing them, with sign-off on the
-exact text.
+Status: design accepted 2026-12-04 (§Decisions, B-D5 to B-D8); the B2 normative text and
+B-D9 to B-D13 adopted 2026-12-05 ([behaviors/README.md](../behaviors/README.md), §Normative
+text). Phase B0 (measurement) is implemented; B2's model, vectors and code are next.
 
 ## Goal
 
@@ -35,8 +32,18 @@ Revised after the Lua measurements (§Measurements), the same day:
 |---|---|---|
 | B-D5 | Compression (resolves B-D2) | **ecd compresses each distinct block at zstd level 1.** Blocks without compression were 1.3–3.6× today's store; with it, 0.61–0.98×. ec still sends raw values (B-D1), so the compressor lives in ecd only. |
 | B-D6 | Block size | **4 KiB average**: `Params::with_average(4096)`, so min 2 KiB, max 16 KiB. Best or near-best with compression in every scenario; 16 KiB won one by 0.05×. B1 can still move it before the format is fixed. |
-| B-D7 | Central pooling (replaces B-D3's "global") | **Per shard for now** (option 3 of §Central server): each `shard-NNN` keeps its own block pool, shared by every namespace in it. No cross-shard reads on GET. A server-wide pool is B4, if B1 shows per-shard finds too little. |
+| B-D7 | Central pooling (replaces B-D3's "global") | **Per shard for now** (rather than blocks sharded by hash, or one pool for the whole server): each `shard-NNN` keeps its own block pool, shared by every namespace in it. No cross-shard reads on GET. A server-wide pool is B4, if B1 shows per-shard finds too little. |
 | B-D8 | Upstream wire | **Whole values, compressed at zstd level 1 by the builder's ecd.** The builder's ecd compresses a value once before PUT to its upstream and decompresses a GET reply; the central server decompresses, chunks and stores blocks. Still server-side dedup only (B-D3): no namespace learns what another holds. |
+
+Made while drafting the normative text (2026-12-04), adopted with it on 2026-12-05:
+
+| # | Question | Decision |
+|---|---|---|
+| B-D9 | Mixed versions on one host | **Protocol version 2 on the Unix socket means raw values** (the HELLO rule requires a new version for any wire change). An ecd that speaks it decodes framed PUTs and frames GET replies for version 0 and 1 connections; an ec that speaks it frames values on a version-1 connection. So an ec pinned by an older nixpkgs keeps working against a newer system ecd, and the reverse. ec keeps `ekacache_core::frame` for that. |
+| B-D10 | B2 and B3 | **One phase.** The network body stays a framed value on every version, as it already was in practice (ec's frames), so the network wire does not change: a B2 server decodes it, a B2 builder encodes it. Shipping B2 without that would let a B2 builder upload raw values that older builders serve to ec as frames. |
+| B-D11 | Crash safety for a multi-record PUT | **Spans.** A PUT of a value over 2 047 bytes writes one span: a 16-byte header with the body length, written under the lock at reserve, around its new block records and the recipe. One header write under the lock however many blocks; a crash or a failed write leaves a span the scan steps over. Dead marks are `EKVD` and `EKSD`. |
+| B-D12 | Old stores | **New magics, removed at load.** Value records become `EKV1`; a pack whose first record is `EKR1`/`EKRD` is removed with one log line, and hints get an `EKH2` header. No manual emptying. |
+| B-D13 | Dangling recipes and HAS | A GET or HAS of a recipe whose block is gone is a miss and unindexes the recipe. HAS reads the recipe record (not the blocks) for that. Reusing a block or reading it refreshes its pack's recency; a block whose only copy is in a slower tier is written again. |
 
 ## B0: measurement tool (done)
 
@@ -95,89 +102,25 @@ What it means:
 **B1** is running `dups --blocks` on real stores: a builder's local store after a few
 weeks, and a central store. Those numbers decide B-D2 and the block size.
 
-## Design sketch (B2 onward, not adopted)
+## Normative text (B2, adopted 2026-12-05)
 
-### Value encoding (ec)
+| Doc | What changes |
+|---|---|
+| [`ecd-store.md`](../behaviors/ecd-store.md) | §Constants; §Cutting blocks (the chunker, readers do not depend on it); §Pack file format (`EKV1` value, `EKS1` span, `EKB1` block, `EKC1` recipe, dead `EKVD`/`EKSD`); §Hint file format (`EKH2` header, kinds); §In-memory state (block index, `live`, `dangling`); §Put (`putValue`, `putBlocks` with probe, compress, reserve, write, publish); §Get, §Integrity (recipe and block checks, dangling recipes); §Recency; §load (spans, torn spans, §Old packs); §moveDown; §Durability |
+| [`ecd-protocol.md`](../behaviors/ecd-protocol.md) | §HELLO version 2; §GET frames the value on versions 0 and 1; §PUT decodes it (`bad value`) |
+| [`ec-cache-client.md`](../behaviors/ec-cache-client.md) | `HELLO 2`; §Value encoding by version; §RecvValue; Q-CLIENT-5 becomes a MUST close on version 2 |
+| [`ecd-remote.md`](../behaviors/ecd-remote.md) | per-shard block pools; §Bodies (framed, decoded by the server, `ERR badvalue`); purges and blocks; §Local GET and §Write-behind encode and decode; block metrics |
+| `ec-keys.md`, `ec-cc-mode.md`, `ec-cache-commands.md` | "before compression" wording |
+| [`README.md`](../behaviors/README.md) | a row under §Proposed changes awaiting sign-off |
 
-ec sends and expects the raw bytes: no 4-byte length header, no zstd frame. This changes
-`ec-cache-client.md` §Value encoding and every place that says "before compression". Values in
-existing stores do not decode, so this is a flag day: stores are emptied, as for the record
-format change of 2026-12-01. cc keys carry no schema version (Q-KEY-10), so a mixed fleet
-would read each other's values as misses; the rollout must upgrade ec and ecd together.
+Not yet written: `spec/store.qnt` (spans, blocks, recipes, the block index; invariants that a
+GET returns only bytes some PUT stored under that key, and `liveAccounting` with blocks), the
+vectors (`tests/vectors/store.toml`), and the book's storage pages. The model comes before the
+code.
 
-### Records
-
-Two new record kinds in the same packs, next to `EKR1`:
-
-- **block** (`EKB1`): `crc32c, u32 len, u8 flags (bit 0: zstd), hash[32], bytes`. Keyed by
-  the BLAKE3-256 of the uncompressed bytes. 256 bits because a shard's pool is shared across
-  namespaces and a collision would serve one namespace's bytes to another. Bit 0 is set
-  unless zstd made the block no smaller (incompressible blocks are stored as they are).
-- **recipe** (`EKR2`): an `EKR1` record whose value is `u64 total length, n × hash[32]`.
-  Values shorter than one minimum block stay plain `EKR1` records: most `e/`, `d/`, `r/` and
-  `m/` values are small, and a recipe would only add a lookup.
-
-Hints gain a block entry (`offset, hash, len, flags`) beside the key entries.
-
-### PUT and GET
-
-- **PUT**: the body is spooled as today, cut into blocks, each hashed. Under the lock, blocks
-  already in the index are skipped; the rest are compressed outside the lock, then they and
-  the recipe are reserved in the active pack and written outside the lock (adopted Q-STORE-16
-  holds). Chunking, hashing and compression move CPU onto the PUT path; ec does not wait for
-  it beyond the socket write, but it is not yet measured.
-- **GET**: the recipe gives the blocks; each is read with `pread`, CRC-checked and
-  decompressed, and the reply streams them in order. The measured cost of zstd-1 decoding on
-  the hit path was 0.02–0.12 ms per typical object. A block missing from the index makes the GET a miss, and the
-  recipe is unindexed. ec already handles a miss after a valid manifest (`object-gone`).
-
-### Eviction
-
-Whole-pack LRU stays; there is no reference counting or compaction. A recipe whose block was
-evicted reads as a miss. Two rules keep shared blocks alive:
-
-- reading a block refreshes its pack's recency, as reading a value does now;
-- a PUT that would reference a block in the coldest pack or in the cold tier writes a fresh
-  copy of that block into the active pack instead.
-
-`live` accounting counts each distinct block once, in the pack that holds the copy in the
-index. `spec/store.qnt` needs block records and an invariant that a GET never returns bytes
-other than the ones PUT (recipes may dangle; blocks may not change).
-
-### Central server
-
-Shards are chosen by key (FNV-1a of the stored key), so identical content under two keys
-usually lands in two shards and would not be deduplicated. Options:
-
-1. blocks sharded by hash, recipes by key: full dedup, but a GET touches several shards;
-2. one block pool for the whole server beside the sharded recipe stores;
-3. accept per-shard dedup (about `1/n` of cross-key duplicates found with `n` shards).
-
-**Chosen for now: 3** (B-D7). Each shard is a block store exactly like a local one, so B2's
-store code serves both. `dups` already groups by `shard-NNN`; B1 should add a per-shard
-figure to the block report to show what option 2 would add.
-
-### Upstream wire
-
-B-D8: PUT and GET bodies on the upstream link carry one zstd level-1 frame of the whole value,
-compressed by the builder's ecd, instead of the raw value. `ecd-remote.md` needs:
-
-- the body encoding of PUT and of a GET reply, and the length the header announces (the
-  frame's, not the value's);
-- what a central server does with a frame that does not decode (the PUT is refused with the
-  documented error; nothing is stored);
-- version negotiation: the hello gains a flag or the protocol version is bumped, so an old
-  builder and a new server refuse each other instead of storing frames as values;
-- read-ahead and `HAS` are unchanged (no bodies).
-
-The central server decompresses before chunking and compresses again for a GET reply. It could
-keep a whole-value frame cached to avoid recompressing hot values; not planned.
-
-### Normative changes (when adopted)
-
-`ec-cache-client.md` (value encoding), `ecd-store.md` (records, hints, PUT, GET, eviction,
-`live`), `ecd-remote.md` (central layout, STATS and metrics for blocks), `ec-keys.md` (the
-"before compression" column), `spec/store.qnt`, and the book's storage pages.
+What the draft keeps: the `STATS` line (`keys` counts keys, `live` includes block bytes), the
+key formats, whole-pack LRU without reference counts, adopted Q-STORE-16 (nothing but lookups
+and one header write under the lock), and `HAS` reading no value bytes.
 
 ## Phases
 
@@ -185,8 +128,8 @@ keep a whole-value frame cached to avoid recompressing hot values; not planned.
 |---|---|---|
 | B0 | `store::chunk`, `store::survey`, `dups --blocks` | done |
 | B1 | measure real local and central stores; confirm the 4 KiB size and per-shard pooling | waiting for data |
-| B2 | normative text (`ec-cache-client.md`, `ecd-store.md`, `spec/store.qnt`); ec raw values; store with recipes and zstd-1 blocks, local and per shard; tests | not started |
-| B3 | upstream wire carries zstd-1 frames (`ecd-remote.md`, protocol version) | not started |
+| B2 | normative text (adopted 2026-12-05), `spec/store.qnt`, vectors; protocol version 2 and raw values in ec; store with spans, recipes and zstd-1 blocks, local and per shard; framed network bodies; tests | text adopted; model next |
+| B3 | merged into B2 (B-D10) | — |
 | B4 | a server-wide block pool, if B1 shows per-shard dedup finds too little | not started |
 
 ## Open questions
@@ -194,6 +137,9 @@ keep a whole-value frame cached to avoid recompressing hot values; not planned.
 1. Whether B1 moves the block size off 4 KiB (B-D6) before the format is fixed.
 2. Index memory: is about 0.8 GiB per 50 GiB of store at 4 KiB acceptable on builders? If
    not: bigger blocks for big values, or an on-disk block index.
-3. Whether B2 and B3 ship together: B2 alone changes the local wire (raw values) while the
-   upstream still carries raw values too, which works but sends uncompressed bytes over TCP
-   until B3.
+3. GET on a version 0 or 1 connection (and every network GET) builds the framed value before
+   the header. Sending the stored compressed blocks as concatenated frames avoids
+   recompressing, but a raw block still needs a frame of its own; whether the simpler
+   recompress-everything path is fast enough is to be measured.
+4. `examples/load.rs` sends arbitrary bodies to a central server; with §Bodies it must send
+   framed values.

@@ -109,6 +109,17 @@ R3a (§Upstream) was adopted with the go-ahead for R3 on the same day; R3b (§Re
 |---|---|---|
 | IDS answers a memoised path under a trusted (root-owned, read-only) store root after one `lstat` per root, without walking or opening it again (Q-ID-7) | ecd-identities.md §Trusted store roots, Q-ID-7 | identities unchanged; Q-ID-3 no longer applies under trusted roots |
 
+## Adopted changes (signed off 2026-12-05)
+
+The content-addressed block store (decisions B-D1 to B-D13 in
+`implementation/15-block-store.md`).
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| Unix socket protocol version 2: values are sent raw; on versions 0 and 1 ecd decodes framed PUTs and frames GET replies (`bad value` hang-up), and ec frames on a version-1 connection | ecd-protocol.md §HELLO, §GET, §PUT; ec-cache-client.md §Version negotiation, §Value encoding, Q-CLIENT-5 | ec and ecd from either side interoperate; keys unchanged |
+| Values over 2 047 bytes stored as recipes over content-addressed blocks (BLAKE3-256, content-defined 4 KiB average, zstd level 1 per block) written in spans; value records `EKV1`; hints with an `EKH2` header; block index, dangling recipes, block recency | ecd-store.md §Cutting blocks, §Pack file format, §Hint file format, §Put, §Get, §Integrity, §load, §moveDown; `spec/store.qnt` | packs of the 2026-12-01 format are removed at load (§Old packs) |
+| Central shards pool blocks per shard across namespaces; network bodies are framed values decoded by the server and encoded by builders (`ERR badvalue`); block metrics | ecd-remote.md §Central store layout, §Bodies, §Local GET, §Write-behind, §Metrics | network wire unchanged |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps

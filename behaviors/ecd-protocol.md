@@ -151,6 +151,12 @@ reply:    OK <ver>\n
   whenever no HELLO is sent, which keeps every existing (C++) client working unchanged.
 - Version **1** is version 0 plus HELLO itself, and nothing else. Later protocol changes MUST
   get a new version number and MUST only take effect on a connection that negotiated it.
+- Version **2** (adopted 2026-12-05, the block store;
+  [implementation/15](../implementation/15-block-store.md)) is version 1 with **raw values**:
+  the bytes after `OK <len>\n` in a GET reply and after a PUT line are the value itself, and
+  `<len>` is its length. On versions 0 and 1 they are a framed value
+  ([ec-cache-client.md §Value encoding](ec-cache-client.md#value-encoding)), and the daemon
+  converts (§GET, §PUT). The daemon's highest version is 2.
 - `<maxver>` is the highest version the client speaks: decimal, `1..2147483647`, parsed with
   the same rules as other numbers (§Number parsing). Anything else is a hang-up.
 - `<ver>` = min(`<maxver>`, the daemon's highest version), written in decimal with no sign or
@@ -175,6 +181,12 @@ miss:     MISS\n
   simply misses.
 - `<len>` is the value length in ASCII decimal with no sign and no leading zeros (`%d`).
   A zero-length value is sent as `OK 0\n` and nothing after it.
+- (B2.) On a connection at version 0 or 1 the daemon sends the **framed** value instead: a u32
+  little-endian raw length and one or more zstd frames that decode to the value
+  (`ZSTD_compress` level 1 or the stored compressed blocks; any valid frames), and `<len>` is
+  the framed length. The daemon builds the whole framed value (in memory below 4 MiB, else in an
+  unlinked spool file in tier 0) before it writes the header, so a bad record is always found
+  before the header on these versions. A stored value over `2<<30` bytes cannot occur.
 - Order of operations (`main.go:38-59`): increment `gets`. Look the key up with `store.Get`,
   which also marks the pack as recently used ([ecd-store.md §Recency](ecd-store.md#recency)).
   On a miss, write `MISS\n`. On a hit, increment `hits`, write and **flush** the header
@@ -232,13 +244,18 @@ Processing order (`main.go:125-130`, `main.go:61-70`, `store.go:263-328`):
    buffered after the request line count. If `size < 4 MiB` (4 194 304), the body goes to
    memory. Otherwise it goes to an unlinked temporary file `put-*.tmp` in the tier-0
    directory. Both happen before the store lock is taken.
-5. Append the record under the store lock ([ecd-store.md §Put](ecd-store.md#put)).
-6. On success, write `OK\n`.
+5. (B2.) On a connection at version 0 or 1, decode the body as a framed value
+   ([ec-cache-client.md §Value encoding](ec-cache-client.md#value-encoding): fewer than 4
+   bytes, a raw length over `2<<30`, or frames that do not decode to exactly the raw length are
+   the error `bad value`). The decoded value is what is stored, and `size` below is its length.
+   On version 2 the body is stored as it is.
+6. Append the value under the store lock ([ecd-store.md §Put](ecd-store.md#put)).
+7. On success, write `OK\n`.
 
-Any error in steps 3 to 5 is logged as `put <key>: <error>` (`main.go:65`, format
+Any error in steps 3 to 6 is logged as `put <key>: <error>` (`main.go:65`, format
 `"put %s: %v"`), and then the daemon hangs up without replying. The body is left unread or
 partly read, because the position in the stream is no longer known. The errors include:
-`bad put`, a short body (the peer closed early: `unexpected EOF`), a temp-file failure,
+`bad put`, `bad value` (B2), a short body (the peer closed early: `unexpected EOF`), a temp-file failure,
 `store closed` (shutdown in progress), and a write failure. A failed write truncates the
 active pack back to its previous size (`store.go:309-316`), so a failed PUT stores nothing
 (`TestPutSpooled`).
