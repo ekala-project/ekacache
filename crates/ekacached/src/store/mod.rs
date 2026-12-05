@@ -13,6 +13,7 @@
 //! threads. Locking mirrors Go's `mu sync.RWMutex`: `get` takes the read lock, `put`, seal,
 //! victim choice and the demotion switch take the write lock.
 
+pub mod chunk;
 mod clock;
 mod demote;
 mod load;

@@ -3,7 +3,7 @@
 //! bytes, classes, namespaces across central shards and tiers, and a torn tail.
 
 // helpers outside #[test] fns: a panic is the failure report
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
 use std::path::Path;
 
@@ -165,4 +165,49 @@ fn a_torn_tail_and_a_bad_crc() {
     assert_eq!(r.live_keys, 1);
     assert_eq!(r.survey.bad_crc, 1);
     assert_eq!((r.survey.tail_packs, r.survey.tail_bytes), (1, 9));
+}
+
+#[test]
+fn blocks_find_similar_values_that_whole_values_miss() {
+    let d = tempfile::tempdir().unwrap();
+    // two 64 KiB "objects" that differ by an insertion near the middle, plus a manifest
+    let mut s = 1u64;
+    let a: Vec<u8> = (0..65_536)
+        .map(|_| {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (s >> 56) as u8
+        })
+        .collect();
+    let mut b = a.clone();
+    b.splice(30_000..30_000, *b"/build/other-path");
+    {
+        let st = store(&[d.path()], 1 << 20);
+        put(&st, b"o/one", &a, b"");
+        put(&st, b"o/two", &b, b"");
+        put(&st, b"m/k1", b"manifest", b"");
+        st.close().unwrap();
+    }
+    let mut sv = Survey::new(None);
+    sv.add_dir(d.path()).unwrap();
+    let half = |x: &[u8]| x.len() / 2;
+    let r = sv.blocks(&[0, 4096], Some(&half)).unwrap();
+    assert!(!r.decoded && r.compressed);
+    let (whole, b4) = (&r.objects[0], &r.objects[1]);
+    assert_eq!(
+        (whole.avg, whole.values, whole.refs, whole.distinct),
+        (0, 2, 2, 2)
+    );
+    assert_eq!(whole.raw_bytes, 2 * 65_536 + 17);
+    assert_eq!(whole.today_bytes, whole.raw_bytes);
+    assert_eq!(whole.distinct_bytes, whole.raw_bytes);
+    assert_eq!(whole.compressed_bytes, whole.raw_bytes / 2);
+    assert_eq!(b4.avg, 4096);
+    // the second object shares all but the blocks around the insertion
+    assert!(b4.distinct_bytes < 65_536 + 20_000, "{b4:?}");
+    assert_eq!(b4.block_store_bytes(), b4.distinct_bytes + 32 * b4.refs);
+    assert_eq!(r.all[0].values, 3);
+    assert_eq!(r.all[0].raw_bytes, whole.raw_bytes + 8);
+    let text = r.to_string();
+    assert!(text.contains("zstd store"), "{text}");
+    assert!(text.contains("o: 2 values"), "{text}");
 }
