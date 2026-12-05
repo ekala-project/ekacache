@@ -2,7 +2,8 @@
 
 Status: design accepted 2026-12-04 (§Decisions, B-D5 to B-D8); the B2 normative text and
 B-D9 to B-D13 adopted 2026-12-05 ([behaviors/README.md](../behaviors/README.md), §Normative
-text). Phase B0 (measurement) is implemented; B2's model, vectors and code are next.
+text). Phase B0 (measurement) is implemented, and B2's model is
+[`spec/blocks.qnt`](../spec/blocks.qnt); its vectors and code are next.
 
 ## Goal
 
@@ -113,10 +114,18 @@ weeks, and a central store. Those numbers decide B-D2 and the block size.
 | `ec-keys.md`, `ec-cc-mode.md`, `ec-cache-commands.md` | "before compression" wording |
 | [`README.md`](../behaviors/README.md) | a row under §Proposed changes awaiting sign-off |
 
-Not yet written: `spec/store.qnt` (spans, blocks, recipes, the block index; invariants that a
-GET returns only bytes some PUT stored under that key, and `liveAccounting` with blocks), the
-vectors (`tests/vectors/store.toml`), and the book's storage pages. The model comes before the
-code.
+The model is [`spec/blocks.qnt`](../spec/blocks.qnt), a module next to `store.qnt` so that
+`store_itf` keeps replaying the value-record model until the B2 code exists. Its `safety`
+invariant says that a GET serves a miss or exactly a value some PUT stored under the key
+(`indexSound`: the indexed recipe is that PUT's list of hashes; `blocksSound`: every block
+entry points at a written record of that hash), that a recipe dangles only after an eviction or
+a power loss took one of its blocks, and `liveAccounting` with blocks. Scenario tests cover a
+shared block, a block copied again from the cold tier, eviction leaving a recipe dangling, a
+block reused at reserve and evicted before publish, a torn span, the torn tail and failed
+spans.
+
+Not yet written: the vectors (`tests/vectors/store.toml`), trace replay of `blocks.qnt`, and
+the book's storage pages.
 
 What the draft keeps: the `STATS` line (`keys` counts keys, `live` includes block bytes), the
 key formats, whole-pack LRU without reference counts, adopted Q-STORE-16 (nothing but lookups
@@ -128,7 +137,7 @@ and one header write under the lock), and `HAS` reading no value bytes.
 |---|---|---|
 | B0 | `store::chunk`, `store::survey`, `dups --blocks` | done |
 | B1 | measure real local and central stores; confirm the 4 KiB size and per-shard pooling | waiting for data |
-| B2 | normative text (adopted 2026-12-05), `spec/store.qnt`, vectors; protocol version 2 and raw values in ec; store with spans, recipes and zstd-1 blocks, local and per shard; framed network bodies; tests | text adopted; model next |
+| B2 | normative text (adopted 2026-12-05), `spec/blocks.qnt`, vectors; protocol version 2 and raw values in ec; store with spans, recipes and zstd-1 blocks, local and per shard; framed network bodies; tests | text adopted, model written; vectors and code next |
 | B3 | merged into B2 (B-D10) | — |
 | B4 | a server-wide block pool, if B1 shows per-shard dedup finds too little | not started |
 
