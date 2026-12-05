@@ -76,7 +76,10 @@ $ nix-shell --run 'cargo run --release -p ekacached --example dups -- \
 It reports live versus superseded bytes, the bytes a store keeping one copy of each value
 would save (overall, within each central namespace, by key class and by value size), and the
 most duplicated values with some of their keys. `--decoded` also compares values after zstd
-decoding. The logic is `ekacached::store::survey`, tested in `tests/survey.rs`.
+decoding. `--blocks[=1,2,4,8,16,32]` simulates a content-addressed block store over the decoded
+values at those average block sizes (KiB), with and without per-block zstd, and compares it with
+the store today ([implementation/15](../implementation/15-block-store.md)). The logic is
+`ekacached::store::survey` and `store::chunk`, tested in `tests/survey.rs`.
 
 ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 `scripts/gen-itf.sh` before the replay tests, or they pass with a "no traces" message.
