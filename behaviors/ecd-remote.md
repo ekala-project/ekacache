@@ -753,7 +753,9 @@ until the process exits, through the drain.
   the first `?`.
 - Every reply is `HTTP/1.1 <code> <reason>\r\n`, then `Content-Type: <type>\r\n`,
   `Content-Length: <n>\r\n`, `Connection: close\r\n`, any extra header, `\r\n` and the body;
-  then the connection is closed.
+  then the write side is shut down, input is read and discarded until the client closes (at
+  most 1 s and 64 KiB), and the connection is closed. Closing with unread input (a head over
+  8192 bytes, a body) would send a reset that can make the client lose the reply.
 
 | Path | Code and body | Content-Type |
 |---|---|---|
