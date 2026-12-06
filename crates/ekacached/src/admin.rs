@@ -22,6 +22,10 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_HEAD: usize = 8192;
 /// Admin connections open at once; more are closed at accept.
 pub const MAX_CONNS: usize = 16;
+/// The longest the input is drained after the reply.
+pub const LINGER: Duration = Duration::from_secs(1);
+/// The most input drained after the reply.
+pub const MAX_LINGER: usize = 64 * 1024;
 
 const TEXT: &str = "text/plain; charset=utf-8";
 const METRICS: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -179,6 +183,20 @@ async fn handle(mut tcp: TcpStream, src: &Sources) {
     let _ = tokio::time::timeout(HEAD_TIMEOUT, async {
         let _ = tcp.write_all(&reply).await;
         let _ = tcp.shutdown().await;
+    })
+    .await;
+    // a lingering close: unread input at close makes the kernel send a reset, and a peer that
+    // gets it before reading (macOS does) loses the reply; so drain until the peer closes,
+    // bounded in time and bytes
+    let _ = tokio::time::timeout(LINGER, async {
+        let mut buf = [0u8; 4096];
+        let mut left = MAX_LINGER;
+        while left > 0 {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => left = left.saturating_sub(n),
+            }
+        }
     })
     .await;
 }
