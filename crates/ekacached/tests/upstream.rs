@@ -632,7 +632,8 @@ fn pipelined_has_misses_go_up_together() {
     ca.put(b"o/1", b"1");
     ca.put(b"o/3", b"3");
     assert!(eventually(|| field(&ca.stats(), "up_puts") == 2));
-    let slow = slow_link(central.addr, Duration::from_millis(100));
+    // 200 ms each way: asked one by one, the four keys would take at least 1.6 s
+    let slow = slow_link(central.addr, Duration::from_millis(200));
     let b = local(upstream_cfg(
         &files,
         slow,
@@ -647,7 +648,7 @@ fn pipelined_has_misses_go_up_together() {
     let answers: Vec<String> = (0..5).map(|_| cb.line_str()).collect();
     assert_eq!(answers, ["1\n", "0\n", "1\n", "1\n", "0\n"]);
     assert!(
-        t.elapsed() < Duration::from_millis(600),
+        t.elapsed() < Duration::from_millis(1200),
         "{:?}",
         t.elapsed()
     );
