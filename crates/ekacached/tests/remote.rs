@@ -1138,7 +1138,8 @@ fn a_large_get_to_a_slow_reader_is_flushed_to_the_end() {
         ci.send(b"GET o/big\n");
         std::thread::sleep(Duration::from_millis(300));
         ci.s.sock
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            // the bug was a wait forever; a slow runner can take seconds over 24 MiB of TLS
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         assert_eq!(ci.line(), format!("OK {}\n", value.len()));
         assert!(ci.exact(value.len()) == value);
