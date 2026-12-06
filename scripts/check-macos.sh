@@ -9,6 +9,7 @@
 # - ring (rustls's crypto) has no pure build, so its C and assembly are compiled by an
 #   unwrapped clang, with ring's no-libc switch and stub `TargetConditionals.h` and
 #   `stdlib.h` in place of the Apple SDK's.
+#   `-nostdlibinc` keeps the host's /usr/include (glibc on a CI runner) out.
 #
 # This proves that every cfg(target_vendor = "apple") branch compiles and is lint-clean. It runs
 # nothing: the tests still need a Mac.
@@ -48,7 +49,7 @@ void *malloc(size_t);
 void free(void *);
 H
 for t in aarch64_apple_darwin x86_64_apple_darwin; do
-  export "CC_$t=$clang" "AR_$t=ar" "CFLAGS_$t=-isystem $stub -DRING_CORE_NOSTDLIBINC"
+  export "CC_$t=$clang" "AR_$t=ar" "CFLAGS_$t=-nostdlibinc -isystem $stub -DRING_CORE_NOSTDLIBINC"
 done
 
 for target in $targets; do
