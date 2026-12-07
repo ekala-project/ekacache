@@ -140,6 +140,11 @@ Not yet written: trace replay of `blocks.qnt`. It needs, in order:
    model-hash to BLAKE3 map.
 3. `crashWith(power, keep, keepRecs)`: truncate the active pack inside a span after
    `keepRecs` records, as `store_itf` truncates after records today.
+4. Real lengths in the model. `store.qnt` counts bytes (a 25-byte record header, a 64-byte
+   pack limit), so `store_itf` can compare offsets, sizes and rotations exactly; `blocks.qnt`
+   counts abstract units (a span header 1, a block record 2, a pack limit 9). The replay needs
+   an instance of the module with the real span header (16), block record (49 + `s`, with `s`
+   fixed by item 2's bodies) and recipe lengths, and a pack limit to match.
 
 The scenario tests in `tests/blocks.rs` cover each action today; the replay would add the
 interleavings.
