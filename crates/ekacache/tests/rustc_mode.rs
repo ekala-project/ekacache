@@ -140,12 +140,12 @@ fn uncached_outcomes() {
     let o = ws.wrap(&d.sock, &bin, &[("FAKE_STATUS", "5"), env[0]]);
     assert_eq!(o.status.code(), Some(5));
     assert_eq!(take_log(&ws.log), log1("linked", "foo"));
-    assert_eq!(lines(&d.take_log()), ["HELLO 1", "SLOT -", "DONE -"]);
+    assert_eq!(lines(&d.take_log()), ["HELLO 2", "SLOT -", "DONE -"]);
     // NIX_BUILD_TOP names the build; a parent's slot is reused
     ws.wrap(&d.sock, &bin, &[("NIX_BUILD_TOP", "/build")]);
     assert_eq!(
         lines(&d.take_log()),
-        ["HELLO 1", "SLOT /build", "DONE /build"]
+        ["HELLO 2", "SLOT /build", "DONE /build"]
     );
     ws.wrap(&d.sock, &bin, &[("EKACACHE_SLOT", "1")]);
     assert!(d.take_log().is_empty());
@@ -159,7 +159,7 @@ fn uncached_outcomes() {
     );
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(take_log(&ws.log), log1("uncacheable", "foo-abc"));
-    assert_eq!(lines(&d.take_log()), ["HELLO 1", "SLOT -", "DONE -"]);
+    assert_eq!(lines(&d.take_log()), ["HELLO 2", "SLOT -", "DONE -"]);
     // Q-RS-5: a comma-separated crate type that links
     let mut lc = ws.lib_args(&[]);
     lc[5] = OsString::from("lib,cdylib");
@@ -173,7 +173,7 @@ fn uncached_outcomes() {
     let o = ws.wrap(&d.sock, &nosrc, &[("FAKE_STATUS", "1")]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(take_log(&ws.log), log1("uncacheable-nosrc", "foo-abc"));
-    assert_eq!(lines(&d.take_log()), ["HELLO 1", "SLOT -", "DONE -"]);
+    assert_eq!(lines(&d.take_log()), ["HELLO 2", "SLOT -", "DONE -"]);
 
     // no daemon: rustc runs anyway
     let o = ws.wrap(
@@ -217,7 +217,7 @@ fn miss_store_hit() {
     assert_eq!(
         lines(&log),
         [
-            "HELLO 1".to_owned(),
+            "HELLO 2".to_owned(),
             format!("GET m/{k1}"),
             "SLOT -".to_owned(),
             format!("PUT m/{k1}"),
@@ -253,7 +253,7 @@ fn miss_store_hit() {
     assert_eq!(
         lines(&log),
         [
-            "HELLO 1".to_owned(),
+            "HELLO 2".to_owned(),
             format!("GET m/{k1}"),
             format!("GET o/{k2}"),
             format!("GET e/{k2}"),
@@ -304,7 +304,7 @@ fn miss_store_hit() {
     assert_eq!(
         log[..4],
         [
-            "HELLO 1".to_owned(),
+            "HELLO 2".to_owned(),
             format!("GET m/{k1}"),
             format!("GET o/{k2}"),
             format!("GET e/{k2}"),

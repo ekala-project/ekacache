@@ -2,17 +2,20 @@
 //!
 //! A port of `cache_client.cc` with the adopted changes:
 //!
-//! - **HELLO** (`§Version negotiation`): `HELLO 1` first; `OK <v>` with `v >= 1` → version 1; EOF
-//!   or a read error → reconnect once and speak version 0 without HELLO (a Go jigd hung up on the
-//!   unknown verb); anything else → the connect failed. The process does not remember a
-//!   version-0 result (`MAY`, item 5): every ec mode connects at most once.
-//! - **Q-CLIENT-1**: values are framed by `ekacache_core::frame` (LE header).
+//! - **HELLO** (`§Version negotiation`): `HELLO 2` first; `OK <v>` with `v >= 1` → version
+//!   `min(v, 2)`; EOF or a read error → reconnect once and speak version 0 without HELLO (a Go
+//!   jigd hung up on the unknown verb); anything else → the connect failed. The process does not
+//!   remember a version-0 result (`MAY`, item 5): every ec mode connects at most once.
+//! - **§Value encoding** (B2): version 2 sends values raw; a value over `kMaxObjectSize` is not
+//!   sent. Versions 0 and 1 frame them with `ekacache_core::frame` (LE header, Q-CLIENT-1), and
+//!   the ecd decodes.
 //! - **Q-CLIENT-2**: every PUT reply is read and must be exactly `OK`. Anything else, and any
 //!   failed send of a PUT, closes the connection; `put` and `put_many` report what was stored.
 //!
 //! Every failure is silent and returns the empty result (miss, `false`, empty vector), as legacy
 //! does. Kept as-is: no timeouts (Q-CLIENT-4), no `EINTR` retry (Q-CLIENT-6), the stream desync
-//! after a short body (Q-CLIENT-5), and no `RecvLine` length limit.
+//! after a short body on versions 0 and 1 (Q-CLIENT-5; version 2 closes instead), and no
+//! `RecvLine` length limit.
 
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -137,7 +140,7 @@ impl Client {
         self.fd.is_some()
     }
 
-    /// The negotiated protocol version: 1 after HELLO, 0 for a daemon without it.
+    /// The negotiated protocol version: `min(v, 2)` after HELLO, 0 for a daemon without it.
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
@@ -150,14 +153,14 @@ impl Client {
             return false;
         };
         self.attach(fd);
-        if !self.send_all(b"HELLO 1\n") {
+        if !self.send_all(b"HELLO 2\n") {
             return self.reconnect_v0(path);
         }
         match self.recv_line() {
             None => self.reconnect_v0(path),
             Some(line) => match line.strip_prefix(b"OK ").and_then(parse_uint) {
                 Some(v) if v >= 1 => {
-                    self.version = 1;
+                    self.version = u32::try_from(v.min(2)).unwrap_or(2);
                     true
                 }
                 _ => {
@@ -260,10 +263,24 @@ impl Client {
         Some(out)
     }
 
-    /// `RecvValue` (`cache_client.cc:143-155`).
+    /// `RecvValue` (`cache_client.cc:143-155`). On version 2 the value is raw, and a reply
+    /// that is neither `OK <len>` nor `MISS`, or a short body, closes the connection (B2 to
+    /// Q-CLIENT-5).
     fn recv_value(&mut self) -> Option<Vec<u8>> {
-        let line = self.recv_line()?;
-        let rest = line.strip_prefix(b"OK ")?;
+        let raw = self.version >= 2;
+        let Some(line) = self.recv_line() else {
+            if raw {
+                self.close();
+            }
+            return None;
+        };
+        let Some(rest) = line.strip_prefix(b"OK ") else {
+            // Q-CLIENT-5: below version 2 a stray line is left as it is
+            if raw && line != b"MISS" {
+                self.close();
+            }
+            return None;
+        };
         let len = match parse_uint(rest) {
             Some(len) if len <= MAX_OBJECT_SIZE => len,
             _ => {
@@ -271,8 +288,18 @@ impl Client {
                 return None;
             }
         };
-        let wire = self.recv_exactly(usize::try_from(len).ok()?)?;
-        frame::decode(&wire)
+        let Some(wire) = usize::try_from(len).ok().and_then(|n| self.recv_exactly(n)) else {
+            // Q-CLIENT-5: below version 2 the stream stays where the short read left it
+            if raw {
+                self.close();
+            }
+            return None;
+        };
+        if raw {
+            Some(wire)
+        } else {
+            frame::decode(&wire)
+        }
     }
 
     /// `Get(k)`: `GET k`.
@@ -315,11 +342,21 @@ impl Client {
         have
     }
 
-    /// Send one `PUT`. `None`: the value could not be framed and nothing was sent.
+    /// Send one `PUT`. `None`: nothing was sent, because the value could not be framed
+    /// (versions 0 and 1) or is over `kMaxObjectSize` (version 2, §Value encoding).
     fn send_put(&mut self, key: &[u8], value: &[u8]) -> Option<bool> {
-        let wire = frame::encode(value).ok()?;
+        let framed;
+        let wire = if self.version >= 2 {
+            if value.len() as u64 > MAX_OBJECT_SIZE {
+                return None;
+            }
+            value
+        } else {
+            framed = frame::encode(value).ok()?;
+            &framed[..]
+        };
         let header = line(&[b"PUT ", key, b" ", &itoa(wire.len() as u64)]);
-        Some(self.send_all(&header) && self.send_all(&wire))
+        Some(self.send_all(&header) && self.send_all(wire))
     }
 
     /// `Put(k, v)`, ADOPTED Q-CLIENT-2: `true` iff the reply is exactly `OK`. A failed send or
@@ -486,16 +523,57 @@ mod tests {
     }
 
     #[test]
-    fn hello_v1() {
+    fn hello_v2() {
+        for (reply, ver) in [(&b"OK 2\n"[..], 2), (b"OK 9\n", 2)] {
+            let (_d, p, h) = serve(1, move |_, r, w| {
+                assert_eq!(read_line(r), b"HELLO 2\n");
+                w.write_all(reply).unwrap();
+                // raw both ways
+                assert_eq!(read_line(r), b"PUT k 5\n");
+                let mut body = [0u8; 5];
+                r.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"hello");
+                w.write_all(b"OK\n").unwrap();
+                assert_eq!(read_line(r), b"GET k\n");
+                w.write_all(b"OK 5\nhello").unwrap();
+                assert_eq!(read_line(r), b"GET m\n");
+                w.write_all(b"MISS\n").unwrap();
+            });
+            let mut c = Client::connected_to(&p).unwrap();
+            assert_eq!(c.version(), ver);
+            assert!(c.put(b"k", b"hello"));
+            assert_eq!(c.get(b"k").as_deref(), Some(&b"hello"[..]));
+            assert_eq!(c.get(b"m"), None);
+            assert!(c.connected());
+            drop(c);
+            h.join().unwrap();
+        }
+    }
+
+    /// An ecd from before B2 answers `OK 1`: ec frames its values itself.
+    #[test]
+    fn hello_v1_frames_values() {
         let (_d, p, h) = serve(1, |_, r, w| {
-            assert_eq!(read_line(r), b"HELLO 1\n");
+            assert_eq!(read_line(r), b"HELLO 2\n");
             w.write_all(b"OK 1\n").unwrap();
+            let wire = value(b"hello");
+            assert_eq!(read_line(r), format!("PUT k {}\n", wire.len()).as_bytes());
+            let mut body = vec![0u8; wire.len()];
+            r.read_exact(&mut body).unwrap();
+            assert_eq!(frame::decode(&body).as_deref(), Some(&b"hello"[..]));
+            w.write_all(b"OK\n").unwrap();
             assert_eq!(read_line(r), b"GET k\n");
+            w.write_all(format!("OK {}\n", wire.len()).as_bytes())
+                .unwrap();
+            w.write_all(&wire).unwrap();
+            assert_eq!(read_line(r), b"GET m\n");
             w.write_all(b"MISS\n").unwrap();
         });
         let mut c = Client::connected_to(&p).unwrap();
         assert_eq!(c.version(), 1);
-        assert_eq!(c.get(b"k"), None);
+        assert!(c.put(b"k", b"hello"));
+        assert_eq!(c.get(b"k").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(c.get(b"m"), None);
         assert!(c.connected());
         drop(c);
         h.join().unwrap();
@@ -506,7 +584,7 @@ mod tests {
         let (_d, p, h) = serve(2, |i, r, w| {
             if i == 0 {
                 // a Go jigd: unknown verb, hang up
-                assert_eq!(read_line(r), b"HELLO 1\n");
+                assert_eq!(read_line(r), b"HELLO 2\n");
                 return;
             }
             let v = value(b"hello");
@@ -550,8 +628,12 @@ mod tests {
     }
 
     fn pair() -> (Client, UnixStream) {
+        pair_v(1)
+    }
+
+    fn pair_v(version: u32) -> (Client, UnixStream) {
         let (a, b) = UnixStream::pair().unwrap();
-        (Client::from_fd(OwnedFd::from(a), 1), b)
+        (Client::from_fd(OwnedFd::from(a), version), b)
     }
 
     #[test]
@@ -610,6 +692,45 @@ mod tests {
             .unwrap();
         s.write_all(&v).unwrap();
         assert_eq!(c.get(b"e").as_deref(), Some(&b"hello"[..]));
+    }
+
+    /// B2 to Q-CLIENT-5: on version 2 a GET reply that is neither `OK <len>` nor `MISS`, or a
+    /// short body, closes the connection.
+    #[test]
+    fn recv_value_rules_v2() {
+        let (mut c, mut s) = pair_v(2);
+        s.write_all(b"OK 1\nxMISS\nOK 0\n").unwrap();
+        let got = c.get_many(&[b"a", b"b", b"c"]);
+        assert_eq!(got, vec![Some(b"x".to_vec()), None, Some(Vec::new())]);
+        assert!(c.connected());
+        for bad in [&b"OK\n"[..], b"ERR\n", b"\n", b"OK 12x\n"] {
+            let (mut c, mut s) = pair_v(2);
+            s.write_all(bad).unwrap();
+            assert_eq!(c.get(b"d"), None, "{bad:?}");
+            assert!(!c.connected(), "{bad:?}");
+        }
+        // a short body
+        let (mut c, mut s) = pair_v(2);
+        s.write_all(b"OK 5\nabc").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(c.get(b"d"), None);
+        assert!(!c.connected());
+        // a longer value than kMaxObjectSize
+        let (mut c, mut s) = pair_v(2);
+        s.write_all(format!("OK {}\n", MAX_OBJECT_SIZE + 1).as_bytes())
+            .unwrap();
+        assert_eq!(c.get(b"d"), None);
+        assert!(!c.connected());
+    }
+
+    /// Below version 2 a short body leaves the connection open (Q-CLIENT-5 kept).
+    #[test]
+    fn short_body_v1_keeps_the_connection() {
+        let (mut c, mut s) = pair();
+        s.write_all(b"OK 5\nabc").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(c.get(b"d"), None);
+        assert!(c.connected());
     }
 
     #[test]

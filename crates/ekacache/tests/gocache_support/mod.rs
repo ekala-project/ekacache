@@ -2,7 +2,8 @@
 //! with given stdin.
 //!
 //! The fake ecd speaks the subset of `behaviors/ecd-protocol.md` the Go cache program uses:
-//! `HELLO 1` (→ `OK 1`), `GET`, `PUT` (values framed by `ekacache_core::frame`, stored decoded), and
+//! `HELLO` (→ `OK 1`: an ecd from before B2, so ec frames values), `GET`, `PUT` (values framed by
+//! `ekacache_core::frame`, stored decoded), and
 //! hangs up on anything else. Beyond a real ecd it can evict any key, refuse PUTs (hang up
 //! after reading one, as ecd does for a rejected value), and hold a connection before a
 //! request with a given prefix until released, which is how the Quint replay interleaves two

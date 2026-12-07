@@ -1,5 +1,5 @@
 //! The client against a real daemon (`implementation/05-ec-foundation.md §Tests`): the Rust
-//! ecd (`$EC_RUST_ECD`, HELLO negotiates version 1). Each test is skipped when the daemon binary
+//! ecd (`$EC_RUST_ECD`, HELLO negotiates version 2, raw values). Each test is skipped when the daemon binary
 //! is not given.
 #![allow(
     clippy::unwrap_used,
@@ -49,7 +49,33 @@ fn rust_ecd() {
         eprintln!("EC_RUST_ECD not set: skipped");
         return;
     };
-    round_trips(&d, 1);
+    round_trips(&d, 2);
+}
+
+/// Mixed versions (B2): a client without HELLO (version 0, like the C++ ec) frames its values,
+/// the daemon stores them raw and frames them again for it, and a version-2 client reads the
+/// same values raw.
+#[test]
+fn rust_ecd_mixed_versions() {
+    let Some(d) = daemon("EC_RUST_ECD") else {
+        eprintln!("EC_RUST_ECD not set: skipped");
+        return;
+    };
+    let sock = d.sock_bytes();
+    let stream = std::os::unix::net::UnixStream::connect(ekacache_core::bytes::os_path(sock))
+        .expect("connect");
+    let mut v0 = Client::from_fd(std::os::fd::OwnedFd::from(stream), 0);
+    let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    assert!(v0.put(b"m1", b"from v0"));
+    assert!(v0.put(b"m2", &big));
+    let mut v2 = Client::connected_to(sock).expect("connect");
+    assert_eq!(v2.version(), 2);
+    assert_eq!(v2.get(b"m1").as_deref(), Some(&b"from v0"[..]));
+    assert!(v2.get(b"m2") == Some(big.clone()));
+    assert!(v2.put(b"m3", b"from v2"));
+    assert_eq!(v0.get(b"m3").as_deref(), Some(&b"from v2"[..]));
+    assert!(v0.get(b"m2") == Some(big));
+    assert!(v0.connected() && v2.connected());
 }
 
 /// The HELLO cost (`§HELLO ... Benchmark it in P3`): connect + one GET, many times.
