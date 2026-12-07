@@ -14,7 +14,9 @@ name = "ecd"
 path = "src/main.rs"
 
 [dependencies]
-ekacache-core = { workspace = true, default-features = false }
+# framed values on the v0/v1 socket and the network (B2)
+ekacache-core = { workspace = true, features = ["frame"] }
+zstd.workspace = true
 tokio.workspace = true
 rustix.workspace = true
 libc.workspace = true
@@ -23,13 +25,10 @@ serde_json.workspace = true
 sha2.workspace = true
 rustls.workspace = true
 blake3.workspace = true
-zstd.workspace = true
 tokio-rustls.workspace = true
 webpki.workspace = true
 
 [dev-dependencies]
-# examples/dups.rs --decoded
-ekacache-core = { workspace = true, features = ["frame"] }
 ekacache-testkit.workspace = true
 tempfile.workspace = true
 proptest.workspace = true

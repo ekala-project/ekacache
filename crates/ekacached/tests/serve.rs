@@ -12,6 +12,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use common::{Client, End, InProc, eventually, put_req, show};
+use ekacache_core::frame;
 use ekacached::peer::Auth;
 
 fn path(srv: &InProc, name: &str) -> Vec<u8> {
@@ -135,14 +136,23 @@ fn transcript(srv: &InProc, req: &[u8]) -> (Vec<u8>, End) {
     c.rest()
 }
 
-/// Adopted HELLO: `OK min(n, 1)` as the first request; anything else about it hangs up.
+/// [`transcript`] on a connection without HELLO.
+fn transcript_v0(srv: &InProc, req: &[u8]) -> (Vec<u8>, End) {
+    let mut c = srv.connect_v0();
+    c.send(req);
+    c.half_close();
+    c.rest()
+}
+
+/// Adopted HELLO: `OK min(n, 2)` as the first request; anything else about it hangs up.
 #[test]
 fn hello() {
     let srv = InProc::start(2);
     for (req, want) in [
         (&b"HELLO 1\n"[..], &b"OK 1\n"[..]),
-        (b"HELLO 7\n", b"OK 1\n"),
-        (b"HELLO 2147483647\n", b"OK 1\n"),
+        (b"HELLO 2\n", b"OK 2\n"),
+        (b"HELLO 7\n", b"OK 2\n"),
+        (b"HELLO 2147483647\n", b"OK 2\n"),
         (b"HELLO +01\n", b"OK 1\n"),
         (b" HELLO\t1 \r\n", b"OK 1\n"),
         (b"HELLO 0\n", b""),
@@ -156,17 +166,93 @@ fn hello() {
         (b"HELLO 1\nHELLO 1\nSTATS\n", b"OK 1\n"),
         (b"HAS k\nHELLO 1\nHAS k\n", b"0\n"),
     ] {
-        let (got, end) = transcript(&srv, req);
+        let (got, end) = transcript_v0(&srv, req);
         assert_eq!(show(&got), show(want), "{}", show(req));
         assert_eq!(end, End::Eof, "{}", show(req));
     }
-    // version 1 is version 0 plus HELLO: the requests after it behave as without it, and HELLO
-    // touches no counter
-    let (got, _) = transcript(&srv, b"HELLO 1\nPUT k 1\nxGET k\nSTATS\n");
+    // version 2 carries raw values, and HELLO touches no counter
+    let (got, _) = transcript_v0(&srv, b"HELLO 2\nPUT k 1\nxGET k\nSTATS\n");
     assert_eq!(
         show(&got),
-        show(b"OK 1\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=27 live=1\n")
+        show(b"OK 2\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=27 live=1\n")
     );
+}
+
+/// B2 (§HELLO, §GET, §PUT): below version 2 a PUT body is a framed value that is decoded
+/// before it is stored, and a GET hit is framed; version 2 sees the same raw value.
+#[test]
+fn framed_values_below_version_2() {
+    let srv = InProc::start(1);
+    let raw = b"hello hello hello hello".to_vec();
+    let framed = frame::encode(&raw).unwrap();
+    for hello in [&b""[..], b"HELLO 1\n"] {
+        let mut c = srv.connect_v0();
+        c.send(hello);
+        if !hello.is_empty() {
+            assert_eq!(c.line(), b"OK 1\n");
+        }
+        c.put(b"k", &framed);
+        // stored raw: a v2 GET reads it back as it is
+        assert_eq!(srv.connect().get(b"k"), Some(raw.clone()));
+        // and a framed GET decodes to it
+        let got = c.get(b"k").unwrap();
+        assert_eq!(frame::decode(&got), Some(raw.clone()), "{}", show(hello));
+    }
+    // a raw PUT on v2 is read back framed on v0, and an empty value too
+    let mut v2 = srv.connect();
+    v2.put(b"r", b"raw bytes");
+    v2.put(b"e", b"");
+    assert_eq!(v2.get(b"r"), Some(b"raw bytes".to_vec()));
+    let mut v0 = srv.connect_v0();
+    assert_eq!(frame::decode(&v0.get(b"r").unwrap()).unwrap(), b"raw bytes");
+    assert_eq!(frame::decode(&v0.get(b"e").unwrap()).unwrap(), b"");
+    assert_eq!(v0.get(b"nope"), None);
+    // other valid framed values: no frames at all for the empty value, concatenated frames
+    v0.put(b"z", &[0, 0, 0, 0]);
+    let mut two = 6u32.to_le_bytes().to_vec();
+    two.extend(&frame::encode(b"abc").unwrap()[4..]);
+    two.extend(&frame::encode(b"def").unwrap()[4..]);
+    v0.put(b"two", &two);
+    assert_eq!(v2.get(b"z"), Some(Vec::new()));
+    assert_eq!(v2.get(b"two"), Some(b"abcdef".to_vec()));
+    // a value of 4 MiB and more is decoded to, and framed in, a spool
+    let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 253) as u8).collect();
+    v0.put(b"big", &frame::encode(&big).unwrap());
+    assert!(v2.get(b"big").unwrap() == big);
+    assert!(frame::decode(&v0.get(b"big").unwrap()).unwrap() == big);
+    assert!(srv.logs.lines().is_empty());
+}
+
+/// B2 §PUT step 5: a body that is not a framed value is `bad value`: logged, a hang-up, nothing
+/// stored, and `puts` counted (Q-PROTO-2).
+#[test]
+fn bad_framed_put_hangs_up() {
+    let srv = InProc::start(1);
+    let good = frame::encode(b"hello world").unwrap();
+    let mut long = good.clone();
+    long.push(0);
+    let mut short = good.clone();
+    short[0] += 1;
+    for (hello, body) in [
+        (&b""[..], &b"abc"[..]),
+        (b"", &good[..good.len() - 1]),
+        (b"HELLO 1\n", &long[..]),
+        (b"HELLO 1\n", &short[..]),
+        (b"", &[1, 0, 0, 0][..]),
+        (b"", &[0, 0, 0, 0x81][..]),
+    ] {
+        let mut req = hello.to_vec();
+        req.extend(put_req(b"k", body));
+        req.extend_from_slice(b"STATS\n");
+        let (got, end) = transcript_v0(&srv, &req);
+        let want: &[u8] = if hello.is_empty() { b"" } else { b"OK 1\n" };
+        assert_eq!(show(&got), show(want), "{}", show(body));
+        assert_eq!(end, End::Eof, "{}", show(body));
+    }
+    assert_eq!(srv.logs.strings(), vec!["put k: bad value"; 6]);
+    let mut c = srv.connect();
+    assert_eq!(c.get(b"k"), None);
+    assert!(c.stats().starts_with("gets=1 hits=0 puts=6 "));
 }
 
 /// Adopted Q-SLOT-1: a queued SLOT whose peer hangs up is dequeued; the token goes to the next
@@ -554,7 +640,7 @@ fn foreign_peer_is_refused() {
             nixbld: -1,
         },
     );
-    let mut c = srv.connect();
+    let mut c = srv.connect_v0();
     c.send(b"STATS\n");
     let (got, end) = c.rest();
     assert_eq!(show(&got), "");
@@ -610,7 +696,7 @@ fn connections_are_independent() {
     assert_eq!(a.line(), b"OK\n");
     let mut b = srv.connect();
     b.send(b"SLOT b\n");
-    let mut c = Client::connect(&srv.sock);
+    let mut c = Client::connect_raw(&srv.sock);
     c.put(b"k", b"v");
     assert_eq!(c.get(b"k"), Some(b"v".to_vec()));
     // b's SLOT is served on its own connection, so it may not have queued yet

@@ -60,6 +60,14 @@ impl Client {
         }
     }
 
+    /// `connect`, then `HELLO 2` and its `OK 2`: values are raw from here on.
+    pub fn connect_raw(sock: &Path) -> Client {
+        let mut c = Client::connect(sock);
+        c.send(b"HELLO 2\n");
+        assert_eq!(show(&c.line()), "OK 2\\n", "HELLO 2");
+        c
+    }
+
     pub fn stream(&self) -> &UnixStream {
         &self.s
     }
@@ -344,7 +352,13 @@ impl InProc {
         }
     }
 
+    /// A connection at protocol version 2 (raw values, `ecd-protocol.md` §HELLO).
     pub fn connect(&self) -> Client {
+        Client::connect_raw(&self.sock)
+    }
+
+    /// A connection without HELLO: version 0, framed values.
+    pub fn connect_v0(&self) -> Client {
         Client::connect(&self.sock)
     }
 
@@ -446,7 +460,13 @@ impl Daemon {
         d
     }
 
+    /// A connection at protocol version 2 (raw values, `ecd-protocol.md` §HELLO).
     pub fn connect(&self) -> Client {
+        Client::connect_raw(&self.sock)
+    }
+
+    /// A connection without HELLO: version 0, framed values.
+    pub fn connect_v0(&self) -> Client {
         Client::connect(&self.sock)
     }
 
