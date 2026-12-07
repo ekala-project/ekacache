@@ -419,7 +419,7 @@ impl Conn<'_> {
                     .write(format!("OK {}\n", f.len()).as_bytes())
                     .await?;
                 self.wr.flush().await?;
-                send_framed(self.wr.get_mut(), f).await?;
+                send_framed(self.wr.get_mut(), Arc::new(f)).await?;
                 return Ok(());
             }
             Some(Hit::Raw(val, buf, res)) => (val, buf, res),
@@ -663,12 +663,11 @@ impl Conn<'_> {
 /// Send a framed value in `CHUNK` pieces; spool reads run off the async workers.
 pub(crate) async fn send_framed<W: tokio::io::AsyncWrite + Unpin>(
     sock: &mut W,
-    f: Framed,
+    f: Arc<Framed>,
 ) -> io::Result<()> {
-    if let Framed::Mem(v) = &f {
+    if let Framed::Mem(v) = &*f {
         return sock.write_all(v).await;
     }
-    let f = Arc::new(f);
     let mut off = 0u64;
     let mut buf = vec![0u8; CHUNK];
     while off < f.len() {

@@ -961,7 +961,7 @@ impl Conn {
         let len = framed.len();
         self.wr.write(format!("OK {len}\n").as_bytes()).await?;
         self.flush().await?;
-        send_framed(self.wr.get_mut(), framed).await?;
+        send_framed(self.wr.get_mut(), Arc::new(framed)).await?;
         self.io_bytes += len as i64;
         Ok(())
     }
