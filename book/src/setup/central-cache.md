@@ -214,6 +214,14 @@ On each build host, give the local `ecd` an `upstream` section in its own
 The `upstream` section needs a local socket: in central-only mode it is a config error.
 Changing `upstream` needs a restart.
 
+Values cross the network as framed values (a 4-byte length and zstd data): the local `ecd`
+compresses each upload at zstd level 1 and decodes each fetched value before storing it, and
+the central server decodes each upload and frames each value it sends. Build hosts and central
+servers from before and after the block store therefore work together. A central server
+answers an upload that is not a valid framed value with `ERR badvalue` and logs
+`put <namespace>/<key>: bad value`; the build host drops that upload. A fetched value that
+does not decode is a miss, logged as `upstream fill <key>: bad value`.
+
 ### One host as both
 
 A build host can also be the team's central server. Give its config both a listener and an

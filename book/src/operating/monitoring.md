@@ -172,10 +172,11 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `pack 000012: skipped N torn records` | recovery after a crash: writes that were cut off |
 | `crc <key>: mismatch in pack 000012` | a stored value failed its checksum; it was dropped and served as a miss. Repeated lines point at a failing disk |
 | `put <key>: <error>` | a write failed, usually a full disk |
+| `put <key>: bad value` | a client on protocol version 0 or 1 sent a value that is not a valid framed value; it was disconnected and nothing was stored |
 | `upstream <addr>: unreachable (<error>); local only for <d>` | a central server failed repeatedly and is skipped for `<d>` |
 | `upstream <addr>: back` | the retry after that period worked |
 | `upstream <addr>: uploads denied` | the identity cannot write; uploads to that server stop |
-| `upstream fill <key>: <error>` | a value fetched upstream could not be stored locally |
+| `upstream fill <key>: <error>` | a value fetched upstream could not be stored locally; `bad value` means it was not a valid framed value |
 | `admin listening on http <addr>` | the admin endpoint is up |
 | `reload <path>: <n> identities` / `reload <path>: <problem>` | after SIGHUP: the new file is in use, or it was rejected and the old one kept |
 | `draining for up to <d>`, then `drained` or `drain timed out: …` | a [shutdown with a config](../setup/central-cache.md#shutting-down) |
