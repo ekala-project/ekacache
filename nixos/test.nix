@@ -44,7 +44,7 @@ let
       name = "ekacache-sandbox-probe";
       system = "${pkgs.stdenv.hostPlatform.system}";
       builder = "''${bash}/bin/bash";
-      args = [ "-c" "printf 'GET o/vmtest\\n' | ''${socat}/bin/socat -t5 - UNIX-CONNECT:/nix/var/nix/ekacache/socket > $out" ];
+      args = [ "-c" "printf 'HELLO 2\\nGET o/vmtest\\n' | ''${socat}/bin/socat -t5 - UNIX-CONNECT:/nix/var/nix/ekacache/socket > $out" ];
     }
   '';
 
@@ -125,8 +125,11 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     sock = "/nix/var/nix/ekacache/socket"
 
+    # protocol version 2 (ecd-protocol.md §HELLO): values are raw, as written here
     def ask(machine, request):
-        return machine.succeed(f"printf '{request}' | socat -t5 - UNIX-CONNECT:{sock}")
+        out = machine.succeed(f"printf 'HELLO 2\\n{request}' | socat -t5 - UNIX-CONNECT:{sock}")
+        assert out.startswith("OK 2\n"), out
+        return out[len("OK 2\n"):]
 
     def journal(machine):
         return machine.succeed("journalctl -u ekacache.service -o cat")
@@ -162,7 +165,7 @@ pkgs.testers.runNixOSTest {
         out = builder2.succeed(
             "nix-build --option sandbox true --option substituters ''' --no-out-link ${probe}"
         ).strip()
-        assert builder2.succeed(f"cat {out}") == "OK 5\nhello", "sandbox probe"
+        assert builder2.succeed(f"cat {out}") == "OK 2\nOK 5\nhello", "sandbox probe"
 
     with subtest("systemctl reload re-reads the config"):
         central.succeed("systemctl reload ekacache.service")
