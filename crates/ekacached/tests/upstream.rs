@@ -171,6 +171,58 @@ fn field(stats: &str, name: &str) -> i64 {
         .unwrap()
 }
 
+/// The value the central server holds for `key` in namespace `ci`.
+fn central_value(central: &Central, key: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut v = central.ctx.store.get(&["ci".to_owned()], key)?;
+    let mut out = Vec::new();
+    v.read_to_end(&mut out).unwrap();
+    Some(out)
+}
+
+/// A one-connection-at-a-time fake central server over TLS: `OK 1` to HELLO, `OK ci` to AUTH,
+/// and for each other request line the bytes `answer` gives (`None`: hang up). The request
+/// lines seen are sent to the returned channel, PUT bodies included as read by `answer`.
+fn fake_central(
+    files: &Files,
+    answer: impl Fn(&[u8], &mut dyn std::io::BufRead) -> Option<Vec<u8>> + Send + 'static,
+) -> SocketAddr {
+    use std::io::{BufRead, Write};
+    let cfg = net::tls::server_config(&ekacached::config::TlsFiles {
+        cert: files.path("cert.pem"),
+        key: files.path("key.pem"),
+        client_ca: None,
+    })
+    .unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for tcp in l.incoming() {
+            let Ok(tcp) = tcp else { return };
+            let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap();
+            let mut s = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
+            loop {
+                let mut line = Vec::new();
+                if s.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let reply = if line.starts_with(b"HELLO ") {
+                    Some(b"OK 1\n".to_vec())
+                } else if line.starts_with(b"AUTH ") {
+                    Some(b"OK ci\n".to_vec())
+                } else {
+                    answer(&line, &mut s)
+                };
+                let Some(reply) = reply else { break };
+                if s.get_mut().write_all(&reply).is_err() || s.get_mut().flush().is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    addr
+}
+
 fn logs(l: &LogCapture) -> Vec<String> {
     l.lines()
         .iter()
@@ -196,6 +248,12 @@ fn a_put_on_one_host_is_a_hit_on_another() {
     let up = a.ctx.upstream.as_ref().unwrap();
     assert!(eventually(|| up.pending() == 0));
     assert_eq!(field(&central.stats(), "keys"), 2);
+    // §Bodies (B2): the uploads were framed, and the server stored them decoded
+    assert_eq!(
+        central_value(&central, b"o/k").as_deref(),
+        Some(&b"value-from-a"[..])
+    );
+    assert!(central_value(&central, b"o/big").unwrap() == vec![9u8; 5 << 20]);
 
     let mut cb = b.connect();
     assert_eq!(cb.get(b"o/k").unwrap(), b"value-from-a");
@@ -231,6 +289,102 @@ fn a_put_on_one_host_is_a_hit_on_another() {
     assert_eq!(cb.line_str(), "1\n");
     assert_eq!(cb.line_str(), "0\n");
     assert_eq!(field(&cb.stats(), "keys"), 2);
+}
+
+/// §Local GET step 3 (B2): a fill is decoded before the local PUT; a body that does not decode
+/// is logged as `upstream fill <key>: bad value` and is `MISS`, and the server is not failed.
+#[test]
+fn fills_are_decoded() {
+    let files = Files::new();
+    let good = ekacache_core::frame::encode(b"filled").unwrap();
+    let addr = fake_central(&files, move |line, _| {
+        Some(match line {
+            b"GET o/good\n" => {
+                let mut r = format!("OK {}\n", good.len()).into_bytes();
+                r.extend_from_slice(&good);
+                r
+            }
+            b"GET o/raw\n" => b"OK 6\nfilled".to_vec(),
+            b"GET o/short\n" => b"OK 3\nabc".to_vec(),
+            _ => b"MISS\n".to_vec(),
+        })
+    });
+    let a = local(upstream_cfg(&files, addr, "ci.token", ""));
+    let mut c = a.connect();
+    assert_eq!(c.get(b"o/good").unwrap(), b"filled");
+    assert_eq!(c.get(b"o/raw"), None);
+    assert_eq!(c.get(b"o/short"), None);
+    assert_eq!(c.get(b"o/none"), None);
+    let s = c.stats();
+    assert_eq!(field(&s, "keys"), 1, "{s}");
+    assert_eq!(field(&s, "up_open"), 0, "{s}");
+    assert_eq!(
+        logs(&a.logs),
+        [
+            "upstream fill o/raw: bad value",
+            "upstream fill o/short: bad value"
+        ]
+    );
+    // stored decoded: a framed local GET frames it again
+    let mut v0 = a.connect_v0();
+    let wire = v0.get(b"o/good").unwrap();
+    assert_eq!(ekacache_core::frame::decode(&wire).unwrap(), b"filled");
+}
+
+/// §Write-behind (B2): an upload is the framed value, `<n>` its framed length; `ERR badvalue`
+/// drops the key like `ERR internal`, keeps the connection and is not a failure.
+#[test]
+fn uploads_are_framed_and_badvalue_drops_the_key() {
+    let files = Files::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, Vec<u8>)>();
+    let tx = std::sync::Mutex::new(tx);
+    let addr = fake_central(&files, move |line, r| {
+        let text = std::str::from_utf8(line).unwrap().trim_end();
+        let mut f = text.split(' ');
+        if f.next() != Some("PUT") {
+            return Some(b"ERR badreq\n".to_vec());
+        }
+        let key = f.next().unwrap().as_bytes().to_vec();
+        let n: usize = f.next().unwrap().parse().unwrap();
+        let mut body = vec![0u8; n];
+        r.read_exact(&mut body).unwrap();
+        let reply = if key == b"o/refused" {
+            b"ERR badvalue\n".to_vec()
+        } else {
+            b"OK\n".to_vec()
+        };
+        tx.lock().unwrap().send((key, body)).unwrap();
+        Some(reply)
+    });
+    let a = local(upstream_cfg(&files, addr, "ci.token", ""));
+    let mut c = a.connect();
+    let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 253) as u8).collect();
+    c.put(b"o/refused", b"no");
+    c.put(b"o/k", b"value");
+    c.put(b"o/big", &big);
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(rx.recv_timeout(PATIENCE).unwrap());
+    }
+    assert_eq!(got[0].0, b"o/refused");
+    assert_eq!(got[1].0, b"o/k");
+    assert_eq!(
+        ekacache_core::frame::decode(&got[1].1).as_deref(),
+        Some(&b"value"[..])
+    );
+    assert_eq!(got[2].0, b"o/big");
+    assert!(ekacache_core::frame::decode(&got[2].1).unwrap() == big);
+    // a spooled framed value carries its content size, like `ZSTD_compress`
+    let wire = &got[2].1;
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&wire[4..]).ok(),
+        Some(Some(big.len() as u64))
+    );
+    assert!(eventually(|| field(&c.stats(), "up_puts") == 2));
+    let s = c.stats();
+    assert_eq!(field(&s, "up_dropped"), 1, "{s}");
+    assert_eq!(field(&s, "up_open"), 0, "{s}");
+    assert!(logs(&a.logs).is_empty());
 }
 
 #[test]

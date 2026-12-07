@@ -259,9 +259,16 @@ impl CentralStore {
 
     /// The first namespace in `read` that holds `key`.
     pub fn get(&self, read: &[String], key: &[u8]) -> Option<ValueReader> {
+        self.find(read, key).map(|(_, v)| v)
+    }
+
+    /// [`CentralStore::get`] and the shard the value is in (whose tier 0 spools the framed
+    /// value, `ecd-remote.md` §Bodies).
+    pub fn find(&self, read: &[String], key: &[u8]) -> Option<(&Store, ValueReader)> {
         read.iter().find_map(|ns| {
             let k = stored_key(ns, key)?;
-            self.shard(&k).get(&k)
+            let shard = self.shard(&k);
+            shard.get(&k).map(|v| (shard, v))
         })
     }
 

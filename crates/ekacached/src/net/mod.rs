@@ -14,6 +14,10 @@
 //! reads them when it uses them. Per-identity counters and token buckets live in
 //! [`IdentState`], kept for the life of the process. The drain is a watch flag that every wait
 //! for a request line also waits on.
+//!
+//! Bodies are framed values on every version (§Bodies, B2): a PUT body is decoded before it is
+//! stored (`ERR badvalue` if it is not one) and a GET hit is framed before its header
+//! ([`crate::framing`]).
 
 pub mod proto;
 pub mod timed;
@@ -36,10 +40,11 @@ use tokio_rustls::server::TlsStream;
 use crate::backoff::{self, Backoff};
 use crate::central::{CentralStore, Purge, Rule, stored_key};
 use crate::config::{Identity, Limits};
+use crate::framing::{self, DecodeError};
 use crate::goerr::GoErr;
 use crate::log::Logger;
 use crate::server::bufio::{GoBufWriter, LineError, LineReader};
-use crate::server::{CHUNK, blocking, read_chunk};
+use crate::server::{CHUNK, blocking, send_framed};
 use crate::store::{Body, MAX_VALUE, SPOOL_MIN, is_crc_error};
 use proto::{Num, Req};
 use timed::{ReadTimeout, Timed};
@@ -931,20 +936,21 @@ impl Conn {
         let ctx = Arc::clone(&self.ctx);
         ctx.gets.fetch_add(1, Ordering::Relaxed);
         let (c, k) = (Arc::clone(&ctx), key.to_vec());
+        // §Bodies: the whole framed value is built before the header, so a bad record found
+        // while reading is a miss (ecd-store.md §Integrity); any other failure closes
         let found = blocking(move || {
-            c.store.get(&read, &k).and_then(|mut v| {
-                let mut buf = Vec::new();
-                let res = read_chunk(&mut v, &mut buf);
-                // ecd-store.md §Integrity: a bad record found before the header is a miss
-                if res.as_ref().is_err_and(is_crc_error) {
-                    return None;
-                }
-                Some((v, buf, res))
-            })
+            let Some((shard, v)) = c.store.find(&read, &k) else {
+                return Ok(None);
+            };
+            match framing::frame_value(v, || shard.create_spool()) {
+                Ok(f) => Ok(Some(f)),
+                Err(e) if is_crc_error(&e) => Ok(None),
+                Err(_) => Err(Close),
+            }
         })
         .await
-        .ok_or(Close)?;
-        let Some((mut val, mut buf, mut res)) = found else {
+        .ok_or(Close)??;
+        let Some(framed) = found else {
             self.wr.write(b"MISS\n").await?;
             return Ok(());
         };
@@ -952,31 +958,12 @@ impl Conn {
         if let Some(st) = &self.state {
             st.hits.fetch_add(1, Ordering::Relaxed);
         }
-        self.wr
-            .write(format!("OK {}\n", val.len()).as_bytes())
-            .await?;
+        let len = framed.len();
+        self.wr.write(format!("OK {len}\n").as_bytes()).await?;
         self.flush().await?;
-        let sock = self.wr.get_mut();
-        loop {
-            // the chunk that failed the check is not sent
-            if res.as_ref().is_err_and(is_crc_error) {
-                return Err(Close);
-            }
-            sock.write_all(&buf).await?;
-            self.io_bytes += buf.len() as i64;
-            if res.is_err() || (buf.is_empty() && val.remaining() > 0) {
-                return Err(Close);
-            }
-            if val.remaining() == 0 {
-                return Ok(());
-            }
-            (val, buf, res) = blocking(move || {
-                let res = read_chunk(&mut val, &mut buf);
-                (val, buf, res)
-            })
-            .await
-            .ok_or(Close)?;
-        }
+        send_framed(self.wr.get_mut(), framed).await?;
+        self.io_bytes += len as i64;
+        Ok(())
     }
 
     /// PUT, checked in the order of the table in §Requests.
@@ -1007,6 +994,28 @@ impl Conn {
             reservation = Some(r);
         }
         let body = self.read_body(&stored, size).await?;
+        // §Bodies: decode; a body that is not a framed value is `badvalue`, nothing stored
+        let (c, k) = (Arc::clone(&self.ctx), stored.clone());
+        let decoded =
+            blocking(move || framing::decode_body(body, size, || c.store.shard(&k).create_spool()))
+                .await
+                .ok_or(Close)?;
+        let (size, body) = match decoded {
+            Ok(d) => d,
+            Err(e) => {
+                drop(reservation);
+                let code = match e {
+                    DecodeError::BadValue => "badvalue",
+                    DecodeError::Io(_) => "internal",
+                };
+                let mut msg = b"put ".to_vec();
+                msg.extend_from_slice(&stored);
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(&e.into_goerr().text());
+                self.ctx.log.log(&msg);
+                return self.reply_err(code).await;
+            }
+        };
         let (c, k) = (Arc::clone(&self.ctx), stored.clone());
         // Q-REMOTE-2: a second PUT of the key in this namespace replaces the first
         let writer = self

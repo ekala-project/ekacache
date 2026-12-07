@@ -10,6 +10,10 @@
 //! Defaults: 64 clients, 10 s, 4096-byte values, 32 requests in flight per connection. Each
 //! client writes `depth` PUTs of distinct keys, then reads them back with `depth` pipelined
 //! GETs, and repeats. Linux only (the RSS comes from `/proc/<pid>/status`).
+//!
+//! Bodies are framed values (`behaviors/ecd-remote.md` §Bodies): each value is pseudo-random
+//! bytes, framed once with `ekacache_core::frame`, so the server decodes every PUT and frames
+//! every GET at close to `value-bytes` on the wire.
 
 // a benchmark harness: a panic is the failure report
 #![allow(
@@ -184,15 +188,25 @@ fn main() {
                     .unwrap();
                 assert_eq!(line(&mut r), "OK 1\n");
                 assert_eq!(line(&mut r), "OK load\n");
-                let value = vec![b'v'; vsize];
+                let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ c as u64;
+                let raw: Vec<u8> = (0..vsize)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect();
+                let value = ekacache_core::frame::encode(&raw).unwrap();
+                let wire = value.len();
                 let mut round = 0u64;
-                let mut body = vec![0u8; vsize];
+                let mut body = vec![0u8; wire];
                 while !stop.load(Ordering::Relaxed) {
                     let keys: Vec<String> =
                         (0..depth).map(|i| format!("o/{c}/{round}/{i}")).collect();
                     let mut req = Vec::with_capacity(depth * (vsize + 64));
                     for k in &keys {
-                        req.extend_from_slice(format!("PUT {k} {vsize}\n").as_bytes());
+                        req.extend_from_slice(format!("PUT {k} {wire}\n").as_bytes());
                         req.extend_from_slice(&value);
                     }
                     r.get_mut().s.write_all(&req).unwrap();
@@ -206,7 +220,12 @@ fn main() {
                     r.get_mut().s.write_all(&req).unwrap();
                     for _ in &keys {
                         let l = line(&mut r);
-                        assert_eq!(l, format!("OK {vsize}\n"));
+                        // the server's framing need not match ours byte for byte
+                        let n: usize = l
+                            .strip_prefix("OK ")
+                            .and_then(|n| n.trim_end().parse().ok())
+                            .unwrap_or_else(|| panic!("GET reply {l:?}"));
+                        body.resize(n, 0);
                         r.read_exact(&mut body).unwrap();
                     }
                     ops.fetch_add(2 * depth as u64, Ordering::Relaxed);
