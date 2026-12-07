@@ -666,6 +666,26 @@ mod tests {
         assert!(!c.connected());
     }
 
+    /// §Value encoding (B2): on version 2 a value over `kMaxObjectSize` is not sent; `Put`
+    /// returns false and keeps the connection, `PutMany` stops before it. The zeroed buffer is
+    /// mapped lazily and never read, so no 2 GiB is touched.
+    #[test]
+    fn v2_put_over_max_object_size_is_not_sent() {
+        let big = vec![0u8; usize::try_from(MAX_OBJECT_SIZE).unwrap() + 1];
+        let (mut c, mut s) = pair_v(2);
+        assert!(!c.put(b"big", &big));
+        assert!(c.connected());
+        s.write_all(b"OK\n").unwrap();
+        let items: [(&[u8], &[u8]); 2] = [(b"a", b"1"), (b"big", &big)];
+        assert_eq!(c.put_many(&items), 1);
+        assert!(c.connected());
+        drop(c);
+        // only the first item of the PutMany reached the socket, raw
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"PUT a 1\n1");
+    }
+
     #[test]
     fn recv_value_rules() {
         let (mut c, mut s) = pair();
