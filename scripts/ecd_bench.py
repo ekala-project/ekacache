@@ -17,6 +17,9 @@ class Conn:
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.s.connect(sock_path)
         self.buf = b""
+        # protocol version 2 (ecd-protocol.md §HELLO): values are raw
+        self.s.sendall(b"HELLO 2\n")
+        assert self.line() == b"OK 2"
 
     def line(self):
         while b"\n" not in self.buf:
