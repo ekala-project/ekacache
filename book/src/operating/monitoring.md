@@ -72,7 +72,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | Family | What |
 |---|---|
 | `ekacache_build_info`, `ekacache_start_time_seconds`, `ekacache_draining` | the process |
-| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums |
+| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums; blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`) |
 | `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
@@ -171,6 +171,8 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `pack 000012: truncating torn tail at N (was M)` | recovery after a crash |
 | `pack 000012: skipped N torn records` | recovery after a crash: writes that were cut off |
 | `crc <key>: mismatch in pack 000012` | a stored value failed its checksum; it was dropped and served as a miss. Repeated lines point at a failing disk |
+| `crc <key>: block <hash> mismatch in pack 000012` | a block of a stored value failed its checksum; the block was dropped and the value served as a miss |
+| `pack 000012: old format, removed` | at startup, once per pack written by an `ecd` from before the block store |
 | `put <key>: <error>` | a write failed, usually a full disk |
 | `put <key>: bad value` | a client on protocol version 0 or 1 sent a value that is not a valid framed value; it was disconnected and nothing was stored |
 | `upstream <addr>: unreachable (<error>); local only for <d>` | a central server failed repeatedly and is skipped for `<d>` |

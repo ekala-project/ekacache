@@ -15,6 +15,13 @@ pack.
 
 Limits: a single value can be at most 2 GiB, and a key at most 4096 bytes.
 
+Values of up to 2047 bytes are stored whole. A longer value is cut into blocks of 2 to 16 KiB
+at points chosen by its content, and the store keeps each distinct block once: a value that
+shares most of its bytes with one already stored (an object rebuilt after a small change, the
+same file under another key) costs only its new blocks and a short list of their hashes. Each
+block is compressed with zstd when that makes it shorter. A block is shared only within the
+main tier: a value that needs a block held only in the cold tier writes it again.
+
 **Keep the pack directories for `ecd` alone.** Don't put other files in them. Stray files
 whose names look like packs can confuse startup or stop eviction.
 
@@ -35,17 +42,23 @@ Eviction works on whole packs. After a restart, a key whose newest value was evi
 come back with an older value, if an older copy survives in a pack that was kept. That
 older value is still validated like any other entry.
 
+Evicting a pack also evicts the blocks in it. A value in another pack that needs one of them
+is then a miss, and its key is dropped the first time it is looked up; the
+`ekacache_store_dangling_total` metric counts these.
+
 ## Crashes and power loss
 
 - A sealed pack is synced to disk, along with its hint and the directory. Moves to the cold
   tier are synced too.
 - Individual writes to the active pack are **not** synced. After a power loss, the latest
   entries can be lost, and an older value of a key can come back.
-- Every record carries a checksum. At startup, `ecd` checks each pack that was still being
-  written, skips records whose write was cut off (`pack N: skipped M torn records`),
-  truncates a partial last record (`pack N: truncating torn tail …`) and seals it.
-- Every read checks the checksum as the value is sent. A value that fails is dropped from
-  the index and logged as `crc <key>: mismatch in pack N`; the client sees a miss.
+- Every record and block carries a checksum. At startup, `ecd` checks each pack that was
+  still being written, skips records whose write was cut off (`pack N: skipped M torn
+  records`), truncates a partial last record (`pack N: truncating torn tail …`) and seals it.
+  The complete blocks of a value whose write was cut off are kept for later values.
+- Every read checks the checksums as the value is sent. A value that fails is dropped from
+  the index and logged as `crc <key>: mismatch in pack N`; a block that fails is dropped and
+  logged as `crc <key>: block <hash> mismatch in pack N`. Either way the client sees a miss.
 
 None of this affects build correctness: every lookup is validated, and a lost entry is a
 miss.
@@ -72,8 +85,10 @@ Stop `ecd` first. `ecd` creates the directories again when it starts. There is n
 delete individual entries on a build host; a central server has
 [purges](../setup/central-cache.md#purging-entries).
 
-Packs written by an `ecd` built before 2026-12-01 use an older format that this `ecd` cannot
-read. Wipe the store as above when upgrading from such a build.
+Packs written by an `ecd` from before the block store use an older format. This `ecd`
+removes them when it starts, logging `pack N: old format, removed` for each, so the cache
+starts empty after the upgrade with no manual step. Packs from an `ecd` built before
+2026-12-01 are older still: wipe the store as above when upgrading from such a build.
 
 ## Restarts and counters
 

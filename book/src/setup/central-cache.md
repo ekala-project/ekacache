@@ -159,6 +159,11 @@ an equal share of the budget. The shard count is written to `store.dir/SHARDS` w
 is created and cannot change afterwards: to use a different count, start with an empty
 directory.
 
+Each shard keeps its own pool of blocks (see [The store on disk](../operating/store.md#layout)),
+shared by every namespace whose keys land in that shard; blocks are not shared across shards.
+Purging
+a key does not remove its blocks; they go when their pack is evicted.
+
 Each record names the identity that wrote it and carries a checksum, checked on every read.
 The network `STATS` line counts failed checks in `crc_errors`; see
 [Monitoring](../operating/monitoring.md#the-daemon-log) for the log line.

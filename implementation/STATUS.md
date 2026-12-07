@@ -10,6 +10,11 @@ external names moved to ekacache ([README.md §Legacy removal](README.md#legacy-
 The mixed-fleet rollout steps of 13 no longer apply. The rows below are the record of each
 phase as it was done; the difftests and legacy builds they cite no longer exist.
 
+**2026-12-06:** the content-addressed block store (B2 of
+[15-block-store.md](15-block-store.md)) is implemented: values over 2047 bytes are stored as
+recipes over shared, zstd-compressed blocks, the Unix socket speaks protocol version 2 with raw
+values, and network bodies are framed values. Stores from before it are removed at start.
+
 Each phase lists its exit criterion from [README.md §Phases](README.md#phases), and what met it
 or what is still missing.
 

@@ -2,8 +2,10 @@
 
 Status: design accepted 2026-12-04 (§Decisions, B-D5 to B-D8); the B2 normative text and
 B-D9 to B-D13 adopted 2026-12-05 ([behaviors/README.md](../behaviors/README.md), §Normative
-text). Phase B0 (measurement) is implemented, and B2's model is
-[`spec/blocks.qnt`](../spec/blocks.qnt); its vectors and code are next.
+text). Phase B0 (measurement) is implemented. B2 is implemented (2026-12-06): its model is
+[`spec/blocks.qnt`](../spec/blocks.qnt), its vectors
+[`tests/vectors/ecd-store.toml`](../tests/vectors/ecd-store.toml), and §Code below lists where
+it lives.
 
 ## Goal
 
@@ -115,7 +117,9 @@ weeks, and a central store. Those numbers decide B-D2 and the block size.
 | [`README.md`](../behaviors/README.md) | a row under §Proposed changes awaiting sign-off |
 
 The model is [`spec/blocks.qnt`](../spec/blocks.qnt), a module next to `store.qnt` so that
-`store_itf` keeps replaying the value-record model until the B2 code exists. Its `safety`
+`store_itf` keeps replaying the value-record model (its traces only ever write values of at
+most `inlineMax` bytes, so they drive the B2 code unchanged; there is no trace replay of
+`blocks.qnt` yet). Its `safety`
 invariant says that a GET serves a miss or exactly a value some PUT stored under the key
 (`indexSound`: the indexed recipe is that PUT's list of hashes; `blocksSound`: every block
 entry points at a written record of that hash), that a recipe dangles only after an eviction or
@@ -124,12 +128,28 @@ shared block, a block copied again from the cold tier, eviction leaving a recipe
 block reused at reserve and evicted before publish, a torn span, the torn tail and failed
 spans.
 
-Not yet written: the vectors (`tests/vectors/store.toml`), trace replay of `blocks.qnt`, and
-the book's storage pages.
+Not yet written: trace replay of `blocks.qnt`.
 
 What the draft keeps: the `STATS` line (`keys` counts keys, `live` includes block bytes), the
 key formats, whole-pack LRU without reference counts, adopted Q-STORE-16 (nothing but lookups
 and one header write under the lock), and `HAS` reading no value bytes.
+
+## Code (B2)
+
+| Where | What |
+|---|---|
+| `ekacached::store::spans` | `putBlocks`: cut, hash, probe, compress (a second spool for a spooled body), reserve, write, publish |
+| `ekacached::store::record` | the `EKV1`/`EKS1`/`EKB1`/`EKC1` layouts and `EKH2` hint entries; the vector test |
+| `ekacached::store::read` | GET of a recipe: the recipe check, block lookup, dangling recipes, the block reader and its checks; `contains` |
+| `ekacached::store::load` | old packs, `EKH2` hints with kinds, the span scan; `addBlock` |
+| `ekacached::store::demote` | eviction drops block entries |
+| `ekacached::framing`, `server`, `net`, `upstream`, `central` | protocol version 2, framed values on v0/v1 and on the network, `ERR badvalue` |
+| `ekacache::client` | `HELLO 2`, raw values |
+| `tests/blocks.rs` | round trips (memory and spooled bodies), shared blocks, compression, hints and the scan, torn spans and tails, lost and evicted blocks, recopy from the cold tier, bad blocks and recipes, old packs, old hints |
+| `tests/serve.rs`, `client_ecd.rs`, `remote.rs`, `upstream.rs` | the wire side: raw and framed values by version, mixed versions, bad values |
+
+`examples/dups.rs` (the survey) still reads the format from before B2, which is what there is
+to measure until B2 stores have filled.
 
 ## Phases
 
@@ -137,7 +157,7 @@ and one header write under the lock), and `HAS` reading no value bytes.
 |---|---|---|
 | B0 | `store::chunk`, `store::survey`, `dups --blocks` | done |
 | B1 | measure real local and central stores; confirm the 4 KiB size and per-shard pooling | waiting for data |
-| B2 | normative text (adopted 2026-12-05), `spec/blocks.qnt`, vectors; protocol version 2 and raw values in ec; store with spans, recipes and zstd-1 blocks, local and per shard; framed network bodies; tests | text adopted, model written; vectors and code next |
+| B2 | normative text (adopted 2026-12-05), `spec/blocks.qnt`, vectors; protocol version 2 and raw values in ec; store with spans, recipes and zstd-1 blocks, local and per shard; framed network bodies; tests | done 2026-12-06 (§Code) |
 | B3 | merged into B2 (B-D10) | — |
 | B4 | a server-wide block pool, if B1 shows per-shard dedup finds too little | not started |
 
