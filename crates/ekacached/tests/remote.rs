@@ -11,6 +11,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ekacache_core::frame;
 use ekacached::central::CentralStore;
 use ekacached::config::Config;
 use ekacached::log::{LogCapture, Logger};
@@ -261,15 +262,39 @@ impl Client {
         self.buf.is_empty() && !self.fill()
     }
 
+    /// PUT `val` framed (§Bodies) and the reply line.
     fn put(&mut self, key: &str, val: &[u8]) -> String {
-        let mut req = format!("PUT {key} {}\n", val.len()).into_bytes();
-        req.extend_from_slice(val);
+        self.put_body(key, &frame::encode(val).unwrap())
+    }
+
+    /// PUT exactly `body` and the reply line.
+    fn put_body(&mut self, key: &str, body: &[u8]) -> String {
+        let mut req = format!("PUT {key} {}\n", body.len()).into_bytes();
+        req.extend_from_slice(body);
         self.send(&req);
         self.line()
     }
 
+    /// GET and the value the framed reply decodes to.
     fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let wire = self.get_body(key)?;
+        Some(frame::decode(&wire).unwrap_or_else(|| panic!("GET {key}: not a framed value")))
+    }
+
+    /// GET and the bytes of the reply as they are.
+    fn get_body(&mut self, key: &str) -> Option<Vec<u8>> {
         self.send(format!("GET {key}\n").as_bytes());
+        self.reply_body()
+    }
+
+    /// One GET reply: the decoded value, or `None` for `MISS`.
+    fn reply_value(&mut self) -> Option<Vec<u8>> {
+        self.reply_body()
+            .map(|w| frame::decode(&w).unwrap_or_else(|| panic!("not a framed value")))
+    }
+
+    /// One GET reply as it is.
+    fn reply_body(&mut self) -> Option<Vec<u8>> {
         let l = self.line();
         if l == "MISS\n" {
             return None;
@@ -280,6 +305,23 @@ impl Client {
             .unwrap_or_else(|| panic!("{l:?}"));
         Some(self.exact(n))
     }
+}
+
+/// `n` bytes zstd cannot shrink, so a framed value is a little longer than the value.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn framed_len(v: &[u8]) -> usize {
+    frame::encode(v).unwrap().len()
 }
 
 const IDENTITIES: &str = r#""identities": [
@@ -406,18 +448,74 @@ fn request_errors() {
 fn large_values_are_spooled_and_pipelined() {
     let srv = Central::start(IDENTITIES);
     let mut c = srv.session(CI);
-    let big: Vec<u8> = (0u32..(5 << 20) + 3).map(|i| (i % 251) as u8).collect();
-    let mut req = format!("PUT big {}\n", big.len()).into_bytes();
-    req.extend_from_slice(&big);
-    req.extend_from_slice(b"PUT small 2\nhiGET small\nGET big\nGET nope\n");
+    let big = noise((5 << 20) + 3, 1);
+    let wire = frame::encode(&big).unwrap();
+    let mut req = format!("PUT big {}\n", wire.len()).into_bytes();
+    req.extend_from_slice(&wire);
+    let hi = frame::encode(b"hi").unwrap();
+    req.extend_from_slice(format!("PUT small {}\n", hi.len()).as_bytes());
+    req.extend_from_slice(&hi);
+    req.extend_from_slice(b"GET small\nGET big\nGET nope\n");
     c.send(&req);
     assert_eq!(c.line(), "OK\n");
     assert_eq!(c.line(), "OK\n");
-    assert_eq!(c.line(), "OK 2\n");
-    assert_eq!(c.exact(2), b"hi");
-    assert_eq!(c.line(), format!("OK {}\n", big.len()));
-    assert!(c.exact(big.len()) == big);
-    assert_eq!(c.line(), "MISS\n");
+    assert_eq!(c.reply_value().unwrap(), b"hi");
+    assert!(c.reply_value().unwrap() == big);
+    assert_eq!(c.reply_value(), None);
+    // stored decoded
+    assert!(read_all(&srv.ctx.store, "ci", b"big").unwrap() == big);
+}
+
+/// §Bodies (B2): a PUT body that is not a framed value is `ERR badvalue`, logged, nothing is
+/// stored and the connection stays open; a GET reply is framed.
+#[test]
+fn bodies_are_framed_values() {
+    let srv = Central::start(IDENTITIES);
+    let mut c = srv.session(CI);
+    let good = frame::encode(b"hello world").unwrap();
+    let mut long = good.clone();
+    long.push(0);
+    let mut wrong = good.clone();
+    wrong[0] += 1;
+    let mut huge = ((2u32 << 30) + 1).to_le_bytes().to_vec();
+    huge.extend_from_slice(&good[4..]);
+    for body in [
+        &b""[..],
+        b"abc",
+        &good[..good.len() - 1],
+        &long,
+        &wrong,
+        &huge,
+        &[1, 0, 0, 0],
+    ] {
+        assert_eq!(c.put_body("o/bad", body), "ERR badvalue\n", "{body:?}");
+    }
+    // a framed value of 4 MiB and more is spooled before it is decoded; a bad one too
+    let big = noise(5 << 20, 2);
+    let mut bad_big = frame::encode(&big).unwrap();
+    // one byte short (frames carry no checksum, so a changed byte would still decode)
+    bad_big.pop();
+    assert_eq!(c.put_body("o/bad", &bad_big), "ERR badvalue\n");
+    assert_eq!(c.get_body("o/bad"), None);
+    assert_eq!(srv.logs(), vec!["put ci/o/bad: bad value"; 8]);
+    // valid: the empty value with no frames, concatenated frames
+    assert_eq!(c.put_body("o/empty", &[0, 0, 0, 0]), "OK\n");
+    let mut two = 6u32.to_le_bytes().to_vec();
+    two.extend(&frame::encode(b"abc").unwrap()[4..]);
+    two.extend(&frame::encode(b"def").unwrap()[4..]);
+    assert_eq!(c.put_body("o/two", &two), "OK\n");
+    assert_eq!(c.get("o/empty").unwrap(), b"");
+    assert_eq!(c.get("o/two").unwrap(), b"abcdef");
+    assert_eq!(
+        read_all(&srv.ctx.store, "ci", b"o/two").as_deref(),
+        Some(&b"abcdef"[..])
+    );
+    // the GET reply is framed: a raw value written into the store comes back framed
+    put(&srv.ctx.store, b"ci/o/raw", b"raw bytes", "ci");
+    let wire = c.get_body("o/raw").unwrap();
+    assert_eq!(wire, frame::encode(b"raw bytes").unwrap());
+    let stats = String::from_utf8_lossy(&srv.ctx.stats_line()).into_owned();
+    assert!(stats.contains(" puts=2 "), "{stats}");
 }
 
 #[test]
@@ -501,10 +599,10 @@ fn put_memory_limit_answers_busy_and_keeps_the_connection() {
         r#"{IDENTITIES}, "limits": {{"max_put_memory": "1M"}}"#
     ));
     let mut c = srv.session(CI);
-    assert_eq!(c.put("o/big", &vec![7u8; 2 << 20]), "ERR busy\n");
+    assert_eq!(c.put("o/big", &noise(2 << 20, 1)), "ERR busy\n");
     assert_eq!(c.put("o/small", &[1u8; 1000]), "OK\n");
     // 4 MiB and more is spooled and does not count
-    assert_eq!(c.put("o/spooled", &vec![2u8; 4 << 20]), "OK\n");
+    assert_eq!(c.put("o/spooled", &noise(4 << 20, 2)), "OK\n");
     assert!(String::from_utf8_lossy(&srv.ctx.stats_line()).contains(" busy=1 "));
 }
 
@@ -857,7 +955,7 @@ fn rate_limit_throttles_then_answers_busy() {
     let f = ident_figures(&srv, "tight");
     assert_eq!(f.requests, [0, 2, 2]);
     assert_eq!(f.rate_busy, 2);
-    assert_eq!(f.received, 5);
+    assert_eq!(f.received, (framed_len(b"1") + framed_len(b"body")) as i64);
     let stats = String::from_utf8_lossy(&srv.ctx.stats_line()).into_owned();
     assert!(stats.contains(" busy=2 "), "{stats}");
 }
@@ -872,12 +970,12 @@ fn byte_rate_debt_delays_the_next_request() {
     );
     let mut s = srv.session(CI);
     // a full bucket of 1 MiB; 2 MiB leaves a debt of a second
-    let big = vec![7u8; 2 << 20];
+    let big = noise(2 << 20, 1);
     assert_eq!(s.put("o/big", &big), "OK\n");
     s.send(b"GET o/big\n");
     assert_eq!(s.line(), "ERR busy\n");
     let f = ident_figures(&srv, "ci");
-    assert_eq!(f.received, 2 << 20);
+    assert_eq!(f.received, framed_len(&big) as i64);
     assert_eq!(f.rate_busy, 1);
 }
 
@@ -911,8 +1009,14 @@ fn metrics_page_lists_central_families() {
         "ekacache_net_requests_total{identity=\"pr1\",verb=\"put\"} 1\n",
         "ekacache_net_hits_total{identity=\"ci\"} 1\n",
         "ekacache_net_hits_total{identity=\"pr1\"} 0\n",
-        "ekacache_net_received_bytes_total{identity=\"ci\"} 5\n",
-        "ekacache_net_sent_bytes_total{identity=\"ci\"} 5\n",
+        &format!(
+            "ekacache_net_received_bytes_total{{identity=\"ci\"}} {}\n",
+            framed_len(b"hello")
+        ),
+        &format!(
+            "ekacache_net_sent_bytes_total{{identity=\"ci\"}} {}\n",
+            framed_len(b"hello")
+        ),
         "ekacache_net_throttled_seconds_total{identity=\"ci\"} 0.000\n",
     ] {
         assert!(m.contains(want), "missing {want:?} in\n{m}");
@@ -1132,7 +1236,7 @@ fn reload_swaps_tls_files_and_limits() {
 fn a_large_get_to_a_slow_reader_is_flushed_to_the_end() {
     let srv = Central::start(IDENTITIES);
     let mut ci = srv.session(CI);
-    let value: Vec<u8> = (0..24u32 << 20).map(|i| (i % 251) as u8).collect();
+    let value = noise(24 << 20, 3);
     assert_eq!(ci.put("o/big", &value), "OK\n");
     for _ in 0..3 {
         ci.send(b"GET o/big\n");
@@ -1141,7 +1245,6 @@ fn a_large_get_to_a_slow_reader_is_flushed_to_the_end() {
             // the bug was a wait forever; a slow runner can take seconds over 24 MiB of TLS
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        assert_eq!(ci.line(), format!("OK {}\n", value.len()));
-        assert!(ci.exact(value.len()) == value);
+        assert!(ci.reply_value().unwrap() == value);
     }
 }

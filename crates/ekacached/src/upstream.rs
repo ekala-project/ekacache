@@ -4,6 +4,10 @@
 //! read-ahead batches pipelined per server, the write-behind queue and its uploader, and a
 //! breaker per server.
 //!
+//! Network bodies are framed values (§Bodies, B2): fills are decoded before the local PUT
+//! (§Local GET step 3) and uploads are framed at level 1 before their header (§Write-behind),
+//! with [`crate::framing`].
+//!
 //! Every upstream problem becomes a local miss or a dropped upload. Nothing here can fail a
 //! request on the Unix socket.
 
@@ -29,7 +33,7 @@ use crate::config::UpstreamCfg;
 use crate::log::Logger;
 use crate::net::timed::{ReadTimeout, Timed};
 use crate::net::tls::ALPN;
-use crate::server::{CHUNK, Ctx, blocking, read_chunk};
+use crate::server::{CHUNK, Ctx, blocking};
 use crate::store::{Body, MAX_VALUE, SPOOL_MIN, validate_put};
 
 /// The first breaker period, doubled at each reopening up to [`BREAKER_MAX`].
@@ -91,11 +95,12 @@ impl Conn {
 
 /// `"OK <n>"` with n a protocol number.
 /// §Breaker: an `ERR` that leaves the connection usable and is not a failure. `denied` is
-/// one too, but write-behind handles it first.
+/// one too, but write-behind handles it first. `badvalue` (B2, §Write-behind) is treated like
+/// `internal`.
 fn is_soft_err(line: &[u8]) -> bool {
     matches!(
         line,
-        b"ERR busy" | b"ERR denied" | b"ERR badkey" | b"ERR internal"
+        b"ERR busy" | b"ERR denied" | b"ERR badkey" | b"ERR internal" | b"ERR badvalue"
     )
 }
 
@@ -648,10 +653,17 @@ impl Upstream {
                 Err(f) => return self.failed(srv, &f),
             };
             self.hits.fetch_add(1, Ordering::Relaxed);
+            // §Local GET step 3: decode, then the local PUT; a body that does not decode is
+            // `upstream fill <key>: bad value` and a miss
             let (cx, k) = (Arc::clone(ctx), key.clone());
-            let res = blocking(move || cx.store.put(&k, n as i64, body))
-                .await
-                .unwrap_or_else(|| Err(crate::goerr::GoErr::msg("put panicked")));
+            let res = blocking(move || {
+                let (size, body) =
+                    crate::framing::decode_body(body, n as i64, || cx.store.create_spool())
+                        .map_err(crate::framing::DecodeError::into_goerr)?;
+                cx.store.put(&k, size, body)
+            })
+            .await
+            .unwrap_or_else(|| Err(crate::goerr::GoErr::msg("put panicked")));
             if let Err(e) = res {
                 let mut msg = b"upstream fill ".to_vec();
                 msg.extend_from_slice(&key);
@@ -915,42 +927,37 @@ impl Upstream {
         blocking(move || cx.store.get(&k)).await.flatten()
     }
 
-    /// `PUT <key> <n>`, the value from the local store, and the reply line. `Err(None)`: the
-    /// value is no longer in the local store (nothing was sent).
+    /// `PUT <key> <n>`, the value from the local store framed at level 1 (§Write-behind, B2;
+    /// `<n>` is the framed length), and the reply line. `Err(None)`: the value is no longer in
+    /// the local store, or its record is bad (nothing was sent).
     async fn send_put(
         &self,
         ctx: &Arc<Ctx>,
         mut c: Conn,
         key: &[u8],
     ) -> Result<(Conn, Vec<u8>), Option<Fail>> {
-        let Some(mut val) = self.local_value(ctx, key).await else {
-            return Err(None);
+        let (cx, k) = (Arc::clone(ctx), key.to_vec());
+        let framed = blocking(move || {
+            let v = cx.store.get(&k)?;
+            Some(crate::framing::frame_value(v, || cx.store.create_spool()))
+        })
+        .await
+        .ok_or_else(|| Some(Fail("read panicked".into())))?;
+        let framed = match framed {
+            None => return Err(None),
+            // ecd-store.md §Integrity: the reader logged it and dropped the entry
+            Some(Err(e)) if crate::store::is_crc_error(&e) => return Err(None),
+            Some(Err(e)) => return Err(Some(e.into())),
+            Some(Ok(f)) => f,
         };
         let mut head = b"PUT ".to_vec();
         head.extend_from_slice(key);
-        head.extend_from_slice(format!(" {}\n", val.len()).as_bytes());
+        head.extend_from_slice(format!(" {}\n", framed.len()).as_bytes());
         let w = c.s.get_mut();
         w.write_all(&head).await.map_err(|e| Some(e.into()))?;
-        let mut buf = Vec::new();
-        while val.remaining() > 0 {
-            let res;
-            (val, buf, res) = blocking(move || {
-                let res = read_chunk(&mut val, &mut buf);
-                (val, buf, res)
-            })
+        crate::server::send_framed(c.s.get_mut(), framed)
             .await
-            .ok_or_else(|| Some(Fail("read panicked".into())))?;
-            res.map_err(|e| Some(e.into()))?;
-            if buf.is_empty() {
-                return Err(Some(Fail(
-                    "local value shorter than its index entry".into(),
-                )));
-            }
-            c.s.get_mut()
-                .write_all(&buf)
-                .await
-                .map_err(|e| Some(e.into()))?;
-        }
+            .map_err(|e| Some(e.into()))?;
         c.s.get_mut().flush().await.map_err(|e| Some(e.into()))?;
         let line = tokio::time::timeout(self.deadline, c.line())
             .await
