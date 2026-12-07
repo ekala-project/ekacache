@@ -9,7 +9,9 @@
 # Needs hyperfine and python3. Reports numbers; there is no gate.
 set -eu
 [ $# -eq 3 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
-ec=$1 ecd=$2 cc=$3
+# absolute: ec is reached through a symlink, and the run moves to another directory
+abs() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+ec=$(abs "$1") ecd=$(abs "$2") cc=$(abs "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 pids=
