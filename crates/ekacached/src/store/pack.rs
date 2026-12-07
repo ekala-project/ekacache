@@ -1,5 +1,5 @@
-//! In-memory pack and index entry (`ecd-store.md` §In-memory state; reservations and seals:
-//! §Put, §Rotate; adopted Q-STORE-16).
+//! In-memory pack, index entry and block entry (`ecd-store.md` §In-memory state; reservations
+//! and seals: §Put, §Rotate; adopted Q-STORE-16; blocks: B2).
 
 use std::fs::File;
 use std::sync::Arc;
@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 /// Where a key's current value lives: `off` is the offset of the VALUE in the pack, not of
 /// the record. The first three are `u32` as in Go, with Go's wrapping arithmetic where it is
 /// built. `time` and `writer` (an index into the store's writer names) are the record's;
-/// `writer` 0 is the empty writer of the local store.
+/// `writer` 0 is the empty writer of the local store. `recipe` says the record is a recipe
+/// (`EKC1`, `len` is the recipe's length) rather than a value record (`EKV1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Loc {
     pub pack: u32,
@@ -16,6 +17,18 @@ pub struct Loc {
     pub len: u32,
     pub writer: u32,
     pub time: i64,
+    pub recipe: bool,
+}
+
+/// Where a block lives: `off` is the offset of its RECORD in the pack; `s` its stored length,
+/// `r` its raw length, `flags` bit 0 = zstd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Bloc {
+    pub pack: u32,
+    pub off: u32,
+    pub s: u32,
+    pub r: u32,
+    pub flags: u8,
 }
 
 /// One pack file the store knows about. Lives in `Inner::packs` and changes only under the
@@ -30,7 +43,8 @@ pub(crate) struct Pack {
     /// eviction (Go relies on the finalizer, `store.go:51-52`).
     pub file: Arc<File>,
     pub size: i64,
-    /// bytes of values the index still points at
+    /// bytes of values and recipes the index still points at, plus `s` of the block entries
+    /// that point into the pack
     pub live: i64,
     /// Unix ns of the last read served from this pack
     pub used: AtomicI64,

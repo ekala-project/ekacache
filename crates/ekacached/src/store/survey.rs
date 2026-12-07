@@ -1,8 +1,10 @@
 //! Offline survey of the duplicate values in a pack store, for the study of content addressing.
 //! Read-only and not part of the daemon: `examples/dups.rs` is its command line.
 //!
-//! It reads the formats of `ecd-store.md` §Pack file format and the central layout of
-//! `ecd-remote.md` §Central store layout. Every record of every pack is scanned, with the
+//! It reads the pack format from before B2 (records `EKR1`/`EKRD`, the layout of the value
+//! records of `ecd-store.md` §Pack file format) and the central layout of `ecd-remote.md`
+//! §Central store layout. B2 stores start empty, so this is what there is to survey; a pack of
+//! the B2 format is scanned no further than its first record. Every record of every pack is scanned, with the
 //! acceptance rules of §load for an unsealed pack: a record whose CRC does not match is skipped,
 //! and the scan of a pack stops at the first bytes that are not a plausible record. Of the
 //! records of one key the later one wins (pack id, then offset), as in `load`. The live values
@@ -22,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::chunk::{Params, blocks};
-use super::record::{MAGIC, MAGIC_DEAD, REC_HEADER, parse_record_header};
+use super::record::{MAGIC_OLD, REC_HEADER, parse_record_header};
 use super::{MAX_KEY, MAX_VALUE};
 use crate::crc32c::Crc;
 
@@ -66,7 +68,7 @@ pub fn scan_pack(path: &Path, mut f: impl FnMut(Record<'_>)) -> io::Result<PackS
         }
         let h = parse_record_header(&hdr);
         let end = off + h.rec_len();
-        if (h.magic != MAGIC && h.magic != MAGIC_DEAD)
+        if !MAGIC_OLD.contains(&h.magic)
             || h.klen == 0
             || h.klen as usize > MAX_KEY
             || i64::from(h.vlen) > MAX_VALUE
@@ -79,7 +81,7 @@ pub fn scan_pack(path: &Path, mut f: impl FnMut(Record<'_>)) -> io::Result<PackS
         if r.read_exact(&mut buf).is_err() {
             break;
         }
-        if h.magic == MAGIC_DEAD {
+        if h.magic == MAGIC_OLD[1] {
             out.dead += 1;
         } else if Crc::new().update(&hdr[8..]).update(&buf).finish() == h.crc {
             out.records += 1;

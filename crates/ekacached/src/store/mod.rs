@@ -7,7 +7,9 @@
 //! (adopted Q-STORE-6, Q-STORE-16). The central store adds purge filtering
 //! (`behaviors/ecd-remote.md` §Purges). Adopted changes implemented here: Q-STORE-1 (hints sorted
 //! by record offset), Q-STORE-2 (empty packs dropped at open and close), Q-STORE-5 (demoter
-//! kicked at open), Q-STORE-7 (fsync on seal and demotion).
+//! kicked at open), Q-STORE-7 (fsync on seal and demotion), and the block store (B2, adopted
+//! 2026-12-05): values longer than `INLINE_MAX` are recipes over content-addressed blocks,
+//! written in spans (§Cutting blocks, §Pack file format, §Put, §Get; `spec/blocks.qnt`).
 //!
 //! The store is synchronous (`std::fs`, `std::sync`); the server calls it from blocking-pool
 //! threads. Locking mirrors Go's `mu sync.RWMutex`: `get` takes the read lock, `put`, seal,
@@ -21,6 +23,7 @@ mod naming;
 mod pack;
 mod read;
 mod record;
+mod spans;
 pub mod survey;
 mod write;
 
@@ -34,10 +37,13 @@ use std::thread::JoinHandle;
 pub use clock::{Clock, SystemClock, TestClock};
 pub use demote::Prepared;
 pub use naming::scanf_pack_id;
-pub use pack::Loc;
+pub use pack::{Bloc, Loc};
 pub use read::ValueReader;
 pub use read::is_crc_error;
-pub use record::{HINT_HEADER, MAGIC, MAGIC_DEAD, REC_HEADER};
+pub use record::{
+    BLOCK_HEADER, HINT_BLOCK, HINT_HEADER, HINT_MAGIC, Hash, MAGIC, MAGIC_BLOCK, MAGIC_DEAD,
+    MAGIC_RECIPE, MAGIC_SPAN, MAGIC_SPAN_DEAD, REC_HEADER, SPAN_HEADER,
+};
 pub use write::{Body, Reservation, Written, validate_put};
 
 use crate::goerr::GoErr;
@@ -54,6 +60,11 @@ pub const TOUCH_EVERY_NS: i64 = 60_000_000_000;
 pub const MAX_KEY: usize = 4096;
 /// Largest value a PUT may carry (inclusive).
 pub const MAX_VALUE: i64 = 2 << 30;
+/// Values up to this length are one value record; longer ones a recipe over blocks (B2).
+pub const INLINE_MAX: i64 = 2047;
+/// Block lengths (`ecd-store.md` §Cutting blocks): `chunk::Params::with_average(4096)`.
+pub const BLOCK_MIN: usize = 2048;
+pub const BLOCK_MAX: usize = 16_384;
 
 /// A directory of packs with a byte budget (`<= 0` = unbounded).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +150,12 @@ pub struct StoreFigures {
     pub crc_errors: i64,
     /// (prefix, keys, live bytes)
     pub prefixes: Vec<(Vec<u8>, i64, i64)>,
+    /// block entries, their stored bytes (`s`) and raw bytes (`r`) (B2)
+    pub blocks: i64,
+    pub block_bytes: i64,
+    pub block_raw_bytes: i64,
+    /// GETs and HASes that found a recipe naming a block no longer stored
+    pub dangling: i64,
 }
 
 impl StoreFigures {
@@ -150,6 +167,10 @@ impl StoreFigures {
         self.stats.bytes += o.stats.bytes;
         self.stats.live += o.stats.live;
         self.crc_errors += o.crc_errors;
+        self.blocks += o.blocks;
+        self.block_bytes += o.block_bytes;
+        self.block_raw_bytes += o.block_raw_bytes;
+        self.dangling += o.dangling;
         sum_into(&mut self.tier_bytes, &o.tier_bytes);
         sum_into(&mut self.budgets, &o.budgets);
         for (p, k, l) in o.prefixes {
@@ -193,6 +214,11 @@ impl fmt::Display for Stats {
 #[derive(Debug, Default)]
 pub(crate) struct Inner {
     pub index: HashMap<Box<[u8]>, Loc>,
+    /// one copy of each block hash (B2)
+    pub blocks: HashMap<Hash, Bloc>,
+    /// Σ s and Σ r over `blocks`
+    pub block_bytes: i64,
+    pub block_raw_bytes: i64,
     /// A `BTreeMap` so that iteration is deterministic (Go's map order is random).
     pub packs: BTreeMap<u32, Pack>,
     /// `tiers[t].total`: the sizes of the packs in tier t, the active pack included
@@ -298,6 +324,29 @@ impl Inner {
         Some(old)
     }
 
+    /// Drop the entry of block `h`, taking its stored bytes out of its pack's `live`.
+    pub fn unindex_block(&mut self, h: &Hash) -> Option<Bloc> {
+        let old = self.blocks.remove(h)?;
+        if let Some(p) = self.packs.get_mut(&old.pack) {
+            p.live -= i64::from(old.s);
+        }
+        self.block_bytes -= i64::from(old.s);
+        self.block_raw_bytes -= i64::from(old.r);
+        Some(old)
+    }
+
+    /// Make `b` the entry of block `h` (replacing any), adding its stored bytes to its pack's
+    /// `live`.
+    pub fn block_insert(&mut self, h: &Hash, b: Bloc) {
+        self.unindex_block(h);
+        self.blocks.insert(*h, b);
+        if let Some(p) = self.packs.get_mut(&b.pack) {
+            p.live += i64::from(b.s);
+        }
+        self.block_bytes += i64::from(b.s);
+        self.block_raw_bytes += i64::from(b.r);
+    }
+
     /// Make `loc` the entry of `key` (replacing any), adding its bytes to its pack's `live`.
     pub fn index_insert(&mut self, key: &[u8], loc: Loc) {
         self.unindex(key);
@@ -326,6 +375,8 @@ pub(crate) struct Shared {
     pub filter: Option<Filter>,
     /// GETs that found a bad record
     pub crc_errors: std::sync::atomic::AtomicI64,
+    /// GETs and HASes that found a dangling recipe (B2)
+    pub dangling: std::sync::atomic::AtomicI64,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -358,6 +409,22 @@ impl Shared {
     /// `s.name(p, ext)` for a pack id in a tier.
     pub fn name(&self, tier: usize, id: u32, ext: &str) -> Vec<u8> {
         naming::pack_path(&self.tiers[tier].dir, id, ext)
+    }
+
+    /// `touch(p)` (`ecd-store.md` §Get, §Recency): mark the pack used now and, at most every
+    /// touchEvery (CAS, so that one of several concurrent readers does it), set its mtime;
+    /// errors ignored, atime unchanged.
+    pub fn touch(&self, p: &Pack) {
+        let now = self.now();
+        p.used.store(now, Ordering::SeqCst);
+        let last = p.touched.load(Ordering::SeqCst);
+        if now.wrapping_sub(last) > self.touch_every_ns
+            && p.touched
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let _ = crate::gofs::set_mtime(&p.path, now);
+        }
     }
 
     /// Is `key` purged? Always `false` without a filter.
@@ -397,6 +464,7 @@ pub enum DemoteStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub index: BTreeMap<Vec<u8>, Loc>,
+    pub blocks: BTreeMap<Hash, Bloc>,
     pub packs: BTreeMap<u32, PackSnapshot>,
     pub totals: Vec<i64>,
     pub active: u32,
@@ -436,6 +504,7 @@ impl Store {
             force_copy: cfg.force_copy,
             filter: cfg.filter,
             crc_errors: std::sync::atomic::AtomicI64::new(0),
+            dangling: std::sync::atomic::AtomicI64::new(0),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()
@@ -576,14 +645,31 @@ impl Store {
             .collect()
     }
 
+    /// GETs and HASes that found a dangling recipe since the store opened.
+    pub fn dangling(&self) -> i64 {
+        self.shared.dangling.load(Ordering::Relaxed)
+    }
+
     /// Everything `ecd-remote.md` §Metrics shows of a store.
     pub fn figures(&self) -> StoreFigures {
+        let (blocks, block_bytes, block_raw_bytes) = {
+            let inner = self.shared.read();
+            (
+                inner.blocks.len() as i64,
+                inner.block_bytes,
+                inner.block_raw_bytes,
+            )
+        };
         StoreFigures {
             stats: self.stats(),
             tier_bytes: self.tier_bytes(),
             budgets: self.tiers().iter().map(|t| t.budget).collect(),
             crc_errors: self.crc_errors(),
             prefixes: self.prefixes(),
+            blocks,
+            block_bytes,
+            block_raw_bytes,
+            dangling: self.dangling(),
         }
     }
 
@@ -669,6 +755,7 @@ impl Store {
         let inner = self.shared.read();
         Snapshot {
             index: inner.index.iter().map(|(k, l)| (k.to_vec(), *l)).collect(),
+            blocks: inner.blocks.iter().map(|(h, b)| (*h, *b)).collect(),
             packs: inner
                 .packs
                 .iter()

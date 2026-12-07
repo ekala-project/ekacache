@@ -118,7 +118,7 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
         return Ok(Begun::Evicted);
     };
     if from + 1 == s.tiers.len() {
-        // all under the lock: drop the index entries (a walk of the whole index, Q-STORE-12;
+        // all under the lock: drop the index and block entries (a walk of the whole index, Q-STORE-12;
         // older records of these keys are not re-indexed, Q-STORE-8), the files, the pack
         let mut inner = s.write();
         let live = inner.packs.get(&id).map_or(0, |p| p.live);
@@ -130,6 +130,16 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
             .collect();
         for k in &gone {
             inner.unindex(k);
+        }
+        // and the block entries (B2); recipes elsewhere that name them dangle (§Get)
+        let gone: Vec<super::record::Hash> = inner
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.pack == id)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in &gone {
+            inner.unindex_block(h);
         }
         let _ = gofs::remove(&s.name(from, id, "pack"));
         let _ = gofs::remove(&s.name(from, id, "hint"));

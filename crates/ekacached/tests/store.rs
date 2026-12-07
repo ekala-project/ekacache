@@ -47,7 +47,7 @@ fn read(s: &Store, key: &[u8]) -> Option<Vec<u8>> {
 /// A record with no writer, written at time 0, with its CRC.
 fn record(key: &[u8], val: &[u8]) -> Vec<u8> {
     let mut r = Vec::new();
-    r.extend_from_slice(b"EKR1\0\0\0\0");
+    r.extend_from_slice(b"EKV1\0\0\0\0");
     r.extend_from_slice(&(key.len() as u32).to_le_bytes());
     r.extend_from_slice(&(val.len() as u32).to_le_bytes());
     r.extend_from_slice(&0i64.to_le_bytes());
@@ -59,8 +59,9 @@ fn record(key: &[u8], val: &[u8]) -> Vec<u8> {
     r
 }
 
+/// A kind-1 (value record) hint entry with no writer, written at time 0.
 fn hint_entry(key: &[u8], vlen: u32, off: u64) -> Vec<u8> {
-    let mut r = Vec::new();
+    let mut r = vec![1u8];
     r.extend_from_slice(&off.to_le_bytes());
     r.extend_from_slice(&(key.len() as u32).to_le_bytes());
     r.extend_from_slice(&vlen.to_le_bytes());
@@ -70,11 +71,19 @@ fn hint_entry(key: &[u8], vlen: u32, off: u64) -> Vec<u8> {
     r
 }
 
-/// `(record offset, key, vlen)` of every entry of a hint file (entries with no writer).
+/// A hint file: `EKH2`, then the entries.
+fn hint_file(entries: &[Vec<u8>]) -> Vec<u8> {
+    [b"EKH2".to_vec(), entries.concat()].concat()
+}
+
+/// `(record offset, key, vlen)` of every entry of a hint file (value entries with no writer).
 fn parse_hint(b: &[u8]) -> Vec<(u64, Vec<u8>, u32)> {
+    assert_eq!(&b[..4], b"EKH2", "hint magic");
     let mut out = Vec::new();
-    let mut at = 0;
-    while at + HINT_HEADER <= b.len() {
+    let mut at = 4;
+    while at + 1 + HINT_HEADER <= b.len() {
+        assert_eq!(b[at], 1, "kind");
+        at += 1;
         let off = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let klen = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
         let vlen = u32::from_le_bytes(b[at + 12..at + 16].try_into().unwrap());
@@ -130,7 +139,7 @@ fn seal_writes_hint_sorted_by_offset() {
     );
     for (off, key, vlen) in &hint {
         let off = *off as usize;
-        assert_eq!(&pack[off..off + 4], b"EKR1");
+        assert_eq!(&pack[off..off + 4], b"EKV1");
         assert_eq!(&pack[off + 8..off + 12], &(key.len() as u32).to_le_bytes());
         assert_eq!(&pack[off + 12..off + 16], &vlen.to_le_bytes());
         assert_eq!(&pack[off + 25..off + 25 + key.len()], &key[..]);
@@ -159,9 +168,11 @@ fn loads_unsorted_hint() {
     }
     std::fs::write(p(dir.path(), "000001.pack"), &pack).unwrap();
     // newest record of each key, in a scrambled order
-    let mut hint = hint_entry(b"c", 0, offs[3]);
-    hint.extend_from_slice(&hint_entry(b"a", 5, offs[2]));
-    hint.extend_from_slice(&hint_entry(b"bb", 3, offs[1]));
+    let hint = hint_file(&[
+        hint_entry(b"c", 0, offs[3]),
+        hint_entry(b"a", 5, offs[2]),
+        hint_entry(b"bb", 3, offs[1]),
+    ]);
     std::fs::write(p(dir.path(), "000001.hint"), &hint).unwrap();
     let (cfg, _cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
@@ -185,8 +196,10 @@ fn short_hint_stops_silently() {
     let mut pack = record(b"x", b"1");
     pack.extend_from_slice(&record(b"y", b"2"));
     std::fs::write(p(dir.path(), "000003.pack"), &pack).unwrap();
-    let mut hint = hint_entry(b"x", 1, 0);
-    hint.extend_from_slice(&hint_entry(b"y", 1, 10)[..HINT_HEADER]);
+    let hint = hint_file(&[
+        hint_entry(b"x", 1, 0),
+        hint_entry(b"y", 1, 10)[..=HINT_HEADER].to_vec(),
+    ]);
     std::fs::write(p(dir.path(), "000003.hint"), &hint).unwrap();
     let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
@@ -259,9 +272,17 @@ fn duplicate_id_in_slower_tier_is_deleted() {
     let (hot, cold) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let pack = record(b"k", b"v");
     std::fs::write(p(hot.path(), "000004.pack"), &pack).unwrap();
-    std::fs::write(p(hot.path(), "000004.hint"), hint_entry(b"k", 1, 0)).unwrap();
+    std::fs::write(
+        p(hot.path(), "000004.hint"),
+        hint_file(&[hint_entry(b"k", 1, 0)]),
+    )
+    .unwrap();
     std::fs::write(p(cold.path(), "000004.pack"), &pack).unwrap();
-    std::fs::write(p(cold.path(), "000004.hint"), hint_entry(b"k", 1, 0)).unwrap();
+    std::fs::write(
+        p(cold.path(), "000004.hint"),
+        hint_file(&[hint_entry(b"k", 1, 0)]),
+    )
+    .unwrap();
     let (cfg, _cap) = config(vec![tier(hot.path(), 0), tier(cold.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
     assert!(names(cold.path()).is_empty());
@@ -305,7 +326,11 @@ fn loader_quirks() {
 fn stray_name_deletes_live_hint() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(p(dir.path(), "000005.pack"), record(b"k", b"v")).unwrap();
-    std::fs::write(p(dir.path(), "000005.hint"), hint_entry(b"k", 1, 0)).unwrap();
+    std::fs::write(
+        p(dir.path(), "000005.hint"),
+        hint_file(&[hint_entry(b"k", 1, 0)]),
+    )
+    .unwrap();
     std::fs::write(p(dir.path(), "5.pack"), b"junk").unwrap();
     let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
@@ -418,7 +443,7 @@ fn demotion_by_copy() {
         ["000001.hint", "000001.pack", "000002.hint", "000002.pack"]
     );
     let copied = std::fs::read(p(cold.path(), "000001.pack")).unwrap();
-    assert_eq!((copied.len(), &copied[..4]), (25 + 2 + 150, &b"EKR1"[..]));
+    assert_eq!((copied.len(), &copied[..4]), (25 + 2 + 150, &b"EKV1"[..]));
     assert_eq!(read(&s, b"k0").as_deref(), Some(&[0u8; 150][..]));
     let cold_dir = cold.path().display().to_string();
     assert_eq!(
@@ -622,8 +647,8 @@ fn a_failed_write_that_is_not_last_is_marked_dead() {
     );
     s.publish(b.write(Body::Mem(b"bbb".to_vec()))).unwrap();
     let pack = std::fs::read(p(dir.path(), "000001.pack")).unwrap();
-    assert_eq!(&pack[..4], b"EKRD");
-    assert_eq!(&pack[31..35], b"EKR1");
+    assert_eq!(&pack[..4], b"EKVD");
+    assert_eq!(&pack[31..35], b"EKV1");
     drop(s);
 
     // the scan steps over it without counting it as torn

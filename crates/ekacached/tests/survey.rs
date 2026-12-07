@@ -1,32 +1,34 @@
-//! The duplicate-value survey (`ekacached::store::survey`, `examples/dups.rs`) over stores the
-//! real store code wrote: live versus superseded records, duplicates by stored and decoded
-//! bytes, classes, namespaces across central shards and tiers, and a torn tail.
+//! The duplicate-value survey (`ekacached::store::survey`, `examples/dups.rs`) over stores of
+//! the format from before B2 (`EKR1` records, which the B2 store no longer writes, so the packs
+//! are written here): live versus superseded records, duplicates by stored and decoded bytes,
+//! classes, namespaces across central shards and tiers, and a torn tail.
 
 // helpers outside #[test] fns: a panic is the failure report
 #![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
 use std::path::Path;
 
+use ekacached::crc32c::crc32c;
 use ekacached::store::survey::{Decoder, Row, Survey};
-use ekacached::store::{Store, StoreConfig, Tier};
 
-fn store(dirs: &[&Path], pack_limit: i64) -> Store {
-    let tiers = dirs
-        .iter()
-        .map(|d| Tier {
-            dir: d.as_os_str().as_encoded_bytes().to_vec(),
-            budget: 0,
-        })
-        .collect();
-    let mut cfg = StoreConfig::new(tiers);
-    cfg.pack_limit = pack_limit;
-    cfg.logger = ekacached::log::Logger::capture().0;
-    Store::open(cfg).unwrap()
-}
-
-fn put(s: &Store, key: &[u8], v: &[u8], writer: &[u8]) {
-    let body = s.read_body(v.len() as i64, &mut &v[..]).unwrap();
-    s.put_as(key, v.len() as i64, body, writer).unwrap();
+/// Write pack `id` of the format from before B2 in `dir`: `(key, value, writer)` records at
+/// time 0, with their CRCs, and no hint.
+fn pack(dir: &Path, id: u32, recs: &[(&[u8], &[u8], &[u8])]) {
+    let mut out = Vec::new();
+    for (key, val, writer) in recs {
+        let at = out.len();
+        out.extend_from_slice(b"EKR1\0\0\0\0");
+        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        out.push(writer.len() as u8);
+        out.extend_from_slice(writer);
+        out.extend_from_slice(key);
+        out.extend_from_slice(val);
+        let crc = crc32c(&out[at + 8..]);
+        out[at + 4..at + 8].copy_from_slice(&crc.to_le_bytes());
+    }
+    std::fs::write(dir.join(format!("{id:06}.pack")), out).unwrap();
 }
 
 fn row<'a>(rows: &'a [Row], name: &str) -> &'a Row {
@@ -37,19 +39,26 @@ fn row<'a>(rows: &'a [Row], name: &str) -> &'a Row {
 fn local_store_duplicates_and_superseded_values() {
     let d = tempfile::tempdir().unwrap();
     let obj = vec![b'x'; 2000];
-    {
-        // a small pack limit, so the values spread over several packs
-        let s = store(&[d.path()], 4096);
-        put(&s, b"o/k2a", &obj, b"");
-        put(&s, b"o/k2b", &obj, b"");
-        put(&s, b"o/k2c", &obj, b"");
-        put(&s, b"e/k2a", b"", b"");
-        put(&s, b"e/k2b", b"", b"");
-        put(&s, b"m/k1", b"old manifest", b"");
-        put(&s, b"m/k1", b"new manifest", b"");
-        put(&s, b"mykey", b"verbatim", b"");
-        s.close().unwrap();
-    }
+    // the values spread over several packs; the newer manifest is in a later one
+    pack(d.path(), 1, &[(b"o/k2a", &obj, b""), (b"o/k2b", &obj, b"")]);
+    pack(
+        d.path(),
+        2,
+        &[
+            (b"o/k2c", &obj, b""),
+            (b"e/k2a", b"", b""),
+            (b"e/k2b", b"", b""),
+            (b"m/k1", b"old manifest", b""),
+        ],
+    );
+    pack(
+        d.path(),
+        3,
+        &[
+            (b"m/k1", b"new manifest", b""),
+            (b"mykey", b"verbatim", b""),
+        ],
+    );
     let mut sv = Survey::new(None);
     sv.add_dir(d.path()).unwrap();
     let r = sv.report(5);
@@ -79,13 +88,12 @@ fn local_store_duplicates_and_superseded_values() {
 #[test]
 fn decoded_bytes_find_differently_compressed_copies() {
     let d = tempfile::tempdir().unwrap();
-    {
-        let s = store(&[d.path()], 1 << 20);
-        // the same 5 bytes as two different "frames": a toy decoder strips a 1-byte tag
-        put(&s, b"o/a", b"1hello", b"");
-        put(&s, b"o/b", b"2hello", b"");
-        s.close().unwrap();
-    }
+    // the same 5 bytes as two different "frames": a toy decoder strips a 1-byte tag
+    pack(
+        d.path(),
+        1,
+        &[(b"o/a", b"1hello", b""), (b"o/b", b"2hello", b"")],
+    );
     let decoder: Decoder = Box::new(|v: &[u8]| Some(v[1..].to_vec()));
     let mut sv = Survey::new(Some(decoder));
     sv.add_dir(d.path()).unwrap();
@@ -109,12 +117,11 @@ fn central_shards_tiers_and_namespaces() {
         let (h, c) = (hot.path().join(shard), cold.path().join(shard));
         std::fs::create_dir_all(&h).unwrap();
         std::fs::create_dir_all(&c).unwrap();
-        let s = store(&[&h, &c], 1 << 20);
-        for k in keys {
-            let ns = k.split(|&b| b == b'/').next().unwrap();
-            put(&s, k, &obj, ns);
-        }
-        s.close().unwrap();
+        let recs: Vec<(&[u8], &[u8], &[u8])> = keys
+            .iter()
+            .map(|k| (*k, &obj[..], k.split(|&b| b == b'/').next().unwrap()))
+            .collect();
+        pack(&h, 1, &recs);
     }
     // move shard 0's pack to its cold tier: still the same store
     let h0 = hot.path().join("shard-000");
@@ -143,12 +150,11 @@ fn central_shards_tiers_and_namespaces() {
 #[test]
 fn a_torn_tail_and_a_bad_crc() {
     let d = tempfile::tempdir().unwrap();
-    {
-        let s = store(&[d.path()], 1 << 20);
-        put(&s, b"o/a", b"aaaa", b"");
-        put(&s, b"o/b", b"bbbb", b"");
-        s.close().unwrap();
-    }
+    pack(
+        d.path(),
+        1,
+        &[(b"o/a", b"aaaa", b""), (b"o/b", b"bbbb", b"")],
+    );
     let pack = std::fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -180,13 +186,15 @@ fn blocks_find_similar_values_that_whole_values_miss() {
         .collect();
     let mut b = a.clone();
     b.splice(30_000..30_000, *b"/build/other-path");
-    {
-        let st = store(&[d.path()], 1 << 20);
-        put(&st, b"o/one", &a, b"");
-        put(&st, b"o/two", &b, b"");
-        put(&st, b"m/k1", b"manifest", b"");
-        st.close().unwrap();
-    }
+    pack(
+        d.path(),
+        1,
+        &[
+            (b"o/one", &a, b""),
+            (b"o/two", &b, b""),
+            (b"m/k1", b"manifest", b""),
+        ],
+    );
     let mut sv = Survey::new(None);
     sv.add_dir(d.path()).unwrap();
     let half = |x: &[u8]| x.len() / 2;

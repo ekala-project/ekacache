@@ -1,0 +1,111 @@
+# L1 spec vectors of behaviors/ecd-store.md (implementation/12-testing.md §L1: spec vectors):
+# the records, spans and hint entries of the B2 pack format. The expected bytes were computed
+# outside the Rust code (a Python CRC32C, b3sum, the zstd CLI). Read by the unit tests of
+# crates/ekacached/src/store/record.rs.
+#
+# kinds:
+#   value   the value record of `key` = `value` (text) by `writer` at `time` is `record`.
+#   recipe  the recipe record of `key` by `writer` at `time`, of total length `total` and
+#           block hashes `hashes`, is `record`.
+#   block   the block record of the raw bytes `raw` (hex), stored with `flags`, is `record`;
+#           `hash` is BLAKE3-256 of `raw`. With flags 1, `record` holds a zstd frame a reader
+#           must decode to `raw` (writers may produce a different frame).
+#   span    the span header of a body of `len` bytes is `header`.
+#   hint    the hint entry (from its kind byte) of the record described is `entry`.
+
+doc = "behaviors/ecd-store.md"
+
+[[vector]]
+kind = "value"
+section = "Pack file format"
+key = "ci/o"
+value = "xyz"
+writer = "ci"
+time = 1
+record = "454b56316898507b0400000003000000010000000000000002636963692f6f78797a"
+source = "ecd-store.md §Pack file format, the central value record example"
+
+[[vector]]
+kind = "recipe"
+section = "Pack file format"
+key = "o/k"
+writer = ""
+time = 7
+total = 4096
+hashes = [
+  "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+  "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+]
+record = "454b4331d6b0f2d303000000480000000700000000000000006f2f6b00100000000000006437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d856437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+source = "derived: a local recipe naming one hash twice"
+
+[[vector]]
+kind = "recipe"
+section = "Pack file format"
+key = "ci/o/k"
+writer = "ci"
+time = 7
+total = 4096
+hashes = [
+  "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+  "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+]
+record = "454b4331ce508f740600000048000000070000000000000002636963692f6f2f6b00100000000000006437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d856437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+source = "derived: the same recipe in a central shard, writer ci"
+
+[[vector]]
+kind = "block"
+section = "Pack file format"
+raw = "616263"
+flags = 0
+hash = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+record = "454b4231087936f30300000003000000006437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85616263"
+source = "derived: a raw block of `abc` (BLAKE3 as in ecd-identities.toml)"
+
+[[vector]]
+kind = "block"
+section = "Pack file format"
+raw_repeat = "ab"
+raw_count = 1000
+flags = 1
+hash = "e9d2b80146fd3cd7561bb9b993229bb5ede1f2dbb40576d77d4427616b13ec72"
+record = "454b42317827449013000000d007000001e9d2b80146fd3cd7561bb9b993229bb5ede1f2dbb40576d77d4427616b13ec7228b52ffd60d0064d00001061620100cbf73b2c"
+source = "derived: `ab` x 1000 as the frame of `zstd -1 --no-check` (a reader vector)"
+
+[[vector]]
+kind = "span"
+section = "Pack file format"
+len = 100
+header = "454b53314c9e35ba6400000000000000"
+source = "derived"
+
+[[vector]]
+kind = "span"
+section = "Pack file format"
+len = 4294967296
+header = "454b533132186d510000000001000000"
+source = "derived: the longest body, 2^32"
+
+[[vector]]
+kind = "hint"
+section = "Hint file format"
+entry_kind = 2
+off = 0
+key = "o/k"
+writer = ""
+vlen = 72
+time = 7
+entry = "02000000000000000003000000480000000700000000000000006f2f6b"
+source = "derived: the entry of the first recipe vector at offset 0"
+
+[[vector]]
+kind = "hint"
+section = "Hint file format"
+entry_kind = 3
+off = 16
+s = 3
+r = 3
+flags = 0
+hash = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+entry = "0310000000000000000300000003000000006437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+source = "derived: the raw block vector, first in a span at offset 0"
