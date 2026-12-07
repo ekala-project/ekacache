@@ -543,8 +543,8 @@ fn pipelined_misses_cost_one_round_trip() {
     }
     assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
 
-    // 100 ms each way: a round trip is at least 200 ms
-    let slow = slow_link(central.addr, Duration::from_millis(100));
+    // 200 ms each way: a round trip is at least 400 ms
+    let slow = slow_link(central.addr, Duration::from_millis(200));
     let b = local(upstream_cfg(
         &files,
         slow,
@@ -567,8 +567,8 @@ fn pipelined_misses_cost_one_round_trip() {
         .chain([None, None])
         .collect();
     assert_eq!(got, want);
-    // six requests one at a time would be 1.2 s
-    assert!(took < Duration::from_millis(600), "{took:?}");
+    // six requests one at a time would be 2.4 s
+    assert!(took < Duration::from_millis(1200), "{took:?}");
     let s = cb.stats();
     // o/none and x/1 were asked once, in the batch, not again by their own GETs
     assert_eq!(
