@@ -9,7 +9,7 @@ build = "build.rs"
 
 [features]
 default = ["frame"]
-# value framing (zstd). ecd never decompresses values and can build without it.
+# value framing (zstd): ec, and ecd where a connection carries framed values (B2).
 frame = ["dep:zstd"]
 
 [dependencies]

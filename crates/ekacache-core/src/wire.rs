@@ -5,8 +5,9 @@
 pub const MAX_LINE: usize = 65_535;
 
 /// The highest protocol version this implementation speaks (`§HELLO`). Version 0 is the
-/// protocol without HELLO; version 1 adds HELLO and nothing else.
-pub const PROTOCOL_MAX: u32 = 1;
+/// protocol without HELLO; version 1 adds HELLO and nothing else; version 2 carries raw values
+/// where the earlier versions carry framed ones.
+pub const PROTOCOL_MAX: u32 = 2;
 
 /// `IDS <n>` accepts `0 ..= 1<<20`.
 pub const MAX_IDS: usize = 1 << 20;

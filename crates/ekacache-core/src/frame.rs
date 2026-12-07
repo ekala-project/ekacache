@@ -1,7 +1,8 @@
 //! Value framing (`behaviors/ec-cache-client.md §Value encoding`).
 //!
-//! Every value ec sends with `PUT` and receives with `GET` is a 4-byte raw length followed by
-//! zstd data. ecd stores the bytes opaquely and never calls into this module.
+//! A framed value is a 4-byte raw length followed by
+//! zstd data. ecd stores raw values and uses this module where a connection still carries framed
+//! ones (protocol versions 0 and 1, and the network protocol).
 //!
 //! ADOPTED Q-CLIENT-1: the length header is little-endian on every host (`u32::to_le_bytes`),
 //! byte-identical to the C++ client on all supported hosts.

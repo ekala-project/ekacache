@@ -11,7 +11,9 @@
 //! sorted build order; Go's map order is random, Q-SLOT-4).
 //!
 //! Adopted here: HELLO (only as the first request, H11) and Q-SLOT-1 (a queued SLOT whose peer
-//! hangs up is dequeued). With an upstream, GET and HAS misses read through and look ahead at
+//! hangs up is dequeued). Protocol version 2 (B2, §HELLO) carries raw values; on versions 0 and
+//! 1 a PUT body is decoded before it is stored and a GET hit is framed before its header
+//! (§GET, §PUT; [`crate::framing`]). With an upstream, GET and HAS misses read through and look ahead at
 //! the pipelined requests (`ecd-remote.md` §Local GET, §Local HAS, §Read-ahead). Store calls and IDS hashing run off the async workers ([`blocking`]).
 
 pub mod bufio;
@@ -29,6 +31,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::backoff::{self, Backoff};
+use crate::framing::{self, Framed};
 use crate::goerr::GoErr;
 use crate::identity::Identities;
 use crate::log::Logger;
@@ -186,6 +189,7 @@ pub async fn serve_conn(mut stream: UnixStream, ctx: Arc<Ctx>) {
         held: BTreeMap::new(),
         line: Vec::new(),
         ahead: Ahead::None,
+        ver: 0,
     };
     let Hangup = conn.run().await;
     for (build, n) in std::mem::take(&mut conn.held) {
@@ -218,6 +222,16 @@ struct Conn<'a> {
     held: BTreeMap<Vec<u8>, u64>,
     line: Vec<u8>,
     ahead: Ahead,
+    /// the protocol version: 0 until HELLO (§HELLO); below 2 values are framed on the wire
+    ver: u32,
+}
+
+/// A GET hit as [`Conn::lookup`] found it.
+enum Hit {
+    /// version 2: the reader, its first chunk, and how reading that chunk went
+    Raw(ValueReader, Vec<u8>, io::Result<()>),
+    /// versions 0 and 1: the whole framed value, built before the header
+    Framed(Framed),
 }
 
 /// Run `f`, which may block, without stalling other connections. `None` only if it panicked
@@ -284,6 +298,7 @@ impl Conn<'_> {
                     return Err(Hangup);
                 }
                 let ver = n.min(wire::PROTOCOL_MAX);
+                self.ver = ver;
                 self.wr.write(format!("OK {ver}\n").as_bytes()).await?;
             }
             Request::Get(key) => self.get(key).await?,
@@ -372,7 +387,8 @@ impl Conn<'_> {
             Ahead::Get(s) => s.remove(key),
             _ => false,
         };
-        let mut found = Self::lookup(ctx, key).await?;
+        let framed = self.ver < 2;
+        let mut found = Self::lookup(ctx, key, framed).await?;
         // ecd-remote.md §Local GET, §Read-ahead: a miss reads through, with the GETs pipelined
         // behind it, then the local store answers. A key read-ahead asked about is not asked
         // again.
@@ -390,11 +406,23 @@ impl Conn<'_> {
                     s.extend(sent);
                 }
             }
-            found = Self::lookup(ctx, key).await?;
+            found = Self::lookup(ctx, key, framed).await?;
         }
-        let Some((mut val, mut buf, mut res)) = found else {
-            self.wr.write(b"MISS\n").await?;
-            return Ok(());
+        let (mut val, mut buf, mut res) = match found {
+            None => {
+                self.wr.write(b"MISS\n").await?;
+                return Ok(());
+            }
+            Some(Hit::Framed(f)) => {
+                ctx.hits.fetch_add(1, Ordering::Relaxed);
+                self.wr
+                    .write(format!("OK {}\n", f.len()).as_bytes())
+                    .await?;
+                self.wr.flush().await?;
+                send_framed(self.wr.get_mut(), f).await?;
+                return Ok(());
+            }
+            Some(Hit::Raw(val, buf, res)) => (val, buf, res),
         };
         ctx.hits.fetch_add(1, Ordering::Relaxed);
         self.wr
@@ -450,36 +478,52 @@ impl Conn<'_> {
     }
 
     /// The lookup and the first chunk in one blocking call. A record that fails its check in
-    /// the first chunk is a miss (ecd-store.md §Integrity).
-    #[allow(clippy::type_complexity)]
-    async fn lookup(
-        ctx: &Arc<Ctx>,
-        key: &[u8],
-    ) -> Result<Option<(ValueReader, Vec<u8>, io::Result<()>)>, Hangup> {
+    /// the first chunk is a miss (ecd-store.md §Integrity). With `framed` (versions 0 and 1) the
+    /// whole value is read and framed instead (§GET, B2): a bad record anywhere in it is a miss,
+    /// and any other failure (a spool error, a pack shorter than its index) a hang-up.
+    async fn lookup(ctx: &Arc<Ctx>, key: &[u8], framed: bool) -> Result<Option<Hit>, Hangup> {
         let (c, k) = (Arc::clone(ctx), key.to_vec());
         blocking(move || {
-            c.store.get(&k).and_then(|mut v| {
-                let mut buf = Vec::new();
-                let res = read_chunk(&mut v, &mut buf);
-                if res.as_ref().is_err_and(is_crc_error) {
-                    return None;
-                }
-                Some((v, buf, res))
-            })
+            let Some(mut v) = c.store.get(&k) else {
+                return Ok(None);
+            };
+            if framed {
+                return match framing::frame_value(v, || c.store.create_spool()) {
+                    Ok(f) => Ok(Some(Hit::Framed(f))),
+                    Err(e) if is_crc_error(&e) => Ok(None),
+                    Err(_) => Err(Hangup),
+                };
+            }
+            let mut buf = Vec::new();
+            let res = read_chunk(&mut v, &mut buf);
+            if res.as_ref().is_err_and(is_crc_error) {
+                return Ok(None);
+            }
+            Ok(Some(Hit::Raw(v, buf, res)))
         })
         .await
-        .ok_or(Hangup)
+        .ok_or(Hangup)?
     }
 
     /// `Store.Put` from the connection: validate, read the body (memory below 4 MiB, else an
-    /// unlinked spool in tier 0), then append in a blocking call.
+    /// unlinked spool in tier 0), decode it below version 2 (§PUT step 5, `bad value`), then
+    /// append in a blocking call.
     async fn put(&mut self, key: &[u8], size: i64) -> Result<(), GoErr> {
         validate_put(key, size)?;
         let body = self.read_body(size).await?;
         let (c, k) = (Arc::clone(self.ctx), key.to_vec());
-        blocking(move || c.store.put(&k, size, body))
-            .await
-            .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
+        let framed = self.ver < 2;
+        blocking(move || {
+            let (size, body) = if framed {
+                framing::decode_body(body, size, || c.store.create_spool())
+                    .map_err(framing::DecodeError::into_goerr)?
+            } else {
+                (size, body)
+            };
+            c.store.put(&k, size, body)
+        })
+        .await
+        .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
     }
 
     /// The body as Go's `Put` reads it: `io.ReadFull` into memory below `SPOOL_MIN` (`EOF` if
@@ -614,6 +658,38 @@ impl Conn<'_> {
             }
         }
     }
+}
+
+/// Send a framed value in `CHUNK` pieces; spool reads run off the async workers.
+pub(crate) async fn send_framed<W: tokio::io::AsyncWrite + Unpin>(
+    sock: &mut W,
+    f: Framed,
+) -> io::Result<()> {
+    if let Framed::Mem(v) = &f {
+        return sock.write_all(v).await;
+    }
+    let f = Arc::new(f);
+    let mut off = 0u64;
+    let mut buf = vec![0u8; CHUNK];
+    while off < f.len() {
+        let res;
+        (buf, res) = {
+            let f = Arc::clone(&f);
+            blocking(move || {
+                let res = f.read_at(&mut buf, off);
+                (buf, res)
+            })
+            .await
+            .ok_or_else(|| io::Error::other("spool read panicked"))?
+        };
+        let n = res?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        sock.write_all(&buf[..n]).await?;
+        off += n as u64;
+    }
+    Ok(())
 }
 
 /// Fill `buf` with the next bytes of the value, up to `CHUNK`; empty at the end of the value or

@@ -10,6 +10,7 @@ pub mod central;
 pub mod config;
 pub mod crc32c;
 pub mod daemon;
+pub mod framing;
 pub mod goerr;
 #[cfg(target_os = "linux")]
 mod goerr_table;
