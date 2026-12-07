@@ -387,6 +387,74 @@ fn uploads_are_framed_and_badvalue_drops_the_key() {
     assert!(logs(&a.logs).is_empty());
 }
 
+/// §Write-behind (B2): a key whose local record is bad is dropped without touching the breaker.
+/// The first upload is held until the test releases it, then hung up (failure 1); meanwhile the next key's record is
+/// corrupted on disk, so the uploader finds it bad; the third upload is hung up too (failure 2),
+/// which opens the breaker only if the bad record did not reset the count.
+#[test]
+fn a_bad_local_record_drops_the_upload_without_touching_the_breaker() {
+    let files = Files::new();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let tx = std::sync::Mutex::new(tx);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let addr = fake_central(&files, move |line, r| {
+        let text = std::str::from_utf8(line).unwrap().trim_end();
+        let f: Vec<&str> = text.split(' ').collect();
+        let mut body = vec![0u8; f[2].parse().unwrap()];
+        r.read_exact(&mut body).unwrap();
+        tx.lock().unwrap().send(f[1].as_bytes().to_vec()).unwrap();
+        if f[1] == "o/held" {
+            let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+        }
+        None
+    });
+    let a = local(upstream_cfg(
+        &files,
+        addr,
+        "ci.token",
+        r#""deadline_ms": 5000, "breaker_failures": 2"#,
+    ));
+    let mut c = a.connect();
+    c.put(b"o/held", b"first");
+    assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), b"o/held");
+    // the uploader is waiting on o/held; o/bad and o/last queue behind it
+    c.put(b"o/bad", b"value");
+    let packs = a.root().join("packs");
+    let pack = std::fs::read_dir(&packs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+        .max()
+        .unwrap();
+    // o/bad is the last record: flip its value's last byte
+    let mut bytes = std::fs::read(&pack).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&pack, &bytes).unwrap();
+    c.put(b"o/last", b"third");
+    release.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), b"o/last");
+    assert!(
+        eventually(|| field(&c.stats(), "up_open") == 1),
+        "{}",
+        c.stats()
+    );
+    let s = c.stats();
+    // o/bad never reached the server; o/held and o/last were failures, o/bad a drop
+    assert_eq!(field(&s, "up_dropped"), 3, "{s}");
+    assert!(rx.try_recv().is_err());
+    let l = logs(&a.logs);
+    assert!(
+        l.iter()
+            .any(|x| x.starts_with("crc o/bad: mismatch in pack ")),
+        "{l:?}"
+    );
+    assert!(
+        !l.iter().any(|x| x.starts_with("upstream upload ")),
+        "{l:?}"
+    );
+}
+
 #[test]
 fn stats_line_is_unchanged_without_an_upstream() {
     let plain = InProc::start(2);
