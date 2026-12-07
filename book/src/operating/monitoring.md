@@ -34,7 +34,7 @@ follow:
 | `up_fails` | upstream requests that failed (connection, TLS, auth, deadline) |
 | `up_queued` | keys waiting for upload right now |
 | `up_puts` | uploads done |
-| `up_dropped` | uploads dropped: queue full, server skipped, denied, or the value gone |
+| `up_dropped` | uploads dropped: queue full, server skipped, denied, the value gone or unreadable |
 | `up_open` | servers being skipped right now after repeated failures |
 
 `hits / gets` is a rough hit rate, but every compile makes more than one lookup (manifest,
@@ -179,6 +179,7 @@ time. There is no verbosity setting. It logs startup, store maintenance and erro
 | `upstream <addr>: back` | the retry after that period worked |
 | `upstream <addr>: uploads denied` | the identity cannot write; uploads to that server stop |
 | `upstream fill <key>: <error>` | a value fetched upstream could not be stored locally; `bad value` means it was not a valid framed value |
+| `upstream upload <key>: <error>` | a value queued for upload could not be read from the local store, usually a disk error; the upload was dropped |
 | `admin listening on http <addr>` | the admin endpoint is up |
 | `reload <path>: <n> identities` / `reload <path>: <problem>` | after SIGHUP: the new file is in use, or it was rejected and the old one kept |
 | `draining for up to <d>`, then `drained` or `drain timed out: …` | a [shutdown with a config](../setup/central-cache.md#shutting-down) |
