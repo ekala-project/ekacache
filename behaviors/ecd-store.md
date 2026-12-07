@@ -168,7 +168,7 @@ Examples:
 - the central value record of `ci/o` = `xyz`, writer `ci`, time 1 ns is the 34 bytes
   `45 4B 56 31 68 98 50 7B 04 00 00 00 03 00 00 00 01 00 00 00 00 00 00 00 02 63 69 63 69 2F 6F 78 79 7A`
   (CRC `0x7B509868`; the CRC does not cover the magic, so it is the 2026-12-01 record's).
-- span, block and recipe vectors: `tests/vectors/store.toml` (written with the B2 code).
+- span, block, recipe and hint vectors: `tests/vectors/ecd-store.toml`.
 
 ## Hint file format
 
