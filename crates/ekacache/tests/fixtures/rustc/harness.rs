@@ -58,7 +58,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// An in-memory ecd: HELLO → `OK 1`, GET/HAS from memory, PUT stored, IDS answered with
+    /// An in-memory ecd from before B2: HELLO → `OK 1` (framed values), GET/HAS from memory, PUT stored, IDS answered with
     /// empty lines (no identity), SLOT and DONE → `OK`.
     pub fn fake() -> Self {
         Self::start(None)
