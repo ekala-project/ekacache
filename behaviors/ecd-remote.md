@@ -322,11 +322,16 @@ from either side of B2 work together.
 - **PUT.** After the body is read (check 5 above), the server decodes it. Fewer than 4 bytes, a
   raw length over `2<<30`, or frames that do not decode to exactly the raw length are
   `ERR badvalue\n`, with the log line `put <ns>/<key>: bad value`, and the connection stays
-  open; nothing is stored. Otherwise the decoded value is stored, so check 6 applies to it.
+  open; nothing is stored. An I/O error while decoding (writing the spool) is
+  `ERR internal\n`, logged as `put <ns>/<key>: <err>`, and the connection stays open.
+  Otherwise the decoded value is stored, so check 6 applies to it.
 - **GET.** The server reads the value from the shard (ecd-store.md §Get) and frames it, with
   `ZSTD_compress` level 1 or by sending the stored compressed blocks as frames, then writes
   `OK <len>\n` and the framed value. It builds the framed value before the header (in memory
   below 4 MiB, else in a spool file), so a bad record found while reading is always a `MISS`.
+  Any other failure while building it (an I/O error reading the pack or writing the spool)
+  closes the connection before the header, with nothing logged; `gets` was counted, `hits`
+  was not.
 - `HAS` is unchanged.
 
 ### Error codes
@@ -455,6 +460,7 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 | upstream breaker opens / closes | `upstream <addr>: unreachable (<error>); local only for <d>` / `upstream <addr>: back` |
 | upstream refuses uploads | `upstream <addr>: uploads denied` |
 | upstream value cannot be stored locally | `upstream fill <key>: <error>` |
+| (B2) a value to upload cannot be framed locally | `upstream upload <key>: <error>` |
 | accept error (every listener, Unix included) | `accept: <error>; retrying in <d>` (adopted Q-DAEMON-5) |
 | startup, the admin endpoint is listening | `admin listening on http <addr>` |
 | startup, the admin endpoint cannot bind (fatal, exit 1) | `listen tcp <addr>: bind: <errno text>` |
@@ -661,6 +667,12 @@ not merged.
   server's upload connection, `<n>` being its length. `ERR badvalue` drops the key like
   `ERR internal`. A key whose server's
   breaker is open is dropped and counted.
+- (B2.) The value is read and framed before a connection is taken. A key whose local record
+  fails its check (logged and dropped as in ecd-store.md §Integrity) is skipped and counted in
+  `up_dropped`, like a key no longer there. Any other error while framing (an I/O error
+  reading the pack or writing the spool) drops the key, counted in `up_dropped`, with the log
+  line `upstream upload <key>: <error>`. Neither touches the server's breaker: nothing was
+  sent.
 - Replies: `OK` counts in `up_puts`. `ERR denied` logs `upstream <addr>: uploads denied`
   and disables uploads to that server until the process restarts. `ERR busy`, `ERR badkey`
   and `ERR internal` drop the key and keep the connection, and are not failures. Anything
@@ -673,9 +685,10 @@ not merged.
 Each server has a breaker, closed at start.
 
 - A **failure** is: a connect, TLS, HELLO or AUTH failure; a deadline passing; an I/O
-  error; an unexpected reply; an `ERR` reply other than `busy`, `denied`, `badkey` and
-  `internal`. Any other reply resets the server's count of consecutive failures. On GET and
-  HAS, those four `ERR` replies are `MISS` and `0`, and the connection is kept.
+  error; an unexpected reply; an `ERR` reply other than `busy`, `denied`, `badkey`,
+  `internal` and (B2) `badvalue`. Any other reply resets the server's count of consecutive
+  failures; nothing else resets it. On GET and HAS, those five `ERR` replies are `MISS` and
+  `0`, and the connection is kept.
 - When the count reaches `breaker_failures`, the breaker **opens**: ecd logs
   `upstream <addr>: unreachable (<error>); local only for <d>` (`<error>` the last failure,
   informative; `<d>` printed as in §Accept errors) and asks nothing of that server for `<d>`.
