@@ -1,6 +1,8 @@
 //! Replay of `spec/ecd_protocol.qnt` ITF traces against the Rust ecd over its unix socket
 //! (`behaviors/ecd-protocol.md`; implementation/12 §L4). Each trace runs one in-process server
-//! (`common::InProc`, `LIMIT` = 1 slot) and one real connection per model connection.
+//! (`common::InProc`, `LIMIT` = 1 slot) and one real connection per model connection. The
+//! connections open with `HELLO 2`, so the model's opaque values are raw values on the wire (B2;
+//! the model does not cover the framed versions 0 and 1, which `tests/serve.rs` tests).
 //!
 //! Traces are generated locally and not committed (`/tests/itf/*/` is ignored). The model's own
 //! `step` ends a trace after about five steps (most requests it picks are malformed, and a

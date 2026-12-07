@@ -3,7 +3,8 @@
 # crates/ekacache-core/tests/spec_vectors.rs.
 #
 # kinds:
-#   frame  `value` wrapped for PUT/GET is `wire` (hex). Decoding `wire` must give `value`
+#   frame  `value` as a framed value is `wire` (hex): the PUT/GET bytes on protocol versions 0
+#          and 1 and on the network (version 2 sends `value` raw). Decoding `wire` must give `value`
 #          everywhere; encoding must give `wire` byte for byte only with libzstd
 #          `exact_with_zstd` (the doc requires a valid frame, not identical bytes).
 
