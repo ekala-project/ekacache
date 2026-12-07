@@ -1,5 +1,5 @@
-//! Startup: `OpenStore` and `load` (`ecd-store.md` §Startup: OpenStore and load, §Each start
-//! makes a new pack; quirks Q-STORE-2 (adopted), Q-STORE-4, Q-STORE-6 (adopted), Q-STORE-9,
+//! Startup: `OpenStore` and `load` (`ecd-store.md` §Startup: OpenStore and load, §Old packs,
+//! §Each start makes a new pack, §Hint file format; B2; quirks Q-STORE-2 (adopted), Q-STORE-4, Q-STORE-6 (adopted), Q-STORE-9,
 //! Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
 
 use std::fs::File;
@@ -7,11 +7,14 @@ use std::io::{BufReader, Read};
 use std::os::unix::fs::FileExt;
 
 use super::naming;
-use super::pack::{Loc, Pack};
+use super::pack::{Bloc, Loc, Pack};
 use super::record::{
-    HINT_HEADER, MAGIC, MAGIC_DEAD, REC_HEADER, parse_hint_header, parse_record_header,
+    BLOCK_HEADER, HINT_BLOCK, HINT_HEADER, HINT_MAGIC, Hash, Head, KIND_BLOCK, KIND_RECIPE,
+    KIND_VALUE, MAGIC, MAGIC_BLOCK, MAGIC_DEAD, MAGIC_OLD, MAGIC_RECIPE, MAGIC_SPAN,
+    MAGIC_SPAN_DEAD, REC_HEADER, SPAN_HEADER, parse_block_header, parse_hint_block,
+    parse_hint_header, parse_record_header, parse_span_header,
 };
-use super::{Inner, MAX_KEY, MAX_VALUE, Shared, write};
+use super::{BLOCK_MAX, INLINE_MAX, Inner, MAX_KEY, Shared, write};
 use crate::crc32c::Crc;
 use crate::goerr::GoErr;
 use crate::gofs;
@@ -78,18 +81,31 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
     write::rotate(s, &mut inner, last.wrapping_add(1))
 }
 
-/// `load(tier, id)`: register the pack, then index it from its hint if it has one, else by
-/// scanning its records (truncating a torn tail and sealing it).
+/// `load(tier, id)`: remove a pack of the old format; else register the pack, then index it
+/// from its hint if it has an `EKH2` one, else by scanning its records and spans (truncating a
+/// torn tail and sealing it).
 fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr> {
     let path = s.name(tier, id, "pack");
     // Q-STORE-14: sealed packs are opened read-write too
     let file = gofs::open_rdwr(&path)?;
     let (size, mtime) = gofs::stat(&file, &path)?;
+    // §Old packs (B2): a pack written before B2 goes, with its hint
+    let mut magic = [0u8; 4];
+    if size >= 4 && file.read_exact_at(&mut magic, 0).is_ok() && MAGIC_OLD.contains(&magic) {
+        s.log
+            .logf(format_args!("pack {id:06}: old format, removed"));
+        drop(file);
+        let _ = gofs::remove(&path);
+        let _ = gofs::remove(&s.name(tier, id, "hint"));
+        return Ok(());
+    }
     // recency survives restarts through the mtime
     inner
         .packs
         .insert(id, Pack::new(tier, path.clone(), file, size, mtime));
-    if let Ok(hint) = File::open(ekacache_core::bytes::os_path(&s.name(tier, id, "hint"))) {
+    if let Ok(mut hint) = File::open(ekacache_core::bytes::os_path(&s.name(tier, id, "hint")))
+        && read_bytes(&mut hint, 4).is_some_and(|m| m == HINT_MAGIC)
+    {
         load_hint(inner, id, size, hint);
         inner.totals[tier] += size;
         if let Some(p) = inner.packs.get_mut(&id) {
@@ -123,105 +139,253 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
     write::seal(s, inner, id)
 }
 
-/// The hint loop. A short read or an I/O error ends it silently (Q-STORE-15); an entry whose
-/// record would end past the pack's size at open is skipped.
+/// The hint loop, after the `EKH2` magic. A short read, an I/O error or an unknown kind ends it
+/// silently (Q-STORE-15); an entry whose record would end past the pack's size at open is
+/// skipped.
 fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
     let mut r = BufReader::with_capacity(1 << 20, hint);
     loop {
-        let mut hdr = [0u8; HINT_HEADER];
-        if r.read_exact(&mut hdr).is_err() {
+        let mut kind = [0u8; 1];
+        if r.read_exact(&mut kind).is_err() {
             break;
         }
-        let h = parse_hint_header(&hdr);
-        let Some(writer) = read_bytes(&mut r, u32::from(h.wlen)) else {
-            break;
-        };
-        let Some(key) = read_bytes(&mut r, h.klen) else {
-            break;
-        };
-        let head = REC_HEADER as u64 + u64::from(h.wlen) + u64::from(h.klen);
-        let end = h.off.saturating_add(head).saturating_add(u64::from(h.vlen));
-        if end > size as u64 {
-            continue;
+        match kind[0] {
+            KIND_VALUE | KIND_RECIPE => {
+                let mut hdr = [0u8; HINT_HEADER];
+                if r.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let h = parse_hint_header(&hdr);
+                let Some(writer) = read_bytes(&mut r, u32::from(h.wlen)) else {
+                    break;
+                };
+                let Some(key) = read_bytes(&mut r, h.klen) else {
+                    break;
+                };
+                let head = REC_HEADER as u64 + u64::from(h.wlen) + u64::from(h.klen);
+                let end = h.off.saturating_add(head).saturating_add(u64::from(h.vlen));
+                if end > size as u64 {
+                    continue;
+                }
+                let loc = Loc {
+                    pack: id,
+                    off: (h.off + head) as u32,
+                    len: h.vlen,
+                    writer: inner.intern(&writer),
+                    time: h.time,
+                    recipe: kind[0] == KIND_RECIPE,
+                };
+                add(inner, id, &key, loc);
+            }
+            KIND_BLOCK => {
+                let mut hdr = [0u8; HINT_BLOCK];
+                if r.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let (off, bs, br, flags, hash) = parse_hint_block(&hdr);
+                let end = off
+                    .saturating_add(BLOCK_HEADER as u64)
+                    .saturating_add(u64::from(bs));
+                if end > size as u64 {
+                    continue;
+                }
+                let b = Bloc {
+                    pack: id,
+                    off: off as u32,
+                    s: bs,
+                    r: br,
+                    flags,
+                };
+                add_block(inner, &hash, b);
+            }
+            _ => break,
         }
-        let loc = Loc {
-            pack: id,
-            off: (h.off + head) as u32,
-            len: h.vlen,
-            writer: inner.intern(&writer),
-            time: h.time,
-        };
-        add(inner, id, &key, loc);
     }
 }
 
 /// The scan of an unsealed pack (`ecd-store.md` §load): index the records whose CRC matches,
-/// step over dead and torn ones by their lengths, and stop at the first bytes that are not a
-/// plausible record. Returns where it stopped and how many records it skipped for their CRC.
+/// step over dead records and spans and torn records by their lengths, and stop at the first
+/// bytes that are not a plausible record or span. Returns where it stopped and how many
+/// records it skipped.
 fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
     let size = size as u64;
     let mut off: u64 = 0;
     let mut skipped = 0;
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let mut hdr = [0u8; REC_HEADER];
-        if size - off < REC_HEADER as u64 || file.read_exact_at(&mut hdr, off).is_err() {
+        let mut magic = [0u8; 4];
+        if size - off < SPAN_HEADER as u64 || file.read_exact_at(&mut magic, off).is_err() {
             break;
         }
-        let h = parse_record_header(&hdr);
-        let end = off + h.rec_len();
-        if (h.magic != MAGIC && h.magic != MAGIC_DEAD)
-            || h.klen == 0
-            || h.klen as usize > MAX_KEY
-            || i64::from(h.vlen) > MAX_VALUE
-            || end > size
-        {
-            break;
-        }
-        if h.magic == MAGIC_DEAD {
-            off = end;
-            continue;
-        }
-        let mut head = vec![0u8; usize::from(h.wlen) + h.klen as usize];
-        if file
-            .read_exact_at(&mut head, off + REC_HEADER as u64)
-            .is_err()
-        {
-            break;
-        }
-        let mut crc = Crc::new().update(&hdr[8..]).update(&head);
-        let mut at = off + h.head_len();
-        let mut io_ok = true;
-        while at < end {
-            let want = buf
-                .len()
-                .min(usize::try_from(end - at).unwrap_or(usize::MAX));
-            if file.read_exact_at(&mut buf[..want], at).is_err() {
-                io_ok = false;
+        let end = if magic == MAGIC || magic == MAGIC_DEAD {
+            let mut hdr = [0u8; REC_HEADER];
+            if size - off < REC_HEADER as u64 || file.read_exact_at(&mut hdr, off).is_err() {
                 break;
             }
-            crc = crc.update(&buf[..want]);
-            at += want as u64;
-        }
-        if !io_ok {
-            break;
-        }
-        if crc.finish() == h.crc {
-            let (writer, key) = head.split_at(usize::from(h.wlen));
-            let loc = Loc {
-                pack: id,
-                off: (off + h.head_len()) as u32,
-                len: h.vlen,
-                writer: inner.intern(writer),
-                time: h.time,
+            let h = parse_record_header(&hdr);
+            let end = off + h.rec_len();
+            if h.klen == 0
+                || h.klen as usize > MAX_KEY
+                || i64::from(h.vlen) > INLINE_MAX
+                || end > size
+            {
+                break;
+            }
+            if h.magic == MAGIC {
+                match read_record(file, off, &hdr, &h, &mut buf) {
+                    Scanned::Io => break,
+                    Scanned::Bad => skipped += 1,
+                    Scanned::Good(writer, key) => {
+                        let loc = Loc {
+                            pack: id,
+                            off: (off + h.head_len()) as u32,
+                            len: h.vlen,
+                            writer: inner.intern(&writer),
+                            time: h.time,
+                            recipe: false,
+                        };
+                        add(inner, id, &key, loc);
+                    }
+                }
+            }
+            end
+        } else if magic == MAGIC_SPAN || magic == MAGIC_SPAN_DEAD {
+            let mut hdr = [0u8; SPAN_HEADER];
+            if file.read_exact_at(&mut hdr, off).is_err() {
+                break;
+            }
+            let Some((_, len)) = parse_span_header(&hdr) else {
+                break;
             };
-            add(inner, id, key, loc);
+            if len > 1 << 32 {
+                break;
+            }
+            let end = off + SPAN_HEADER as u64 + len;
+            if end > size {
+                break;
+            }
+            if magic == MAGIC_SPAN {
+                skipped += scan_span(inner, id, file, off + SPAN_HEADER as u64, end, &mut buf);
+            }
+            end
         } else {
-            skipped += 1;
-        }
+            break;
+        };
         off = end;
     }
     (off as i64, skipped)
+}
+
+/// `scanSpan(o, end)`: index the block records and the recipe one PUT wrote, stopping at the
+/// first item that cannot be parsed. Returns how many it skipped.
+fn scan_span(inner: &mut Inner, id: u32, file: &File, mut o: u64, end: u64, buf: &mut [u8]) -> u64 {
+    let mut skipped = 0;
+    while o < end {
+        let mut magic = [0u8; 4];
+        if file.read_exact_at(&mut magic, o).is_err() {
+            return skipped + 1;
+        }
+        if magic == MAGIC_BLOCK && o + BLOCK_HEADER as u64 <= end {
+            let mut hdr = [0u8; BLOCK_HEADER];
+            if file.read_exact_at(&mut hdr, o).is_err() {
+                return skipped + 1;
+            }
+            let h = parse_block_header(&hdr);
+            let rec_end = o + BLOCK_HEADER as u64 + u64::from(h.s);
+            if !h.plausible(BLOCK_MAX as u32) || rec_end > end {
+                return skipped + 1;
+            }
+            let stored = &mut buf[..h.s as usize];
+            if file.read_exact_at(stored, o + BLOCK_HEADER as u64).is_err() {
+                return skipped + 1;
+            }
+            if Crc::new().update(&hdr[8..]).update(stored).finish() == h.crc {
+                let b = Bloc {
+                    pack: id,
+                    off: o as u32,
+                    s: h.s,
+                    r: h.r,
+                    flags: h.flags,
+                };
+                add_block(inner, &h.hash, b);
+            } else {
+                skipped += 1;
+            }
+            o = rec_end;
+        } else if magic == MAGIC_RECIPE && o + REC_HEADER as u64 <= end {
+            let mut hdr = [0u8; REC_HEADER];
+            if file.read_exact_at(&mut hdr, o).is_err() {
+                return skipped + 1;
+            }
+            let h = parse_record_header(&hdr);
+            if h.klen == 0
+                || h.klen as usize > MAX_KEY
+                || h.vlen < 40
+                || !(h.vlen - 8).is_multiple_of(32)
+                || o + h.rec_len() > end
+            {
+                return skipped + 1;
+            }
+            match read_record(file, o, &hdr, &h, buf) {
+                Scanned::Io => return skipped + 1,
+                Scanned::Bad => skipped += 1,
+                Scanned::Good(writer, key) => {
+                    let loc = Loc {
+                        pack: id,
+                        off: (o + h.head_len()) as u32,
+                        len: h.vlen,
+                        writer: inner.intern(&writer),
+                        time: h.time,
+                        recipe: true,
+                    };
+                    add(inner, id, &key, loc);
+                }
+            }
+            o += h.rec_len();
+        } else {
+            return skipped + 1;
+        }
+    }
+    skipped
+}
+
+/// What reading one record during the scan found.
+enum Scanned {
+    /// an I/O error: stop
+    Io,
+    /// its CRC does not match
+    Bad,
+    /// its writer and key
+    Good(Vec<u8>, Vec<u8>),
+}
+
+/// Read the value or recipe record at `off` whose header is `hdr`.
+fn read_record(file: &File, off: u64, hdr: &[u8; REC_HEADER], h: &Head, buf: &mut [u8]) -> Scanned {
+    let mut head = vec![0u8; usize::from(h.wlen) + h.klen as usize];
+    if file
+        .read_exact_at(&mut head, off + REC_HEADER as u64)
+        .is_err()
+    {
+        return Scanned::Io;
+    }
+    let mut crc = Crc::new().update(&hdr[8..]).update(&head);
+    let end = off + h.rec_len();
+    let mut at = off + h.head_len();
+    while at < end {
+        let want = buf
+            .len()
+            .min(usize::try_from(end - at).unwrap_or(usize::MAX));
+        if file.read_exact_at(&mut buf[..want], at).is_err() {
+            return Scanned::Io;
+        }
+        crc = crc.update(&buf[..want]);
+        at += want as u64;
+    }
+    if crc.finish() != h.crc {
+        return Scanned::Bad;
+    }
+    let key = head.split_off(usize::from(h.wlen));
+    Scanned::Good(head, key)
 }
 
 /// Read `n` bytes, or `None` on a short read. The buffer only grows with the bytes actually
@@ -232,6 +396,16 @@ fn read_bytes(r: &mut impl Read, n: u32) -> Option<Vec<u8>> {
         Ok(got) if got == n as usize => Some(b),
         _ => None,
     }
+}
+
+/// load()'s addBlock: likewise by (pack, offset); a replaced copy's `s` leaves its pack's `live`.
+fn add_block(inner: &mut Inner, h: &Hash, b: Bloc) {
+    if let Some(old) = inner.blocks.get(h)
+        && (old.pack, old.off) > (b.pack, b.off)
+    {
+        return;
+    }
+    inner.block_insert(h, b);
 }
 
 /// load()'s add: the later record wins (pack id, then offset) whatever the load order;

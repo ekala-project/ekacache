@@ -1,7 +1,9 @@
 //! Writing: `Put` as reserve, write and publish; `rotate`, `seal` (deferred while a pack has
 //! reservations), and the active pack at `Close` (`ecd-store.md` §Put, §Seal, §Rotate,
 //! §Close; adopted Q-STORE-1, Q-STORE-2, Q-STORE-7, Q-STORE-16; Q-STORE-11, Q-STORE-12 kept;
-//! `spec/store.qnt` actions `doReserve`, `doWrite`, `doPublish`, `doFail`).
+//! `spec/store.qnt` actions `doReserve`, `doWrite`, `doPublish`, `doFail`). This module writes
+//! value records (`putValue`) and holds the steps a span shares with them (`reserveRange`,
+//! `publish`'s failure path, `indexKey`); `spans` writes values longer than `INLINE_MAX` (B2).
 //!
 //! The pack's size moves at reserve time, so later reservations go after this one while its
 //! value is still being written. The record's head (magic, lengths, time, writer, key) is
@@ -14,8 +16,11 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use super::pack::{Loc, Pack};
-use super::record::{MAGIC_DEAD, REC_HEADER, push_hint_entry, record_head};
-use super::{Inner, MAX_KEY, MAX_VALUE, SPOOL_MIN, Shared};
+use super::record::{
+    HINT_MAGIC, KIND_RECIPE, KIND_VALUE, MAGIC, MAGIC_DEAD, REC_HEADER, push_hint_block,
+    push_hint_entry, record_head,
+};
+use super::{INLINE_MAX, Inner, MAX_KEY, MAX_VALUE, SPOOL_MIN, Shared, spans};
 use crate::crc32c::Crc;
 use crate::goerr::GoErr;
 use crate::gofs;
@@ -83,7 +88,7 @@ pub(crate) fn read_body(s: &Shared, size: i64, r: &mut impl Read) -> Result<Body
 /// through a fresh descriptor and its result is ignored: Linux reports a writeback error to
 /// every open file description, so the pack's own descriptor still sees it in `seal`, which
 /// then fails as before. Nothing here is visible on success or failure.
-fn presync_before_rotate(s: &Shared, rec_len: i64) {
+pub(crate) fn presync_before_rotate(s: &Shared, rec_len: i64) {
     let path = {
         let inner = s.read();
         if inner.closed {
@@ -132,8 +137,9 @@ pub(crate) fn rotate(s: &Shared, inner: &mut Inner, id: u32) -> Result<(), GoErr
     Ok(())
 }
 
-/// `seal(p)`: write the hint for a pack that will not grow any more. Adopted Q-STORE-1: the
-/// entries are sorted by record offset. Adopted Q-STORE-7: fsync the pack, write
+/// `seal(p)`: write the hint for a pack that will not grow any more: `EKH2`, then an entry for
+/// each index entry and each block entry in the pack. Adopted Q-STORE-1: the entries are
+/// sorted by record offset. Adopted Q-STORE-7: fsync the pack, write
 /// `%06d.hint.tmp`, flush, fsync it, close, rename it to `%06d.hint`, fsync the directory.
 /// Q-STORE-12 kept: the entries come from a walk of the whole index under the write lock.
 pub(crate) fn seal(s: &Shared, inner: &mut Inner, id: u32) -> Result<(), GoErr> {
@@ -144,33 +150,53 @@ pub(crate) fn seal(s: &Shared, inner: &mut Inner, id: u32) -> Result<(), GoErr> 
     Ok(())
 }
 
+/// One entry of a hint, before it is encoded.
+enum Entry<'a> {
+    Key(&'a [u8], &'a Loc),
+    Block(&'a super::Hash, &'a super::Bloc),
+}
+
 fn write_hint(s: &Shared, inner: &Inner, id: u32) -> Result<(), GoErr> {
-    let Some(p) = inner.packs.get(&id) else {
+    let Some(pack) = inner.packs.get(&id) else {
         return Ok(());
     };
-    let tier = p.tier;
-    gofs::fsync(&p.file, &p.path)?;
-    let mut entries: Vec<(u64, &[u8], &Loc)> = inner
+    let tier = pack.tier;
+    gofs::fsync(&pack.file, &pack.path)?;
+    // Q-STORE-12: walks of the whole index and block index under the write lock
+    let mut entries: Vec<(u64, Entry<'_>)> = inner
         .index
         .iter()
         .filter(|(_, l)| l.pack == id)
-        .map(|(k, l)| (rec_offset(inner, k, l), &k[..], l))
+        .map(|(k, l)| (rec_offset(inner, k, l), Entry::Key(&k[..], l)))
+        .chain(
+            inner
+                .blocks
+                .iter()
+                .filter(|(_, b)| b.pack == id)
+                .map(|(h, b)| (u64::from(b.off), Entry::Block(h, b))),
+        )
         .collect();
     entries.sort_unstable_by_key(|e| e.0);
     let tmp = s.name(tier, id, "hint.tmp");
-    let f = gofs::create(&tmp)?;
-    let mut w = BufWriter::with_capacity(1 << 20, &f);
+    let file = gofs::create(&tmp)?;
+    let mut w = BufWriter::with_capacity(1 << 20, &file);
+    w.write_all(&HINT_MAGIC)
+        .map_err(|e| GoErr::path("write", &tmp, &e))?;
     let mut entry = Vec::with_capacity(64);
-    for (rec_off, key, l) in entries {
+    for (rec_off, e) in entries {
         entry.clear();
-        push_hint_entry(
-            &mut entry,
-            rec_off,
-            key,
-            l.len,
-            l.time,
-            inner.writer(l.writer),
-        );
+        match e {
+            Entry::Key(key, l) => push_hint_entry(
+                &mut entry,
+                if l.recipe { KIND_RECIPE } else { KIND_VALUE },
+                rec_off,
+                key,
+                l.len,
+                l.time,
+                inner.writer(l.writer),
+            ),
+            Entry::Block(h, b) => push_hint_block(&mut entry, rec_off, b.s, b.r, b.flags, h),
+        }
         // a write error is reported once, as Go's sticky bufio error would be at Flush; the
         // temp file is left behind
         w.write_all(&entry)
@@ -178,8 +204,8 @@ fn write_hint(s: &Shared, inner: &Inner, id: u32) -> Result<(), GoErr> {
     }
     w.flush().map_err(|e| GoErr::path("write", &tmp, &e))?;
     drop(w);
-    gofs::fsync(&f, &tmp)?;
-    drop(f);
+    gofs::fsync(&file, &tmp)?;
+    drop(file);
     let hint = s.name(tier, id, "hint");
     gofs::rename(&tmp, &hint)?;
     gofs::fsync_dir(&s.tiers[tier].dir)
@@ -318,7 +344,8 @@ fn copy_spool(
     }
 }
 
-/// `Put`: the three steps in a row.
+/// `Put`: a value of at most `INLINE_MAX` bytes is one value record (`putValue`: the three
+/// steps in a row); a longer one is a span of blocks and a recipe (`putBlocks`, B2).
 pub(crate) fn put(
     s: &Shared,
     key: &[u8],
@@ -326,25 +353,37 @@ pub(crate) fn put(
     body: Body,
     writer: &[u8],
 ) -> Result<(), GoErr> {
-    let r = reserve(s, key, size, writer)?;
-    publish(s, r.write(body))
-}
-
-/// Step 1, under the lock.
-pub(crate) fn reserve(
-    s: &Shared,
-    key: &[u8],
-    size: i64,
-    writer: &[u8],
-) -> Result<Reservation, GoErr> {
     validate_put(key, size)?;
     if writer.len() > usize::from(u8::MAX) {
         return Err(GoErr::msg("bad put"));
     }
-    let head_len = REC_HEADER + writer.len() + key.len();
-    let rec_len = head_len as i64 + size;
-    presync_before_rotate(s, rec_len);
-    let mut inner = s.write();
+    if size > INLINE_MAX {
+        return spans::put_blocks(s, key, size, &body, writer);
+    }
+    let r = reserve(s, key, size, writer)?;
+    publish(s, r.write(body))
+}
+
+/// A range reserved in the active pack by [`reserve_range`], its head written.
+pub(crate) struct Range {
+    pub pack: u32,
+    pub file: Arc<File>,
+    pub path: Vec<u8>,
+    pub at: u64,
+    pub time: i64,
+    pub writer: u32,
+}
+
+/// `reserveRange(n)` under the write lock, then the head: rotate if `n` bytes do not fit in a
+/// non-empty active pack, take the range at the end, and write `head(time)` at its start. A
+/// failed head write gives the range back (the lock is held, so nothing was reserved after it).
+pub(crate) fn reserve_range(
+    s: &Shared,
+    inner: &mut Inner,
+    n: i64,
+    writer: &[u8],
+    head: impl FnOnce(i64) -> Vec<u8>,
+) -> Result<Range, GoErr> {
     if inner.closed {
         return Err(GoErr::msg("store closed"));
     }
@@ -352,8 +391,8 @@ pub(crate) fn reserve(
         return Err(GoErr::msg("store closed"));
     };
     let active_size = inner.packs.get(&active).map_or(0, |p| p.size);
-    if active_size + rec_len > s.pack_limit && active_size > 0 {
-        rotate(s, &mut inner, active.wrapping_add(1))?;
+    if active_size + n > s.pack_limit && active_size > 0 {
+        rotate(s, inner, active.wrapping_add(1))?;
     }
     let Some(id) = inner.active else {
         return Err(GoErr::msg("store closed"));
@@ -364,26 +403,54 @@ pub(crate) fn reserve(
         return Err(GoErr::msg("store closed"));
     };
     let (file, path, at) = (Arc::clone(&p.file), p.path.clone(), p.size as u64);
-    let head = record_head(time, writer, key, size as u32);
-    if let (_, Err(e)) = gofs::write_all_at(&file, &path, &head, at) {
-        // the lock is held, so this is the last reservation: undo it
+    if let (_, Err(e)) = gofs::write_all_at(&file, &path, &head(time), at) {
         let _ = file.set_len(at);
         return Err(e);
     }
-    p.size += rec_len;
+    p.size += n;
     p.outstanding += 1;
-    inner.totals[0] += rec_len;
-    kick_if_over(s, &inner);
-    Ok(Reservation {
+    inner.totals[0] += n;
+    kick_if_over(s, inner);
+    Ok(Range {
         pack: id,
         file,
         path,
         at,
+        time,
+        writer: wid,
+    })
+}
+
+/// Step 1 of `putValue`, under the lock (a value of at most `INLINE_MAX` bytes).
+pub(crate) fn reserve(
+    s: &Shared,
+    key: &[u8],
+    size: i64,
+    writer: &[u8],
+) -> Result<Reservation, GoErr> {
+    validate_put(key, size)?;
+    if writer.len() > usize::from(u8::MAX) || size > INLINE_MAX {
+        return Err(GoErr::msg("bad put"));
+    }
+    let head_len = REC_HEADER + writer.len() + key.len();
+    let rec_len = head_len as i64 + size;
+    presync_before_rotate(s, rec_len);
+    let mut inner = s.write();
+    let mut head = Vec::new();
+    let r = reserve_range(s, &mut inner, rec_len, writer, |time| {
+        head = record_head(MAGIC, time, writer, key, size as u32);
+        head.clone()
+    })?;
+    Ok(Reservation {
+        pack: r.pack,
+        file: r.file,
+        path: r.path,
+        at: r.at,
         head,
         key: key.into(),
         size,
-        time,
-        writer: wid,
+        time: r.time,
+        writer: r.writer,
     })
 }
 
@@ -392,9 +459,7 @@ pub(crate) fn reserve(
 pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
     let Written { r, n, res } = w;
     let mut inner = s.write();
-    if let Some(p) = inner.packs.get_mut(&r.pack) {
-        p.outstanding = p.outstanding.saturating_sub(1);
-    }
+    end_reservation(&mut inner, r.pack);
     let failed = match res {
         Err(e) => Some(Some(e)),
         Ok(()) if n != r.size as u64 => Some(None),
@@ -402,28 +467,10 @@ pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
     };
     if let Some(err) = failed {
         let rec_len = r.head.len() as i64 + r.size;
-        let last = inner
-            .packs
-            .get(&r.pack)
-            .is_some_and(|p| p.tier == 0 && p.size == r.at as i64 + rec_len);
-        if last && r.file.set_len(r.at).is_ok() {
-            // nothing was reserved after it: give the range back, as an unreserved write would
-            if let Some(p) = inner.packs.get_mut(&r.pack) {
-                p.size -= rec_len;
-            }
-            inner.totals[0] -= rec_len;
-        } else {
-            let _ = gofs::write_all_at(&r.file, &r.path, &MAGIC_DEAD, r.at);
-        }
-        seal_if_done(s, &mut inner, r.pack);
-        // the pack may have just become a victim
-        kick_if_over(s, &inner);
-        let mut msg = b"put ".to_vec();
-        msg.extend_from_slice(&r.key);
-        msg.extend_from_slice(format!(": wrote {n} of {}: ", r.size).as_bytes());
-        // Q-DAEMON-12: a short copy without an error prints Go's nil error
-        msg.extend_from_slice(&err.map_or_else(|| b"<nil>".to_vec(), |e| e.text()));
-        return Err(GoErr::Msg(msg));
+        let range = (r.pack, &*r.file, &r.path[..], r.at, rec_len);
+        return Err(publish_failed(
+            s, &mut inner, range, MAGIC_DEAD, &r.key, n, r.size, err,
+        ));
     }
     let loc = Loc {
         pack: r.pack,
@@ -431,6 +478,7 @@ pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
         len: r.size as u32,
         writer: r.writer,
         time: r.time,
+        recipe: false,
     };
     index(s, &mut inner, &r.key, loc);
     seal_if_done(s, &mut inner, r.pack);
@@ -438,9 +486,54 @@ pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
     Ok(())
 }
 
+/// `p.outstanding -= 1` at the start of every publish.
+pub(crate) fn end_reservation(inner: &mut Inner, pack: u32) {
+    if let Some(p) = inner.packs.get_mut(&pack) {
+        p.outstanding = p.outstanding.saturating_sub(1);
+    }
+}
+
+/// `publish(range, failed, dead)` for a failed write, under the lock: give the range
+/// `(pack, file, path, at, n)` back if nothing was reserved after it, else mark it `dead`; seal
+/// the pack if this was its last reservation; the error `put <key>: wrote <m> of <size>: <err>`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_failed(
+    s: &Shared,
+    inner: &mut Inner,
+    (pack, file, path, at, n): (u32, &File, &[u8], u64, i64),
+    dead: [u8; 4],
+    key: &[u8],
+    m: u64,
+    size: i64,
+    err: Option<GoErr>,
+) -> GoErr {
+    let last = inner
+        .packs
+        .get(&pack)
+        .is_some_and(|p| p.tier == 0 && p.size == at as i64 + n);
+    if last && file.set_len(at).is_ok() {
+        // nothing was reserved after it: give the range back, as an unreserved write would
+        if let Some(p) = inner.packs.get_mut(&pack) {
+            p.size -= n;
+        }
+        inner.totals[0] -= n;
+    } else {
+        let _ = gofs::write_all_at(file, path, &dead, at);
+    }
+    seal_if_done(s, inner, pack);
+    // the pack may have just become a victim
+    kick_if_over(s, inner);
+    let mut msg = b"put ".to_vec();
+    msg.extend_from_slice(key);
+    msg.extend_from_slice(format!(": wrote {m} of {size}: ").as_bytes());
+    // Q-DAEMON-12: a short copy without an error prints Go's nil error
+    msg.extend_from_slice(&err.map_or_else(|| b"<nil>".to_vec(), |e| e.text()));
+    GoErr::Msg(msg)
+}
+
 /// Kick the demoter when tier 0 is over budget: after a reservation grows it, and after every
 /// publish, since a pack whose last reservation is published can become a victim.
-fn kick_if_over(s: &Shared, inner: &Inner) {
+pub(crate) fn kick_if_over(s: &Shared, inner: &Inner) {
     let budget = s.tiers[0].budget;
     if budget > 0 && inner.totals[0] > budget {
         s.kick();
@@ -449,7 +542,7 @@ fn kick_if_over(s: &Shared, inner: &Inner) {
 
 /// The record takes the key's entry unless the entry is a later record (pack id, then offset);
 /// then a purge rule that matches it leaves the key with no entry.
-fn index(s: &Shared, inner: &mut Inner, key: &[u8], loc: Loc) {
+pub(crate) fn index(s: &Shared, inner: &mut Inner, key: &[u8], loc: Loc) {
     if let Some(old) = inner.index.get(key)
         && (old.pack, old.off) > (loc.pack, loc.off)
     {

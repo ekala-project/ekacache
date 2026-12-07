@@ -237,6 +237,36 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
             }
         }
     }
+    // B2 (ecd-store.md §In-memory state)
+    let blocks: [(&str, &str, &str, Get); 4] = [
+        ("ekacache_store_blocks", "gauge", "block entries", |f| {
+            f.blocks
+        }),
+        (
+            "ekacache_store_block_bytes",
+            "gauge",
+            "their stored bytes (s, compressed or not)",
+            |f| f.block_bytes,
+        ),
+        (
+            "ekacache_store_block_raw_bytes",
+            "gauge",
+            "their raw bytes (r)",
+            |f| f.block_raw_bytes,
+        ),
+        (
+            "ekacache_store_dangling_total",
+            "counter",
+            "GETs and HASes that found a recipe naming a block no longer stored",
+            |f| f.dangling,
+        ),
+    ];
+    for (name, kind, help, get) in blocks {
+        let mut f = family(o, name, kind, help);
+        for (role, s) in stores {
+            f.add(vec![lab("role", role)], Val::Int(get(s)));
+        }
+    }
 }
 
 fn local_families(o: &mut String, l: &Ctx) {

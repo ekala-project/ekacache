@@ -798,8 +798,16 @@ impl Replay {
 
 fn parse_hint(b: &[u8]) -> Res<BTreeSet<(Vec<u8>, i64, i64)>> {
     let mut out = BTreeSet::new();
-    let mut at = 0;
+    if b.get(..4) != Some(&b"EKH2"[..]) {
+        return Err("hint without its EKH2 magic".into());
+    }
+    let mut at = 4;
     while at < b.len() {
+        // every record the model writes is a value record: kind 1
+        if b[at] != 1 {
+            return Err(format!("hint entry of kind {}", b[at]));
+        }
+        at += 1;
         if at + HINT_HEADER > b.len() {
             return Err("hint ends mid-header".into());
         }
