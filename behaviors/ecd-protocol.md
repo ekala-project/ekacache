@@ -186,7 +186,9 @@ miss:     MISS\n
   (`ZSTD_compress` level 1 or the stored compressed blocks; any valid frames), and `<len>` is
   the framed length. The daemon builds the whole framed value (in memory below 4 MiB, else in an
   unlinked spool file in tier 0) before it writes the header, so a bad record is always found
-  before the header on these versions. A stored value over `2<<30` bytes cannot occur.
+  before the header on these versions. A stored value over `2<<30` bytes cannot occur. Any
+  other failure while building it (an I/O error reading the pack or writing the spool) is a
+  hang-up before the header, with nothing logged and `hits` not incremented (H12).
 - Order of operations (`main.go:38-59`): increment `gets`. Look the key up with `store.Get`,
   which also marks the pack as recently used ([ecd-store.md §Recency](ecd-store.md#recency)).
   On a miss, write `MISS\n`. On a hit, increment `hits`, write and **flush** the header
@@ -359,6 +361,7 @@ snapshot: the counters, the slot stats and the store stats are each read separat
 | H9 | `GET` body copy fails or comes up short, or the record fails its CRC after the header | header and part of the body | no (a CRC failure logs `crc <key>: …`) |
 | H10 | any reply write or flush fails | possibly part of the reply | no |
 | H11 | (Rust only, adopted) `HELLO` that is not the first request, or with a bad `<maxver>` | none | no |
+| H12 | (Rust only, B2) `GET` at version 0 or 1: an I/O error while building the framed value | none | no |
 
 After a hang-up the connection's slot tokens are released (cleanup step 5). No case sends an
 error message: the protocol has no error replies.
@@ -373,6 +376,12 @@ mutual block once both socket buffers are full. That is a property of the client
 daemon.
 
 ## Wire examples (verified against the running daemon built from `jigd/`)
+
+The values below are raw, as at version 2 after `HELLO 2` (B2); `jigd` had no versions and
+stored bodies opaquely. On a connection at version 0 or 1, `PUT k +3\nabc` is not a framed value
+and is a hang-up with the log line `put k: bad value` (§PUT step 5). `bytes=29` holds at version 2
+too: the pack is one `EKV1` record of 25 header bytes, the 1-byte key and the 3-byte value
+([ecd-store.md §Pack file format](ecd-store.md#pack-file-format)).
 
 ```
 -> PUT k +3\nabc            <- OK\n
