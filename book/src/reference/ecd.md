@@ -61,3 +61,25 @@ To stderr, as `YYYY/MM/DD HH:MM:SS <message>`. See
 `ec` and `ecd` talk a line protocol over the socket. The one request that is useful by hand
 is `STATS`; see [Monitoring](../operating/monitoring.md#daemon-statistics). A central server
 speaks the network protocol, version 1, over TLS (ALPN `ekacache/1`) on its network listeners.
+
+`ec` opens each connection with `HELLO 2`, and `ecd` answers with the highest version both
+speak, at most 2:
+
+| Version | Used by | Values on the socket |
+|---|---|---|
+| 2 | `ec` and `ecd` from the block store on | raw; `ecd` compresses them itself |
+| 1 | an `ec` or `ecd` from before the block store | framed: a 4-byte length and zstd data, which `ec` compresses |
+| 0 | a client that sends no `HELLO` | framed |
+
+On versions 0 and 1, `ecd` decodes each stored value and keeps it raw, and frames each value
+it returns. A stored value is the same whichever version wrote it, so the cache does not need
+wiping when `ec` and `ecd` are upgraded at different times:
+
+- a new `ec` with an older `ecd` falls back to version 1 and frames values itself;
+- an older `ec` with a new `ecd` keeps sending framed values, which `ecd` decodes;
+- an `ec` that sends a value that is not a valid framed value on version 0 or 1 is
+  disconnected, and `ecd` logs `put <key>: bad value`.
+
+The network protocol always carries framed values, so build hosts and central servers from
+before and after the block store work together; see
+[A central cache server](../setup/central-cache.md#connecting-build-hosts).
