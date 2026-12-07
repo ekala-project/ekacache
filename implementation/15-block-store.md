@@ -128,7 +128,21 @@ shared block, a block copied again from the cold tier, eviction leaving a recipe
 block reused at reserve and evicted before publish, a torn span, the torn tail and failed
 spans.
 
-Not yet written: trace replay of `blocks.qnt`.
+Not yet written: trace replay of `blocks.qnt`. It needs, in order:
+
+1. A staged form of `putBlocks` behind a test feature: reserve a span for a given list of
+   hashes (returning which are fresh), write its records one at a time, publish or fail it.
+   The model's `doReserve`/`doWrite`/`doPublish`/`doFail` interleave PUTs at those points,
+   which `Store::put` does in one call.
+2. A body per abstract hash that the chunker cuts at exactly the model's boundaries. Each
+   model block becomes a 16 KiB run with no cut point inside it (cut at `max`), found once
+   by search and kept in the test; the replay then compares real block hashes through a
+   model-hash to BLAKE3 map.
+3. `crashWith(power, keep, keepRecs)`: truncate the active pack inside a span after
+   `keepRecs` records, as `store_itf` truncates after records today.
+
+The scenario tests in `tests/blocks.rs` cover each action today; the replay would add the
+interleavings.
 
 What the draft keeps: the `STATS` line (`keys` counts keys, `live` includes block bytes), the
 key formats, whole-pack LRU without reference counts, adopted Q-STORE-16 (nothing but lookups
