@@ -30,6 +30,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::backoff::go_duration;
 use crate::config::UpstreamCfg;
+use crate::framing::Framed;
 use crate::log::Logger;
 use crate::net::timed::{ReadTimeout, Timed};
 use crate::net::tls::ALPN;
@@ -845,10 +846,12 @@ impl Upstream {
         if srv.uploads_denied.load(Ordering::Relaxed) {
             return;
         }
-        if self.local_value(ctx, key).await.is_none() {
+        // §Write-behind: read and frame the value first, so that nothing local reaches the
+        // server's breaker
+        let Some(framed) = self.local_framed(ctx, key).await else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
-        }
+        };
         if !Self::admit(srv) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -872,23 +875,17 @@ impl Upstream {
                     }
                 },
             };
-            match self.send_put(ctx, conn, key).await {
+            match self.send_put(conn, key, Arc::clone(&framed)).await {
                 Ok((c, line)) => {
                     *slot = Some(c);
                     outcome = Ok(line);
                     break;
                 }
-                Err(Some(f)) => {
+                Err(f) => {
                     outcome = Err(f);
                     if fresh || attempt == 1 {
                         break;
                     }
-                }
-                // the value went away locally: nothing to send
-                Err(None) => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    self.succeeded(srv);
-                    return;
                 }
             }
         }
@@ -922,47 +919,50 @@ impl Upstream {
         }
     }
 
-    async fn local_value(&self, ctx: &Arc<Ctx>, key: &[u8]) -> Option<crate::store::ValueReader> {
-        let (cx, k) = (Arc::clone(ctx), key.to_vec());
-        blocking(move || cx.store.get(&k)).await.flatten()
-    }
-
-    /// `PUT <key> <n>`, the value from the local store framed at level 1 (§Write-behind, B2;
-    /// `<n>` is the framed length), and the reply line. `Err(None)`: the value is no longer in
-    /// the local store, or its record is bad (nothing was sent).
-    async fn send_put(
-        &self,
-        ctx: &Arc<Ctx>,
-        mut c: Conn,
-        key: &[u8],
-    ) -> Result<(Conn, Vec<u8>), Option<Fail>> {
+    /// The value from the local store, framed at level 1 (§Write-behind, B2). `None` if it is
+    /// no longer there, its record is bad (the reader logged it and dropped the entry), or
+    /// framing it failed locally (logged as `upstream upload <key>: <error>`).
+    async fn local_framed(&self, ctx: &Arc<Ctx>, key: &[u8]) -> Option<Arc<Framed>> {
         let (cx, k) = (Arc::clone(ctx), key.to_vec());
         let framed = blocking(move || {
             let v = cx.store.get(&k)?;
             Some(crate::framing::frame_value(v, || cx.store.create_spool()))
         })
         .await
-        .ok_or_else(|| Some(Fail("read panicked".into())))?;
-        let framed = match framed {
-            None => return Err(None),
+        .flatten()?;
+        match framed {
+            Ok(f) => Some(Arc::new(f)),
             // ecd-store.md §Integrity: the reader logged it and dropped the entry
-            Some(Err(e)) if crate::store::is_crc_error(&e) => return Err(None),
-            Some(Err(e)) => return Err(Some(e.into())),
-            Some(Ok(f)) => f,
-        };
+            Err(e) if crate::store::is_crc_error(&e) => None,
+            Err(e) => {
+                let mut msg = b"upstream upload ".to_vec();
+                msg.extend_from_slice(key);
+                msg.extend_from_slice(format!(": {e}").as_bytes());
+                self.log.log(&msg);
+                None
+            }
+        }
+    }
+
+    /// `PUT <key> <n>` and the framed value (`<n>` its length), then the reply line.
+    async fn send_put(
+        &self,
+        mut c: Conn,
+        key: &[u8],
+        framed: Arc<Framed>,
+    ) -> Result<(Conn, Vec<u8>), Fail> {
         let mut head = b"PUT ".to_vec();
         head.extend_from_slice(key);
         head.extend_from_slice(format!(" {}\n", framed.len()).as_bytes());
         let w = c.s.get_mut();
-        w.write_all(&head).await.map_err(|e| Some(e.into()))?;
+        w.write_all(&head).await.map_err(Fail::from)?;
         crate::server::send_framed(c.s.get_mut(), framed)
             .await
-            .map_err(|e| Some(e.into()))?;
-        c.s.get_mut().flush().await.map_err(|e| Some(e.into()))?;
+            .map_err(Fail::from)?;
+        c.s.get_mut().flush().await.map_err(Fail::from)?;
         let line = tokio::time::timeout(self.deadline, c.line())
             .await
-            .map_err(|_| Some(Fail("deadline".into())))?
-            .map_err(Some)?;
+            .map_err(|_| Fail("deadline".into()))??;
         Ok((c, line))
     }
 }
