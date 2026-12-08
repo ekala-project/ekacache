@@ -19,7 +19,11 @@
 //! comma-separated list of average block sizes in KiB (default `1,2,4,8,16,32`); each row
 //! compares the block store's size (distinct blocks plus recipes) with the values' decoded
 //! size and with what the store holds today, uncompressed and with each distinct block
-//! compressed (zstd level 1). See `ekacached::store::survey`.
+//! compressed (zstd level 1). It runs over packs from before B2 only.
+//!
+//! Packs of the block store (B2) get a report of their own: live keys inline and as recipes,
+//! their logical bytes, the distinct blocks with their stored and raw bytes, and what
+//! deduplication and compression saved. See `ekacached::store::survey`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -68,7 +72,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    print!("{}", survey.report(top));
+    // the report of packs from before B2, and one of B2 packs
+    let old = survey.has_old_packs() || !survey.has_block_packs();
+    if old {
+        print!("{}", survey.report(top));
+    }
+    if survey.has_block_packs() {
+        print!("{}{}", if old { "\n" } else { "" }, survey.block_report());
+    }
     if let Some(sizes) = block_sizes {
         let mut avgs = vec![0];
         avgs.extend(sizes.iter().map(|k| k << 10));
