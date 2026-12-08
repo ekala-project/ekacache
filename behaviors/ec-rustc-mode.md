@@ -390,27 +390,6 @@ file the building user can write, with any permission bits, on the next hit.
 component after the `@` rewriting is a malformed record, and the mode is masked to `0777`
 (§Output blob).
 
-### Q-RS-12: proc-macro crates are not cached
-
-**Current behavior**: `--crate-type=proc-macro` sets `links` (§Argument classification), so a
-proc-macro crate always runs uncached and logs `linked`, like a binary.
-
-**Impact**: proc-macros are compiled in every build, and they gate their dependents: in an
-all-hits build of iets 0.4.1 they are about 35 s of compiles (`implementation/15`
-§Measurements). Unlike a binary, a proc-macro's output is a shared object that only the
-building rustc loads, on the same host; it is not installed. The reason linked outputs are not
-cached (they embed the interpreter, RUNPATH and native libraries as absolute store paths) still
-applies: the RUNPATH and startup files come from the linker, which k1 does not name.
-
-**Recommendation**: change, needs sign-off. Cache an invocation whose every `--crate-type`
-element is `proc-macro` (of every `--crate-type` flag) and that meets the other conditions,
-like a library: same lookup, manifest, PUTs and restore. Its k1 gets two more fields, just
-before the source bytes: `proc-macro-linker=` + `ToolId(OnPath(linker))`, where `linker` is the
-value of the last `-C linker=` and `cc` without one, and `NIX_LDFLAGS=` + `Env(NIX_LDFLAGS)`.
-Keys of other invocations are unchanged. The Rust port implements it behind
-`EKACACHE_RUSTC_PROC_MACRO=1`, off by default, to measure it; with the variable unset ec
-behaves as specified above. Compatibility: none for existing entries.
-
 ---
 
 ## Open questions

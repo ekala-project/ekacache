@@ -6,7 +6,8 @@
 //! - Real compiles (launcher mode, `$EKACACHE_TEST_GCC` / `$EKACACHE_TEST_CLANG` or `gcc`/`clang` on
 //!   `PATH`) against a daemon (`$EC_RUST_ECD`): miss, hit, invalidation, cached failures, `-E` to
 //!   stdout, links; the adopted rules A–D and Q-CC-5.
-//! - Q-CC-2: a recording fake ecd sees `DONE` after the last `PUT`.
+//! - Q-CC-2: a recording fake ecd sees `DONE` after the last `PUT`; the PUTs are pipelined
+//!   (ADOPTED 2026-12-08, §Pipelined PUTs).
 //! - A storing fake ecd: a PUT batch that dies after `m/` (`object-gone`), ADOPTED Q-KEY-3
 //!   (`not-cached:unreadable:`), content identity mode.
 //!
@@ -15,12 +16,13 @@
 
 use ekacache_testkit::busy::CommandBusyExt as _;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 mod common;
 use common::{Daemon, EC, daemon};
@@ -504,7 +506,12 @@ fn preprocess_temp_path() {
 // Q-CC-2: a recording daemon
 
 /// A fake ecd that answers every request plainly (GET: MISS) and records the command words.
-/// With `refuse_puts`, every PUT gets `ERR` (a daemon that cannot store).
+/// With `refuse_puts`, a PUT is read and then the daemon hangs up, as ecd does when it cannot
+/// store.
+///
+/// PUT replies are held back until no request has arrived for 300 ms, and the flush is recorded
+/// as `FLUSH`: a client that pipelines its PUTs gives `PUT PUT PUT FLUSH`, one that waits for
+/// each reply gives `PUT FLUSH PUT FLUSH …`.
 fn recording_daemon(refuse_puts: bool) -> (tempfile::TempDir, PathBuf, Arc<Mutex<Vec<String>>>) {
     let dir = tempfile::Builder::new()
         .prefix("jf")
@@ -522,7 +529,29 @@ fn recording_daemon(refuse_puts: bool) -> (tempfile::TempDir, PathBuf, Arc<Mutex
                 let mut out = stream.try_clone().unwrap();
                 let mut r = BufReader::new(stream);
                 let mut line = String::new();
-                while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let mut pending = String::new();
+                loop {
+                    let wait = (!pending.is_empty()).then_some(Duration::from_millis(300));
+                    r.get_ref().set_read_timeout(wait).unwrap();
+                    match r.read_line(&mut line) {
+                        Ok(0) => return,
+                        Ok(_) => {}
+                        Err(e)
+                            if !pending.is_empty()
+                                && matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                        {
+                            record.lock().unwrap().push("FLUSH".to_string());
+                            if out.write_all(pending.as_bytes()).is_err() {
+                                return;
+                            }
+                            pending.clear();
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
                     let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
                     line.clear();
                     let Some(cmd) = words.first() else { continue };
@@ -534,7 +563,11 @@ fn recording_daemon(refuse_puts: bool) -> (tempfile::TempDir, PathBuf, Arc<Mutex
                             let n: usize = words[2].parse().unwrap();
                             let mut v = vec![0; n];
                             r.read_exact(&mut v).unwrap();
-                            if refuse_puts { "ERR\n" } else { "OK\n" }.to_string()
+                            if refuse_puts {
+                                return;
+                            }
+                            pending.push_str("OK\n");
+                            continue;
                         }
                         "IDS" => {
                             let n: usize = words[1].parse().unwrap();
@@ -546,6 +579,7 @@ fn recording_daemon(refuse_puts: bool) -> (tempfile::TempDir, PathBuf, Arc<Mutex
                         }
                         _ => "OK\n".to_string(),
                     };
+                    let reply = std::mem::take(&mut pending) + &reply;
                     if out.write_all(reply.as_bytes()).is_err() {
                         return;
                     }
@@ -585,12 +619,21 @@ fn done_after_the_last_put() {
         let want_puts = if outcome == "compiled" { 4 } else { 3 };
         assert_eq!(puts.len(), want_puts, "{seen:?}");
         assert!(puts.iter().all(|&p| slot < p && p < done), "{seen:?}");
+        // ADOPTED 2026-12-08: every PUT sent before any reply was read
+        let first = puts[0];
+        assert_eq!(
+            puts,
+            (first..first + want_puts).collect::<Vec<_>>(),
+            "{seen:?}"
+        );
+        assert_eq!(seen[first + want_puts], "FLUSH", "{seen:?}");
         assert_eq!(done, seen.len() - 1, "{seen:?}");
     }
 }
 
-/// ADOPTED Q-CLIENT-2: a refused PUT is reported, the rest are skipped, the connection is not used
-/// again, and the compile is logged as not stored with the compiler's status.
+/// ADOPTED Q-CLIENT-2: a refused PUT (the daemon hangs up after reading it) is reported, the
+/// PUTs pipelined behind it are not stored, the connection is not used again (no DONE), and the
+/// compile is logged as not stored with the compiler's status.
 #[test]
 fn refused_put() {
     let Some(compiler) = gcc().or_else(clang) else {
