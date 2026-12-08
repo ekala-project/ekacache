@@ -2,6 +2,9 @@
 //! framing in `behaviors/ec-keys.md §The Hasher`).
 //!
 //! Q-RS-2 kept: no field passes through `MaskOut`.
+//!
+//! PROPOSED Q-RS-12 (needs sign-off): a proc-macro crate's k1 also names the linker
+//! (`KeyInputs::linker`) and `NIX_LDFLAGS`, before the source bytes. Other keys are unchanged.
 
 use ekacache_core::env::Env;
 use ekacache_core::fspath;
@@ -38,6 +41,19 @@ pub struct KeyInputs<'a> {
     pub env: &'a Env,
     /// The crate root's bytes.
     pub source: &'a [u8],
+    /// PROPOSED Q-RS-12: for a proc-macro crate, `OnPath` of the linker (`linker`).
+    pub linker: Option<&'a [u8]>,
+}
+
+/// PROPOSED Q-RS-12: the linker rustc runs: the last `-C linker=`, else `cc`.
+#[must_use]
+pub fn linker(inv: &RustInvocation) -> Vec<u8> {
+    inv.key_args
+        .iter()
+        .rev()
+        .find_map(|a| a.strip_prefix(b"-C=linker="))
+        .unwrap_or(b"cc")
+        .to_vec()
 }
 
 fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
@@ -70,6 +86,14 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
         f.push(b'=');
         f.extend_from_slice(k.env.get(var).unwrap_or_default());
         fields.push(f);
+    }
+    if let Some(linker) = k.linker {
+        // PROPOSED Q-RS-12: a linked object embeds the linker's RUNPATH and startup files
+        fields.push(field(b"proc-macro-linker=", &store.tool_id(linker)));
+        fields.push(field(
+            b"NIX_LDFLAGS=",
+            k.env.get("NIX_LDFLAGS").unwrap_or_default(),
+        ));
     }
     fields.push(k.source.to_vec());
     fields
@@ -200,6 +224,7 @@ mod tests {
                 cwd: b"/w/./x/",
                 env: &env,
                 source: b"pub fn f() {}\n",
+                linker: None,
             },
         );
         let f: Vec<String> = f.iter().map(|x| s(x)).collect();
@@ -261,9 +286,50 @@ mod tests {
                 cwd: b"/w",
                 env: &Env::default(),
                 source: src.as_bytes(),
+                linker: None,
             },
         );
         assert_eq!(f.last().unwrap(), src.as_bytes());
+    }
+
+    /// PROPOSED Q-RS-12: a proc-macro's key names the linker and `NIX_LDFLAGS`, just before
+    /// the source; the linker is the last `-C linker=`, else `cc`.
+    #[test]
+    fn q_rs_12_proc_macro_key() {
+        let args = |extra: &[&str]| {
+            let mut a = vec![
+                "m.rs",
+                "--crate-type=proc-macro",
+                "--emit=dep-info,link",
+                "--out-dir=/b",
+            ];
+            a.extend_from_slice(extra);
+            parse_rust_invocation(&a)
+        };
+        assert_eq!(linker(&args(&[])), b"cc");
+        assert_eq!(
+            linker(&args(&["-C", "linker=/a/ld", "-Clinker=/b/ld"])),
+            b"/b/ld"
+        );
+        let store = Store::from_env(&Env::default());
+        let env = Env::from_pairs(&[("NIX_LDFLAGS", "-rpath /x")]);
+        let inputs = |linker| KeyInputs {
+            tool_path: b"rustc",
+            stdlib: b"",
+            cwd: b"/w",
+            env: &env,
+            source: b"src",
+            linker,
+        };
+        let inv = args(&[]);
+        let plain = key_fields(&store, &inv, &inputs(None));
+        let f = key_fields(&store, &inv, &inputs(Some(b"/no/such/cc")));
+        assert_eq!(f.len(), plain.len() + 2);
+        let n = f.len();
+        assert_eq!(f[n - 3], b"proc-macro-linker=/no/such/cc");
+        assert_eq!(f[n - 2], b"NIX_LDFLAGS=-rpath /x");
+        assert_eq!(f[n - 1], b"src");
+        assert_eq!(f[..n - 3], plain[..n - 3]);
     }
 
     #[test]
