@@ -16,6 +16,9 @@
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
+//!
+//! PROPOSED Q-RS-12 (needs sign-off): with `EKACACHE_RUSTC_PROC_MACRO=1`, a proc-macro crate
+//! is cached like a library, its k1 naming the linker (`key`). Off by default.
 
 pub mod depinfo;
 pub mod key;
@@ -43,6 +46,9 @@ use self::parse::{RustInvocation, parse_rust_invocation};
 /// The `$EKACACHE_LOG` tool name.
 const TOOL: &str = "rustc";
 
+/// PROPOSED Q-RS-12: `1` caches proc-macro crates.
+const PROC_MACRO_VAR: &str = "EKACACHE_RUSTC_PROC_MACRO";
+
 /// `RunRustcMode(args, socket)` (`rustc_mode.cc:277-358`); `args` = `[<rustc>, <rustc args…>]`.
 pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
     let clock = Stopwatch::start();
@@ -50,7 +56,14 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         write_stderr(b"rustcwrap: usage: rustcwrap <rustc> args...\n");
         return 1;
     };
-    let inv = parse_rust_invocation(rest);
+    let mut inv = parse_rust_invocation(rest);
+    // PROPOSED Q-RS-12: opt-in
+    let proc_macro = !inv.cacheable
+        && inv.cacheable_with_proc_macros()
+        && ctx.env.get_or(PROC_MACRO_VAR, b"") == b"1";
+    if proc_macro {
+        inv.cacheable = true;
+    }
     let label = if inv.crate_name.is_empty() {
         inv.source.clone()
     } else {
@@ -76,6 +89,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         std::process::abort()
     };
     let cwd = cwd.into_os_string().into_encoded_bytes();
+    let linker = proc_macro.then(|| on_path(&key::linker(&inv), &ctx.env));
     let fields = key::key_fields(
         &ctx.store,
         &inv,
@@ -85,6 +99,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
             cwd: &cwd,
             env: ctx.env.env(),
             source: &source,
+            linker: linker.as_deref(),
         },
     );
     let k1 = key::request_key(&fields);

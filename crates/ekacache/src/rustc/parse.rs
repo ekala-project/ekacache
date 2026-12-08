@@ -6,6 +6,10 @@
 //! `--crate-type <v>` form needs no extra case: `TakeCodegenOption` joins it into
 //! `--crate-type=<v>` before the check, so both forms are classified the same way, in legacy as
 //! here.
+//!
+//! PROPOSED Q-RS-12 (needs sign-off; opt-in with `EKACACHE_RUSTC_PROC_MACRO=1`): a
+//! `proc-macro` crate is cached. `proc_macro` and `cacheable_unless_links` record what that
+//! needs; `cacheable` is unchanged.
 
 use ekacache_core::bytes::{contains, split};
 
@@ -28,6 +32,10 @@ pub struct RustInvocation {
     pub extra_filename: Vec<u8>,
     /// The crate links (bin, proc-macro, cdylib, dylib, or no `--crate-type`).
     pub links: bool,
+    /// PROPOSED Q-RS-12: `proc-macro` is the only linking crate type.
+    pub proc_macro: bool,
+    /// PROPOSED Q-RS-12: every condition for `cacheable` holds except `!links`.
+    pub cacheable_unless_links: bool,
     pub has_crate_type: bool,
     pub cacheable: bool,
     /// `--print`, `-vV`, `--version`, `-` as the source: cargo probing rustc.
@@ -83,6 +91,8 @@ pub fn parse_rust_invocation<A: AsRef<[u8]>>(args: &[A]) -> RustInvocation {
         sysroot: Vec::new(),
         extra_filename: Vec::new(),
         links: false,
+        proc_macro: false,
+        cacheable_unless_links: false,
         has_crate_type: false,
         cacheable: true,
         query: false,
@@ -117,10 +127,24 @@ pub fn parse_rust_invocation<A: AsRef<[u8]>>(args: &[A]) -> RustInvocation {
     // what links (bin, build scripts, proc-macro, cdylib; no --crate-type means bin) embeds the
     // interpreter, RUNPATH and native libraries as absolute store paths
     inv.links = inv.links || !inv.has_crate_type;
+    inv.cacheable_unless_links =
+        inv.cacheable && !inv.query && sources == 1 && !inv.out_dir.is_empty() && inv.has_dep_info;
     if inv.query || inv.links || sources != 1 || inv.out_dir.is_empty() || !inv.has_dep_info {
         inv.cacheable = false;
     }
     inv
+}
+
+/// The proc-macro crate type, the one linking crate type PROPOSED Q-RS-12 can cache.
+const PROC_MACRO: &[u8] = b"proc-macro";
+
+impl RustInvocation {
+    /// PROPOSED Q-RS-12: cacheable when proc-macros are (`EKACACHE_RUSTC_PROC_MACRO=1`): the
+    /// invocation is cacheable, or it would be but for being a proc-macro crate.
+    #[must_use]
+    pub fn cacheable_with_proc_macros(&self) -> bool {
+        self.cacheable || (self.proc_macro && self.cacheable_unless_links)
+    }
 }
 
 /// `TakeNamedOption` (`rustc_mode.cc:127-161`): `--flag value` (when a next token exists) or
@@ -183,10 +207,11 @@ fn take_codegen_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) 
         // Q-RS-7: `-C metadata` is dropped from the key (the branch above this one)
         if let Some(value) = full.strip_prefix(CRATE_TYPE) {
             // ADOPTED Q-RS-5: legacy compares the whole value, so `lib,cdylib` was cached
-            inv.links = inv.links
-                || split(value, b',', true)
-                    .iter()
-                    .any(|t| LINKING_CRATE_TYPES.contains(t));
+            let types = split(value, b',', true);
+            inv.links = inv.links || types.iter().any(|t| LINKING_CRATE_TYPES.contains(t));
+            // PROPOSED Q-RS-12: every crate type, of every `--crate-type`, is proc-macro
+            let all = types.iter().all(|t| *t == PROC_MACRO);
+            inv.proc_macro = all && (inv.proc_macro || !inv.has_crate_type);
             inv.has_crate_type = true;
         }
         inv.key_args.push(full);
@@ -448,6 +473,43 @@ mod tests {
         assert!(lib(&["--crate-type", "libbin"]).cacheable);
         // several --crate-type flags: any linking one counts
         assert!(!lib(&["--crate-type", "lib", "--crate-type=cdylib"]).cacheable);
+    }
+
+    /// PROPOSED Q-RS-12: a proc-macro crate is cacheable with proc-macros on, and only one.
+    #[test]
+    fn q_rs_12_proc_macro() {
+        for args in [
+            &["--crate-type", "proc-macro"][..],
+            &["--crate-type=proc-macro"],
+            &["--crate-type", "proc-macro", "--crate-type=proc-macro"],
+        ] {
+            let inv = lib(args);
+            assert!(inv.links && !inv.cacheable, "{args:?}");
+            assert!(
+                inv.proc_macro && inv.cacheable_with_proc_macros(),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["--crate-type", "bin"][..],
+            &["--crate-type", "lib,proc-macro"],
+            &["--crate-type", "proc-macro,cdylib"],
+            &["--crate-type", "proc-macro", "--crate-type=bin"],
+            &["--crate-type", "lib", "--crate-type=proc-macro"],
+            &["--crate-type", "proc-macro,"],
+            &[],
+        ] {
+            let inv = lib(args);
+            assert!(!inv.cacheable_with_proc_macros(), "{args:?}");
+        }
+        // the other conditions still hold
+        let inv = lib(&["--crate-type", "proc-macro", "-C", "incremental=/x"]);
+        assert!(!inv.cacheable_with_proc_macros());
+        let inv = lib(&["--crate-type", "proc-macro", "--print", "cfg"]);
+        assert!(!inv.cacheable_with_proc_macros());
+        // libraries are as before
+        let inv = lib(&["--crate-type", "lib"]);
+        assert!(inv.cacheable && inv.cacheable_with_proc_macros() && !inv.proc_macro);
     }
 
     /// Q-RS-6: a glued `-L` stays in the key.
