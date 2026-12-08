@@ -134,19 +134,9 @@ misses() {
     cut -f2 "$work/logs/$1.ec.log" | grep -v -x -e cached -e cached-error -e uncacheable -e uncacheable-nosrc -e linked -e query -e failed | sort | uniq -c || true
 }
 
-# dups' report in bytes: logical recipe bytes, distinct raw block bytes, stored block bytes
+# the store's logical bytes, distinct raw block bytes and stored block bytes
 store_bytes() {
-    "$bin/examples/dups" "$work/cache/ekacache/packs" >"$work/logs/$1.dups" 2>&1
-    python3 -I -c '
-import re, sys
-units = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
-def b(n, u):
-    return round(float(n) * units[u])
-text = open(sys.argv[1]).read()
-r = re.search(r"recipes \(([\d.]+) (\w+),", text)
-k = re.search(r"distinct, ([\d.]+) (\w+) stored, ([\d.]+) (\w+) raw", text)
-print(b(*r.groups()) if r else 0, b(*k.groups()[2:]) if k else 0, b(*k.groups()[:2]) if k else 0)
-' "$work/logs/$1.dups"
+    "$bin/examples/dups" --totals "$work/cache/ekacache/packs" 2>>"$work/logs/$1.dups"
 }
 
 # what a tag's misses added: the last six numbers are the store before and after it
