@@ -163,8 +163,10 @@ and one header write under the lock), and `HAS` reading no value bytes.
 | `tests/blocks.rs` | round trips (memory and spooled bodies), shared blocks, compression, hints and the scan, torn spans and tails, lost and evicted blocks, recopy from the cold tier, bad blocks and recipes, old packs, old hints |
 | `tests/serve.rs`, `client_ecd.rs`, `remote.rs`, `upstream.rs` | the wire side: raw and framed values by version, mixed versions, bad values |
 
-`examples/dups.rs` (the survey) still reads the format from before B2, which is what there is
-to measure until B2 stores have filled.
+`examples/dups.rs` (the survey) reads both formats: packs from before B2 get the old report,
+and B2 packs a report of inline values and recipes, distinct blocks (stored and raw), recopies,
+unnamed blocks and dangling recipes, and what deduplication and compression saved, by key
+class. Its `--blocks` simulation still runs over values from before B2 only.
 
 ## Phases
 
