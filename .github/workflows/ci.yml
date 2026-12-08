@@ -143,8 +143,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      - name: hit latency and daemon round trips
-        run: nix-shell --run 'cargo build --release --locked -p ekacache -p ekacached && scripts/bench.sh target/release/ec target/release/ecd "$(command -v cc)"'
+      - name: benchmark suite (doc/benchmarks.md)
+        run: nix-shell --run 'scripts/bench.sh --save target/bench/nightly.tsv'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: target/bench/nightly.tsv
 
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
