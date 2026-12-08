@@ -36,3 +36,11 @@ rcgen.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "store"
+harness = false
+
+[[bench]]
+name = "daemon"
+harness = false
