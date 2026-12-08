@@ -121,6 +121,51 @@ the survey finds no torn, dead or bad records. The store holds 629 MiB of values
 per version) share at most a few MiB of blocks with the old ones: the version is in
 `-C metadata`, so every symbol hash in them changes.
 
+The five releases 0.1.0, 0.2.0, 0.3.0, 0.4.0 and 0.4.1 built in turn into one store
+(`HARNESS_SERIES`, 2026-12-08). Each row is what that release's misses added: logical
+bytes, distinct raw block bytes, and their stored bytes:
+
+| Release | ec outcomes | Logical | New blocks | Stored | Dedup | zstd-1 |
+|---|---|---|---|---|---|---|
+| 0.1.0 (empty store) | 182 compiled | 477.8 MiB | 327.2 MiB | 124.0 MiB | 32% | 62% |
+| 0.2.0 | 113 hits, 57 compiled | 241.5 MiB | 144.0 MiB | 64.7 MiB | 40% | 55% |
+| 0.3.0 | 29 hits, 149 compiled | 498.9 MiB | 282.5 MiB | 112.1 MiB | 43% | 60% |
+| 0.4.0 | 155 hits, 23 compiled | 176.7 MiB | 124.6 MiB | 56.1 MiB | 30% | 55% |
+| 0.4.1 | 177 hits, 1 compiled | 89.0 MiB | 78.4 MiB | 35.5 MiB | 12% | 55% |
+
+In all, 1.45 GiB of values are held in 403 MiB (0.27×): blocks save 35.5% and zstd 59% of
+what is left. A build of 0.4.1 again is all hits, and the survey finds no bad records.
+
+- **Keys miss much more than the source changes.** 27 crates changed from 0.1.0 to 0.2.0
+  but 57 compiled, because a crate's key changes with each of its dependencies. 0.3.0
+  changed `[profile.release]` (fat LTO with one codegen unit to thin LTO with 16), which
+  changes every crate's flags: 149 compiled for 56 changed crates.
+- **Blocks get back a third to almost half of a miss's bytes.** Most of it is metadata: the
+  same crate built again with new dependency hashes or codegen flags, and an rlib with its
+  `.rmeta`. The one crate whose version changed (0.4.1) shares 12%.
+- **Compression saves more than deduplication.**
+
+`dups --blocks` on the final store, the zstd store column (blocks, compressed one by one,
+plus 32 B of recipe per block), against the 392 MiB of blocks the store holds:
+
+| Average block | zstd-1 | zstd-3 | zstd-9 | zstd-19 |
+|---|---|---|---|---|
+| whole values | 491 MiB | 418 MiB | 359 MiB | 300 MiB |
+| 4 KiB (today) | 403 MiB | 396 MiB | 387 MiB | 375 MiB |
+| 16 KiB | 368 MiB | 358 MiB | 344 MiB | 331 MiB |
+| 32 KiB | 365 MiB | 353 MiB | 336 MiB | — |
+
+Bigger blocks lose little deduplication on these outputs (968 MiB of distinct raw bytes at
+4 KiB, 1002 MiB at 16 KiB) and compress better: 16 KiB at zstd-1 is 9% smaller than today,
+with a quarter of the block index (3.5 MiB against 13.8 MiB here). Whole values at zstd-19
+beat every block store, but at a CPU cost that rules them out at PUT time (dups took 36
+minutes for its three zstd-19 rows, against 3.5 minutes for seven at level 1).
+
+In an all-hits build of 0.4.1 (74 s), the time goes to what ec does not cache: the thin-LTO
+link of the binary (47 s), proc-macro crates (about 35 s of compiles on the critical path,
+led by `prost_derive`, `miette_derive` and `thiserror_impl`) and build scripts (about 12 s).
+Hits take 31 ms on average.
+
 **B1** is running `dups --blocks` on real stores: a builder's local store after a few
 weeks, and a central store. Those numbers decide B-D2 and the block size.
 
@@ -199,7 +244,8 @@ class. Its `--blocks` simulation still runs over values from before B2 only.
 
 ## Open questions
 
-1. Whether B1 moves the block size off 4 KiB (B-D6) before the format is fixed.
+1. Whether B1 moves the block size off 4 KiB (B-D6) before the format is fixed. On the iets
+   series (§Measurements), 16 KiB stores 9% less at zstd-1 and keeps a quarter of the index.
 2. Index memory: is about 0.8 GiB per 50 GiB of store at 4 KiB acceptable on builders? If
    not: bigger blocks for big values, or an on-disk block index.
 3. GET on a version 0 or 1 connection (and every network GET) builds the framed value before
