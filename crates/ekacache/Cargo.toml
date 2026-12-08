@@ -33,3 +33,7 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "ec"
+harness = false
