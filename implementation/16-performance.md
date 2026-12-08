@@ -1,7 +1,8 @@
 # 16. Performance review
 
 Status: review done 2026-12-08 against main at `4d1150d`, with the benchmark suite of
-[doc/benchmarks.md](../doc/benchmarks.md). Only the pipelined PUTs (§E) are implemented. Items marked
+[doc/benchmarks.md](../doc/benchmarks.md). The pipelined PUTs (§E), A1 and B4 are done (see
+"Decided on 2026-12-08" below, with their numbers); nothing else below is implemented yet. Items marked
 **needs sign-off** change something a behaviour doc specifies and wait for adoption
 (`behaviors/README.md` §Adopted changes). The rest leave every byte, key, message and on-disk
 format as it is.
@@ -206,6 +207,58 @@ Decided on 2026-12-08:
 - **Declined:** sending `GET r/…` before the manifest is validated. It would have saved a
   round trip in content mode, but on `inputs-changed` the daemon would serve GETs for a
   result that is not used. That changes the hit counters, recency and read-through.
+- **Done: A1** (`store/read.rs`). Each thread keeps one zstd `DCtx`, and a block decodes
+  straight into the caller's buffer when it has room. Records that lie back to back in one pack
+  are read with one `pread` of up to 128 KiB, and each block is still checked on its own slice.
+  A coalesced read that comes up short falls back to one block at a time. The bytes, errors and
+  reads are those of the block-by-block reader, which the unit tests and `tests/blocks.rs`
+  check, including a bad block and a cut pack in the middle of a run.
+  - Runs are capped at 128 KiB, not 256. With 256 KiB, `store/get/1M-random` was slower than
+    before (171–182 µs). From 32 KiB to 256 KiB, compressed values gain the same.
+  - These are medians of three alternating runs, pinned to the Zen 5 cores (store to one,
+    daemon and e2e to four). Each pair is before → after:
+    - `store/get/4K`: 2.14 → 1.68 µs (−21%)
+    - `store/get/64K`: 28.3 → 22.9 µs (−19%)
+    - `store/get/1M`: 602 → 499 µs (−17%)
+    - `store/get/16M`: 10.5 → 8.6 ms (−18%)
+    - `store/get/1M-random`: 169 → 148 µs (−12%)
+    - `daemon/get/4K`: 17.5 → 16.2 µs; 64 pipelined: 9.9 → 8.5 µs per GET
+    - `daemon/get/64K`: 105 → 86 µs
+    - `daemon/get/1M`: 1.30 → 1.19 ms
+    - `e2e/rustc/hit/lib`: 3.35 → 3.06 ms (−9%)
+    - Inline values and `e2e/cc/*` are unchanged.
+  - The gain is a fifth, not the expected 2–4×. The table above reads `1M` against
+    `1M-random` as decompression setup, but setup was small. Before the change,
+    `ZSTD_createDCtx` was 2.4% of a `store/get/1M` profile, and allocation, the memmove and the
+    syscalls a few percent more. After it, decoding the frames themselves is about 47% (zstd
+    sequences and FSE tables) and CRC32C about a third.
+  - The next gain on this path would come from that work, for example a CRC32C over three
+    interleaved streams. "Already good" below keeps the CRC as it is, so that is a new
+    decision.
+  - These numbers are 1.5–3× below the table above (`store/get/1M` 0.60 ms before A1, against
+    1.89 ms). The HX 370 mixes four Zen 5 cores with eight slower Zen 5c ones, and unpinned
+    medians move by up to 2× between runs ([doc/benchmarks.md](../doc/benchmarks.md)).
+- **Done: B4** (`default.nix`). On glibc the packaged `ec` is a static PIE with no
+  interpreter and no NEEDED entries. It is built by a second cargo build of
+  `-p ekacache --bin ec` with `+crt-static`, `glibc.static` and a static-only zstd, which the
+  pkg-config probe of `zstd-sys` then links as `libzstd.a`. An install check fails the build if
+  `bin/ec` has an interpreter or a NEEDED entry. `ecd` stays dynamic. ec has no NSS or `dlopen`
+  calls; static glibc links its own `dlopen` (for gconv) and the resolver, but ec never reaches
+  them.
+  - The store path still references glibc and libgcc through path strings in `libc.a`, so the
+    runtime closure is unchanged.
+  - The dev shell's `ec` is dynamic, so the e2e benchmarks gained `EC_RUST_EC` to time another
+    one. These are medians of three runs pinned to the Zen 5 cores, comparing the dev shell's
+    dynamic `ec`, the same build with `+crt-static`, and the packaged `ec` (with frame
+    pointers):
+    - `e2e/ec/help`: 254 → 131 µs (packaged 126)
+    - `e2e/cc/hit/trivial`: 472 → 318 µs (packaged 313)
+    - `e2e/cc/hit/300-headers`: 923 → 772 µs
+    - `e2e/cc/hit/trivial-content-mode`: 504 → 357 µs
+    - `e2e/rustc/hit/lib`: 3.06 → 2.93 ms
+    - `e2e/rustc/hit/lib-with-extern`: 1.98 → 1.69 ms
+  - Each ec process saves 125–150 µs, the top of the estimate. On a trivial cc hit that is a
+    third of the time.
 
 ## Already good
 
@@ -224,8 +277,9 @@ Leave these as they are:
 ## Suggested order
 
 1. A1, measured with `store/get/*` and `e2e/rustc/*`: the largest hit-path gain, and it
-   restores the pre-B2 latency for objects above 2 KiB.
+   restores the pre-B2 latency for objects above 2 KiB. (Done; it gained a fifth.)
 2. B1 and B2, the cheap copies on ec's side.
 3. A3, A4, A6 and C2, small per-hit costs.
-4. B4, a build-only change worth a third of ec's own hit time.
+4. B4, a build-only change worth a third of ec's own hit time. (Done; it saves 125–150 µs
+   per ec process.)
 5. D1 and D3, tail latency and start-up as stores grow.
