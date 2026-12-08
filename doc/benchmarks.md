@@ -22,8 +22,10 @@ $ nix-shell --run 'scripts/bench.sh --list'                   # the names, nothi
 
 `scripts/bench.sh` builds release `ec` and `ecd` and runs every `benches/` target with
 `cargo bench --workspace --bench '*'`. It sets `EC_RUST_ECD` to that `ecd` and
-`EKACACHE_TEST_GCC` to `cc` on PATH, unless they are set already. A single target can also be
-run with cargo directly:
+`EKACACHE_TEST_GCC` to `cc` on PATH, unless they are set already. The `e2e/` group runs that
+`ec`, which is dynamically linked. To time another one, such as the static `ec` that
+`nix-build -A ekacache` installs, set `EC_RUST_EC` to it. A single target can also be run with
+cargo directly:
 
 ```console
 $ nix-shell --run 'cargo bench -p ekacached --bench store -- store/get'
