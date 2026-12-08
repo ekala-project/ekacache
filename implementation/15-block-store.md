@@ -102,6 +102,25 @@ What it means:
   average, a 50 GiB store holds about 13 M blocks, or about 0.8 GiB of index, on top of the
   key index ecd keeps now.
 
+iets (Rust, 208 crates from crates.io; release profile with thin LTO) built through
+`rustcwrap` by `scripts/store-harness.sh`, 0.4.0 then 0.4.1, into one B2 store (2026-12-07,
+rustc 1.98.0):
+
+| Phase | Time | ec outcomes |
+|---|---|---|
+| cold 0.4.0, ecd killed at 60 s and started again | 151 s | 175 compiled, 2 lost in flight, 1 no daemon |
+| warm 0.4.0, same binary | 82 s | 175 hits; the 3 the crash lost compiled again |
+| bump to 0.4.1 | 108 s | 177 hits; only the `iets` lib compiled (107 s of the cold build) |
+| 0.4.1 after a clean restart | 74 s | all 178 hits |
+
+The rest of a warm build is binaries, build scripts, proc-macros and the LTO link, which
+are not cacheable. The restart after the kill scanned the unsealed pack back to 498 keys and
+the survey finds no torn, dead or bad records. The store holds 629 MiB of values in 183 MiB
+(0.29×): blocks save 28% (mostly an rlib and its `.rmeta` holding the same metadata) and zstd
+61% of what is left. Across the bump the `iets` outputs (an 80 MiB rlib and a 9 MiB `.rmeta`
+per version) share at most a few MiB of blocks with the old ones: the version is in
+`-C metadata`, so every symbol hash in them changes.
+
 **B1** is running `dups --blocks` on real stores: a builder's local store after a few
 weeks, and a central store. Those numbers decide B-D2 and the block size.
 
