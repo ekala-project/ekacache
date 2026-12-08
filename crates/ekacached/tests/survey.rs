@@ -311,6 +311,18 @@ fn a_block_store_dedup_and_compression() {
     assert!(shown.contains("deduplication"), "{shown}");
     assert!(shown.contains("not named by a live recipe"), "{shown}");
 
+    // the simulation reads the values back whole: at the store's own block size it finds
+    // the store's blocks again
+    let sim = sv.blocks(&[0, 4096], None).unwrap();
+    let (whole, b4) = (&sim.objects[0], &sim.objects[1]);
+    assert_eq!((whole.values, whole.distinct), (3, 3));
+    assert_eq!(whole.raw_bytes, r.recipe_bytes);
+    assert_eq!(whole.today_bytes, r.recipe_bytes);
+    assert_eq!(b4.distinct_bytes, r.referenced_raw_bytes);
+    assert_eq!(b4.refs, r.refs);
+    assert_eq!(sim.all[0].values, 4);
+    assert_eq!(sim.all[0].raw_bytes, r.logical_bytes());
+
     // with a pack of the old format beside it, each part keeps its own counts
     pack(d.path(), 900, &[(b"o/old", b"value", b"")]);
     let mut sv = Survey::new(None);
