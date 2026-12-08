@@ -132,7 +132,7 @@ legacy binary on a cache hit of a trivial `.c` file:
 | `test` | `cargo test --workspace` (unit, vectors, ported legacy tests) | every push |
 | `quint` | `quint verify`/`quint test` on `spec/*.qnt` (unchanged models), then `quint run --out-itf` trace generation and the Rust replay tests | every push |
 | `difftest` | build `legacy` + Rust, then run `tests/difftest` | every push from P1 on |
-| `bench` | hyperfine startup/hit latency vs legacy | nightly; gating from P10 |
+| `bench` | the benchmark suite (`scripts/bench.sh`, [doc/benchmarks.md](../doc/benchmarks.md)); the results are uploaded as a TSV | nightly |
 | `fuzz` | `cargo fuzz` targets for 60 s each (see 12) | nightly |
 | `macos` | `test` + `difftest` on macOS | from P9 |
 | `nixos` | `nix-build -A tests.nixos`: the NixOS module in a three-VM test | every push from R4 |
