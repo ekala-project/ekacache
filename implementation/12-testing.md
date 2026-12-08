@@ -165,6 +165,8 @@ The `spec/` models stay as they are, and are the reference. They are not rewritt
 Not correctness, but they gate P10: `hyperfine` hit latency (`ec` vs `legacy-ec` on a
 trivial `.c`, Rust ecd behind both), ecd GET/PUT throughput, and IDS for 100 paths. The
 target is Rust ≤ legacy + 5% on hit latency, which includes the HELLO round trip (05).
+With legacy gone, these checks are now part of the benchmark suite
+([doc/benchmarks.md](../doc/benchmarks.md)), which covers every layer of a hit.
 
 ## Remote (R1–R4)
 
