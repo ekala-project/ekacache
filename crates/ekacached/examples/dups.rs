@@ -2,7 +2,7 @@
 //! study. Read-only; safe to run against a live store (as a user who can read its packs).
 //!
 //! ```console
-//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] [--blocks[=SIZES]] <dir>...
+//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] [--blocks[=SIZES]] [--zstd-level N] <dir>...
 //! ```
 //!
 //! Pass every directory of **one** store: a local store's tier directories (by default
@@ -19,7 +19,9 @@
 //! comma-separated list of average block sizes in KiB (default `1,2,4,8,16,32`); each row
 //! compares the block store's size (distinct blocks plus recipes) with the values' decoded
 //! size and with what the store holds today, uncompressed and with each distinct block
-//! compressed (zstd level 1). It runs over packs from before B2 only.
+//! compressed (zstd level 1, or `--zstd-level N`; a block that does not shrink counts at its
+//! own length). A B2 store's values are read back whole: inline values as stored, recipes
+//! joined from their blocks.
 //!
 //! Packs of the block store (B2) get a report of their own: live keys inline and as recipes,
 //! their logical bytes, the distinct blocks with their stored and raw bytes, and what
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
     let mut decoded = false;
     let mut top = 10;
     let mut block_sizes: Option<Vec<usize>> = None;
+    let mut level = 1;
     let mut dirs = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -41,6 +44,10 @@ fn main() -> ExitCode {
             Some("--decoded") => decoded = true,
             Some("--top") => match args.next().and_then(|n| n.to_str()?.parse().ok()) {
                 Some(n) => top = n,
+                None => return usage(),
+            },
+            Some("--zstd-level") => match args.next().and_then(|n| n.to_str()?.parse().ok()) {
+                Some(n) => level = n,
                 None => return usage(),
             },
             Some("--blocks") => block_sizes = Some(vec![1, 2, 4, 8, 16, 32]),
@@ -83,11 +90,16 @@ fn main() -> ExitCode {
     if let Some(sizes) = block_sizes {
         let mut avgs = vec![0];
         avgs.extend(sizes.iter().map(|k| k << 10));
-        // zstd level 1 per distinct block, as ecd might store it (the frame's 4-byte header
-        // left out)
-        let zstd = |b: &[u8]| {
-            ekacache_core::frame::encode(b)
-                .map_or(b.len(), |f| f.len() - ekacache_core::frame::HEADER)
+        // zstd per distinct block, as ecd stores it: level 1 is ec's frame without its 4-byte
+        // header
+        let zstd = move |b: &[u8]| {
+            let n = if level == 1 {
+                ekacache_core::frame::encode(b)
+                    .map_or(b.len(), |f| f.len() - ekacache_core::frame::HEADER)
+            } else {
+                zstd::bulk::compress(b, level).map_or(b.len(), |c| c.len())
+            };
+            n.min(b.len())
         };
         match survey.blocks(&avgs, Some(&zstd)) {
             Ok(b) => print!("\n{b}"),
@@ -101,6 +113,8 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: dups [--decoded] [--top N] [--blocks[=KIB,...]] <store dir>...");
+    eprintln!(
+        "usage: dups [--decoded] [--top N] [--blocks[=KIB,...]] [--zstd-level N] <store dir>..."
+    );
     ExitCode::from(2)
 }
