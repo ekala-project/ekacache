@@ -18,10 +18,10 @@ use super::primary::mentions_build_time;
 use super::uncacheable::mentions_incbin;
 use super::{Invocation, is_assembly, is_plain_assembly, stderr};
 use crate::client::Client;
-use crate::log::{self, Outcome};
+use crate::log::Outcome;
 use crate::process::{self, Capture, ProcEnv, RunResult, deterministic};
 use crate::sys;
-use crate::twokey::build_manifest;
+use crate::twokey::{self, build_manifest};
 use crate::util::read_file;
 
 /// The real compiler run plus what it read (`Observed`).
@@ -156,23 +156,6 @@ fn run_observed(compiler: &[u8], inv: &Invocation, env: &mut ProcEnv) -> Observe
     }
 }
 
-/// ADOPTED Q-CLIENT-2: sequential PUTs, each reply checked. The first failure is reported
-/// (`ec: cache put <key> failed`, as in rustc and gocacheprog modes) and the rest are skipped;
-/// the compile is then logged as not stored.
-struct Puts<'a> {
-    client: &'a mut Client,
-    failed: bool,
-}
-
-impl Puts<'_> {
-    fn put(&mut self, key: &[u8], value: &[u8]) {
-        if !self.failed && !self.client.put(key, value) {
-            log::put_failed(key);
-            self.failed = true;
-        }
-    }
-}
-
 fn subject(source: &[u8], tail: &[&[u8]]) -> Vec<u8> {
     let mut s = source.to_vec();
     s.push(b' ');
@@ -281,19 +264,16 @@ pub fn compile_and_store(
                     return (status, Outcome::MissFail, s);
                 }
             };
-        let mut puts = Puts {
-            client,
-            failed: false,
-        };
-        puts.put(&slot::manifest(k1), &manifest.text);
         let status_text =
             u64::try_from(status).map_or_else(|_| status.to_string().into_bytes(), itoa);
-        puts.put(&slot::exit_status(&manifest.result_key), &status_text);
-        puts.put(
-            &slot::stderr(&manifest.result_key),
-            &store.mask_out(&obs.run.captured),
-        );
-        if puts.failed {
+        let k2 = &manifest.result_key;
+        let stderr = store.mask_out(&obs.run.captured);
+        let puts = [
+            (slot::manifest(k1), &manifest.text[..]),
+            (slot::exit_status(k2), &status_text[..]),
+            (slot::stderr(k2), &stderr[..]),
+        ];
+        if !twokey::store(client, &puts) {
             return (status, Outcome::MissFail, missed);
         }
         return (status, Outcome::MissStoredFail, missed);
@@ -318,21 +298,23 @@ pub fn compile_and_store(
         }
     };
     let k2 = &manifest.result_key;
-    let mut puts = Puts {
-        client,
-        failed: false,
-    };
-    puts.put(&slot::manifest(k1), &manifest.text);
-    puts.put(&slot::object(k2), &store.mask_out(object));
-    puts.put(&slot::stderr(k2), &store.mask_out(&obs.run.captured));
+    let object = store.mask_out(object);
+    let stderr = store.mask_out(&obs.run.captured);
     // content mode: the depfile names this build's store paths; the next build must see its own
-    if inv.wants_depfile {
-        puts.put(
-            &slot::depfile(k2),
-            &store.mask_out(&store.mask_for_replay(dep_text)),
-        );
+    let depfile = inv.wants_depfile.then(|| {
+        store
+            .mask_out(&store.mask_for_replay(dep_text))
+            .into_owned()
+    });
+    let mut puts = vec![
+        (slot::manifest(k1), &manifest.text[..]),
+        (slot::object(k2), &object[..]),
+        (slot::stderr(k2), &stderr[..]),
+    ];
+    if let Some(d) = &depfile {
+        puts.push((slot::depfile(k2), &d[..]));
     }
-    if puts.failed {
+    if !twokey::store(client, &puts) {
         return (0, Outcome::MissUnstored, missed);
     }
     (0, Outcome::MissStored, missed)

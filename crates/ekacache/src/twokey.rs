@@ -2,13 +2,15 @@
 //! `manifest.cc:94-178`, `spec/twokey.qnt`).
 //!
 //! The manifest logic itself (k2, `!absent` lines, ADOPTED Q-KEY-3) is `ekacache_core::manifest`; this
-//! module supplies the daemon's `IDS` answers and the `m/<k1>` lookup.
+//! module supplies the daemon's `IDS` answers, the `m/<k1>` lookup and the store's PUTs
+//! (`behaviors/ec-cc-mode.md §Pipelined PUTs`).
 
 use ekacache_core::keys::{RequestKey, ResultKey, slot};
 use ekacache_core::manifest::{self, EnvLookup, Manifest, Unstorable};
 use ekacache_core::store_path::Store;
 
 use crate::client::Client;
+use crate::log;
 
 /// `FindResult(cache, k1)`: `GET m/<k1>`; no value (miss, I/O error, bad frame) is `new-key`,
 /// otherwise `ValidateManifest` gives k2 or `inputs-changed:<path>` / `appeared:<path>`.
@@ -87,6 +89,21 @@ pub fn build_manifest_with_env<I: AsRef<[u8]>, A: AsRef<[u8]>, L: AsRef<[u8]>>(
         env_lines,
         &mut |paths: &[&[u8]]| client.identities(paths),
     )
+}
+
+/// The PUTs of a store, pipelined in one `PutMany` in the given order (ADOPTED 2026-12-08,
+/// `behaviors/ec-cc-mode.md §Pipelined PUTs`). `true` iff every reply was `OK`; otherwise the
+/// first PUT not stored is reported (ADOPTED Q-CLIENT-2, `ec: cache put <key> failed`) and the
+/// connection is dead.
+pub fn store(client: &mut Client, items: &[(Vec<u8>, &[u8])]) -> bool {
+    let stored = client.put_many(items);
+    match items.get(stored) {
+        None => true,
+        Some((key, _)) => {
+            log::put_failed(key);
+            false
+        }
+    }
 }
 
 #[cfg(test)]

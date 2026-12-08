@@ -412,7 +412,8 @@ fn compiled_unstored() {
     );
     assert!(no_put(&d.take_log()));
 
-    // the manifest PUT is refused: reported, nothing else is sent (the connection is dead)
+    // the manifest PUT is refused: reported; the daemon hangs up, so the PUTs pipelined behind
+    // it are never read and nothing else is sent (the connection is dead)
     d.with(|s| s.refuse_put_prefix = Some(b"m/".to_vec()));
     let o = ws.wrap(&d.sock, &args, &[("FAKE_STDERR", "w\n")]);
     assert_eq!(o.status.code(), Some(0));
@@ -427,7 +428,7 @@ fn compiled_unstored() {
         log1("compiled-unstored", "foo-abc new-key")
     );
     assert_eq!(lines(&log).last().unwrap(), &format!("PUT m/{k1}"));
-    // the object PUT is refused: the manifest is stored, the stderr PUT is not sent
+    // the object PUT is refused: the manifest is stored, the stderr PUT is not read
     d.with(|s| s.refuse_put_prefix = Some(b"o/".to_vec()));
     let o = ws.wrap(&d.sock, &args, &[]);
     let log = d.take_log();

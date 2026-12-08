@@ -666,6 +666,37 @@ mod tests {
         assert!(!c.connected());
     }
 
+    /// `PutMany` pipelines: the daemon gets every PUT before it answers any (a client that waited
+    /// for each reply would hang here).
+    #[test]
+    fn put_many_sends_every_put_before_reading() {
+        let (mut c, s) = pair_v(2);
+        let h = std::thread::spawn(move || {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                let hdr = read_line(&mut r);
+                let n: usize = std::str::from_utf8(&hdr[..hdr.len() - 1])
+                    .unwrap()
+                    .rsplit(' ')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; n];
+                r.read_exact(&mut body).unwrap();
+                got.push(body);
+            }
+            (&s).write_all(b"OK\nOK\nOK\n").unwrap();
+            got
+        });
+        let items: [(&[u8], &[u8]); 3] =
+            [(b"m/k", b"manifest"), (b"o/k", b"object"), (b"e/k", b"")];
+        assert_eq!(c.put_many(&items), 3);
+        assert!(c.connected());
+        assert_eq!(h.join().unwrap(), [&b"manifest"[..], b"object", b""]);
+    }
+
     /// §Value encoding (B2): on version 2 a value over `kMaxObjectSize` is not sent; `Put`
     /// returns false and keeps the connection, `PutMany` stops before it. The zeroed buffer is
     /// mapped lazily and never read, so no 2 GiB is touched.

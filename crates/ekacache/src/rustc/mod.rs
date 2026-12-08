@@ -232,14 +232,16 @@ fn compile_and_store(
             }
         };
         let k2 = &manifest.result_key;
-        let stored = put(client, &slot::manifest(l.k1), &manifest.text)
-            && put(
-                client,
-                &slot::object(k2),
-                &pack::pack_files(&info.outputs, &inv.extra_filename),
-            )
-            // Q-RS-2: stderr is stored raw
-            && put(client, &slot::stderr(k2), &run.captured);
+        let blob = pack::pack_files(&info.outputs, &inv.extra_filename);
+        // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw
+        let stored = twokey::store(
+            client,
+            &[
+                (slot::manifest(l.k1), &manifest.text[..]),
+                (slot::object(k2), &blob[..]),
+                (slot::stderr(k2), &run.captured[..]),
+            ],
+        );
         let outcome = if stored {
             Outcome::MissStored
         } else {
@@ -247,15 +249,6 @@ fn compile_and_store(
         };
         (0, outcome, l.missed.clone())
     })
-}
-
-/// A checked PUT (ADOPTED Q-CLIENT-2).
-fn put(client: &mut Client, key: &[u8], value: &[u8]) -> bool {
-    let ok = client.put(key, value);
-    if !ok {
-        log::put_failed(key);
-    }
-    ok
 }
 
 /// `getenv(name)` for a byte-string name.
