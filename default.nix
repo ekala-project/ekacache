@@ -34,6 +34,18 @@ let
     "gfortran"
   ];
 
+  # ec is linked statically on glibc (implementation/16-performance.md B4): it runs once per
+  # compile, so skipping the dynamic loader is time saved on every hit. ec does no NSS lookups
+  # and no dlopen, so static glibc has nothing to load at run time; ecd (getgrnam_r) stays dynamic.
+  staticEc = pkgs.stdenv.hostPlatform.libc == "glibc";
+  # static-only, so the pkg-config probe of zstd-sys (statik) links libzstd.a
+  zstdStatic = pkgs.zstd.override {
+    static = true;
+    buildContrib = false;
+    doCheck = false;
+  };
+  hostTarget = pkgs.stdenv.hostPlatform.rust;
+
   ekacache = pkgs.rustPlatform.buildRustPackage {
     pname = "ekacache";
     version = "0.2.0";
@@ -73,12 +85,38 @@ let
     # EKACACHE_TEST_GCC/EKACACHE_TEST_CLANG
     cargoTestFlags = [ "--workspace" ];
 
+    # ec again, with +crt-static, in its own target dir; --config adds to the rustflags the
+    # cargo setup hook sets for the target rather than replacing them as RUSTFLAGS would
+    postBuild = lib.optionalString staticEc ''
+      PKG_CONFIG_PATH=${lib.getDev zstdStatic}/lib/pkgconfig \
+        ${pkgs.rust.envVars.setEnv} cargo build -j "$NIX_BUILD_CORES" \
+        --target ${hostTarget.rustcTargetSpec} --offline --profile "$cargoBuildType" \
+        --target-dir target/static -p ekacache --bin ec \
+        --config 'target."${hostTarget.rustcTarget}".rustflags = ["-Ctarget-feature=+crt-static", "-Lnative=${pkgs.glibc.static}/lib"]'
+    '';
+
     postInstall = ''
+      ${lib.optionalString staticEc ''
+        install -m755 target/static/${hostTarget.cargoShortTarget}/"$cargoBuildType"/ec "$out/bin/ec"
+      ''}
       moveToOutput bin/ecd "$ekacached"
       mkdir -p "$out/libexec/ekacache"
       for name in ${lib.escapeShellArgs (modes ++ compilers)}; do
         ln -s ../../bin/ec "$out/libexec/ekacache/$name"
       done
+    '';
+
+    # the installed ec has no interpreter and no NEEDED entries, and runs
+    doInstallCheck = staticEc;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      if $READELF -lW "$out/bin/ec" | grep -q INTERP || $READELF -dW "$out/bin/ec" | grep -q NEEDED; then
+        echo "bin/ec is not static:" >&2
+        $READELF -ldW "$out/bin/ec" >&2
+        exit 1
+      fi
+      "$out/bin/ec" --help >/dev/null
+      runHook postInstallCheck
     '';
 
     passthru = {
