@@ -2,7 +2,8 @@
 //! §Get, §Integrity, §load, §Old packs, §moveDown; B2, adopted 2026-12-05): values longer than
 //! `inlineMax` round-trip through spans of blocks and a recipe, shared blocks are stored once,
 //! blocks compress, hints and scans reload them, torn spans keep their complete blocks, lost
-//! and evicted blocks make recipes dangle, bad blocks and recipes are dropped and logged, and
+//! and evicted blocks make recipes dangle, bad blocks and recipes are dropped and logged (also
+//! inside a coalesced read of one PUT's blocks, `implementation/16-performance.md` A1), and
 //! packs of the old format are removed.
 
 // helpers outside #[test] fns: a panic is the failure report
@@ -467,6 +468,94 @@ fn a_bad_block_is_dropped_and_logged() {
     assert!(s.get(b"o/v").is_none());
     assert_eq!(s.dangling(), 1);
     assert_eq!(s.stats().keys, 0);
+}
+
+/// Block `i` of `key`'s value in the store's pack 1, which one PUT wrote: its hash, record
+/// offset, and the value bytes before it (a span's records are in value order).
+fn nth_block(s: &Store, i: usize) -> ([u8; 32], u64, usize) {
+    let snap = s.snapshot();
+    let mut bs: Vec<_> = snap.blocks.iter().filter(|(_, b)| b.pack == 1).collect();
+    bs.sort_by_key(|(_, b)| b.off);
+    let before = bs[..i].iter().map(|(_, b)| b.r as usize).sum();
+    (*bs[i].0, u64::from(bs[i].1.off), before)
+}
+
+fn hex(h: &[u8]) -> String {
+    h.iter().fold(String::new(), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}
+
+// the blocks of one PUT are read together (implementation/16-performance.md A1), but a bad
+// block among them fails the read at that block, after the bytes before it, and is the one
+// dropped and logged (§Integrity)
+#[test]
+fn a_bad_block_inside_a_coalesced_read_is_the_one_that_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = noise(15, 150_000);
+    let (hash, off, before) = {
+        let (s, _cap) = open(dir.path(), 64 << 20);
+        put(&s, b"o/v", &v);
+        let x = nth_block(&s, 6);
+        s.close().unwrap();
+        x
+    };
+    let path = p(dir.path(), "000001.pack");
+    let mut b = std::fs::read(&path).unwrap();
+    b[off as usize + 49 + 5] ^= 1;
+    std::fs::write(&path, &b).unwrap();
+    let (s, cap) = open(dir.path(), 64 << 20);
+    let mut r = s.get(b"o/v").unwrap();
+    let mut out = Vec::new();
+    let e = r.read_to_end(&mut out).unwrap_err();
+    assert!(is_crc_error(&e), "{e}");
+    assert_eq!(out, v[..before]);
+    assert_eq!(
+        cap.strings(),
+        [format!(
+            "crc o/v: block {} mismatch in pack 000001",
+            hex(&hash)
+        )]
+    );
+    assert_eq!(s.crc_errors(), 1);
+    assert!(!s.snapshot().blocks.contains_key(&hash));
+    check_accounting(&s);
+}
+
+// a pack that ends inside a coalesced read: the blocks before the end are delivered, and the
+// first block past it fails as a block too short for its record does
+#[test]
+fn a_pack_cut_short_inside_a_coalesced_read_fails_at_the_first_block_past_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    // one pack per PUT: o/b's recipe, in pack 2, names o/a's blocks in pack 1
+    let (s, cap) = open(dir.path(), 1000);
+    let a = noise(16, 150_000);
+    let mut b = a.clone();
+    b.extend_from_slice(&noise(17, 20_000));
+    put(&s, b"o/a", &a);
+    put(&s, b"o/b", &b);
+    assert_eq!(s.snapshot().index[&b"o/b".to_vec()].pack, 2);
+    let (hash, off, before) = nth_block(&s, 9);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(p(dir.path(), "000001.pack"))
+        .unwrap()
+        .set_len(off + 49 + 100)
+        .unwrap();
+    let mut r = s.get(b"o/b").unwrap();
+    let mut out = Vec::new();
+    let e = r.read_to_end(&mut out).unwrap_err();
+    assert!(is_crc_error(&e), "{e}");
+    assert_eq!(out, b[..before]);
+    assert_eq!(
+        cap.strings(),
+        [format!(
+            "crc o/b: block {} mismatch in pack 000001",
+            hex(&hash)
+        )]
+    );
+    assert_eq!(s.crc_errors(), 1);
 }
 
 // a bad recipe is a miss: the entry goes, counted and logged
