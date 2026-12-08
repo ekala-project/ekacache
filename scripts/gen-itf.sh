@@ -4,6 +4,7 @@
 # header of the test that replays it:
 #
 #   store          crates/ekacached/tests/store_itf.rs
+#   blocks         crates/ekacached/tests/blocks_itf.rs (through a long-trace wrapper)
 #   slots          crates/ekacached/tests/slots_itf.rs (in-process)
 #   slots_socket   crates/ekacached/tests/slots_itf.rs (over ecd's socket)
 #   ecd_protocol  crates/ekacached/tests/protocol_itf.rs (and its long-trace wrapper)
@@ -28,6 +29,8 @@ gen() {
 }
 
 gen store spec/store.qnt --n-traces=100 --max-steps=60 --max-samples=100
+gen blocks tests/itf-wrappers/blocks_long.qnt --step=longStep --invariant=safety \
+  --n-traces=200 --max-steps=60 --max-samples=200
 gen slots --main=slots spec/slots.qnt --invariant=safety \
   --n-traces=200 --max-steps=60 --max-samples=200
 gen slots_socket tests/itf-wrappers/slots_socket.qnt --step=socketStep --invariant=safety \
