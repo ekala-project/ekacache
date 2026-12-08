@@ -166,6 +166,13 @@ link of the binary (47 s), proc-macro crates (about 35 s of compiles on the crit
 led by `prost_derive`, `miette_derive` and `thiserror_impl`) and build scripts (about 12 s).
 Hits take 31 ms on average.
 
+Caching the proc-macros (proposed Q-RS-12, `EKACACHE_RUSTC_PROC_MACRO=1`, 2026-12-08): the
+harness passes with the same binaries in every phase, and nine proc-macros become hits. In an
+all-hits build of 0.4.1 the uncached compile time falls from 111 s to 69 s: the nine took
+41.5 s and now take 0.5 s (`prost_derive` 9.8 s to 66 ms). Wall time barely moves on 24
+cores (77 s against 75 s, with another build loading the machine): the binary's link (49 s)
+waits on the `iets` lib, not on the proc-macros. The store grows 5% (183 to 196 MiB).
+
 **B1** is running `dups --blocks` on real stores: a builder's local store after a few
 weeks, and a central store. Those numbers decide B-D2 and the block size.
 
