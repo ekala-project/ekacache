@@ -108,8 +108,10 @@ enum Src {
     Blocks(Recipe),
 }
 
-/// The most a coalesced read of back-to-back block records takes in one `pread`.
-const RUN_MAX: usize = 256 << 10;
+/// The most a coalesced read of back-to-back block records takes in one `pread`. 128 KiB, not
+/// 256: with 256 KiB `store/get/1M-random` (raw blocks, checked after the read) was slower than
+/// one read per block, and smaller runs gained nothing on compressed values.
+const RUN_MAX: usize = 128 << 10;
 
 /// A recipe's blocks and how far they were read.
 #[derive(Debug, Clone)]
@@ -817,10 +819,10 @@ mod tests {
 
     // a run ends at RUN_MAX bytes, at a gap between records and at another pack
     #[test]
-    fn runs_end_at_256k_a_gap_and_another_pack() {
+    fn runs_end_at_run_max_a_gap_and_another_pack() {
         let mut p = Pack::new(1);
         let mut q = Pack::new(2);
-        // raw blocks of 4096 bytes: 4145-byte records, 63 to a run
+        // raw blocks of 4096 bytes: 4145-byte records, RUN_MAX / 4145 to a run
         let raws: Vec<Vec<u8>> = (0..120).map(|i| bytes(i, 4096, false)).collect();
         let mut blks = Vec::new();
         for (i, r) in raws.iter().enumerate() {
@@ -838,15 +840,15 @@ mod tests {
             assert!(stop.is_none(), "step {step}");
             assert_eq!(out, raws.concat(), "step {step}");
         }
-        assert_eq!(
-            runs(&blks),
-            [
-                (0, 0, 63 * rec),
-                (63, 63 * rec as u64, 37 * rec),
-                (100, 100 * rec as u64 + 10, 10 * rec),
-                (110, 0, 10 * rec),
-            ]
-        );
+        let per = RUN_MAX / rec;
+        assert!(per < 50);
+        let mut want: Vec<_> = (0..100)
+            .step_by(per)
+            .map(|i| (i, (i * rec) as u64, per.min(100 - i) * rec))
+            .collect();
+        want.push((100, 100 * rec as u64 + 10, 10 * rec));
+        want.push((110, 0, 10 * rec));
+        assert_eq!(runs(&blks), want);
     }
 
     // a block named again is served from the run that holds it; a run follows the recipe, so
@@ -879,8 +881,12 @@ mod tests {
     // failure is that block's
     #[test]
     fn a_coalesced_read_cut_short_falls_back_to_single_blocks() {
-        // 4145-byte records, 63 to a run: a cut in the first run and one in the second
-        for (cut_block, whole) in [(12, 0), (80, 63)] {
+        // 4145-byte records, RUN_MAX / 4145 to a run: a cut in the first run and one in a later
+        // run; `whole` blocks are read in whole runs before the cut's run comes up short
+        let per = RUN_MAX / 4145;
+        assert!(per < 80);
+        for cut_block in [12, 80] {
+            let whole = cut_block / per * per;
             let mut p = Pack::new(1);
             let raws: Vec<Vec<u8>> = (0..100).map(|i| bytes(i, 4096, false)).collect();
             let blks: Vec<Blk> = raws.iter().map(|r| p.add(r)).collect();
@@ -896,7 +902,10 @@ mod tests {
                 assert_eq!(bad(bs.read(&mut [0; 10]).err().as_ref()), Some(cut_block));
             }
             // the runs before the cut are read whole, then one block at a time up to it
-            let mut want: Vec<_> = (0..whole / 63).map(|i| (i, 0, 63 * 4145)).collect();
+            let mut want: Vec<_> = (0..whole)
+                .step_by(per)
+                .map(|i| (i, (i * 4145) as u64, per * 4145))
+                .collect();
             want.extend((whole..cut_block).map(|i| (i, i as u64 * 4145, 4145)));
             assert_eq!(runs(&blks), want, "cut in block {cut_block}");
         }
