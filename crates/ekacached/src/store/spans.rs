@@ -22,7 +22,7 @@ use super::record::{
     recipe_record, span_head,
 };
 use super::write::{
-    Body, end_reservation, index, kick_if_over, presync_before_rotate, publish_failed,
+    Body, Range, end_reservation, index, kick_if_over, presync_before_rotate, publish_failed,
     reserve_range, seal_if_done,
 };
 use super::{BLOCK_MAX, Shared};
@@ -202,6 +202,29 @@ pub(crate) fn put_blocks(
     body: &Body,
     writer: &[u8],
 ) -> Result<(), GoErr> {
+    let prep = prepare(s, size, body)?;
+    let mut span = reserve(s, prep, key, size, writer)?;
+    let res = loop {
+        match span.write_next(body) {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            Err(e) => break Err(e),
+        }
+    };
+    publish(s, span, res)
+}
+
+/// What steps 0-2 leave for step 3.
+pub(crate) struct Prep {
+    cuts: Vec<Cut>,
+    uniq: Vec<Cut>,
+    probed: Vec<Cut>,
+    compressed: HashMap<Hash, Stored>,
+    spool: Option<(File, Vec<u8>, u64)>,
+}
+
+/// Steps 0-2: cut and hash, probe, compress.
+pub(crate) fn prepare(s: &Shared, size: i64, body: &Body) -> Result<Prep, GoErr> {
     // 0. cut and hash, without the lock
     let cuts = cut_body(body, size as u64)?;
     let uniq = distinct(&cuts);
@@ -227,8 +250,53 @@ pub(crate) fn put_blocks(
     for c in &probed {
         compressed.insert(c.hash, compress(body, c, &mut spool, s, &mut buf)?);
     }
+    Ok(Prep {
+        cuts,
+        uniq,
+        probed,
+        compressed,
+        spool,
+    })
+}
 
-    // 3. reserve, under the exclusive lock
+/// A reserved span: its header is written, its records are written by [`Span::write_next`].
+pub(crate) struct Span {
+    range: Range,
+    /// the span's length, header included
+    n: i64,
+    fresh: Vec<Fresh>,
+    hashes: Vec<Hash>,
+    spool: Option<(File, Vec<u8>, u64)>,
+    key: Vec<u8>,
+    writer: Vec<u8>,
+    size: i64,
+    rec_head: usize,
+    recipe_len: usize,
+    /// records written so far (blocks, then the recipe)
+    done: usize,
+    /// where the next record goes
+    at: u64,
+    placed: Vec<(Hash, Bloc)>,
+    /// raw bytes of the blocks written, for the error message
+    written: u64,
+}
+
+/// Step 3, under the exclusive lock: decide again which blocks are fresh, reserve the span and
+/// write its header.
+pub(crate) fn reserve(
+    s: &Shared,
+    prep: Prep,
+    key: &[u8],
+    size: i64,
+    writer: &[u8],
+) -> Result<Span, GoErr> {
+    let Prep {
+        cuts,
+        uniq,
+        probed,
+        mut compressed,
+        spool,
+    } = prep;
     let rec_head = REC_HEADER + writer.len() + key.len();
     let recipe_len = 8 + 32 * cuts.len();
     let estimate: i64 = probed
@@ -264,79 +332,120 @@ pub(crate) fn put_blocks(
     let n = (SPAN_HEADER as u64 + body_len) as i64;
     let range = reserve_range(s, &mut inner, n, writer, |_| span_head(body_len).to_vec())?;
     drop(inner);
+    let at = range.at + SPAN_HEADER as u64;
+    let placed = Vec::with_capacity(fresh.len());
+    Ok(Span {
+        range,
+        n,
+        fresh,
+        hashes: cuts.iter().map(|c| c.hash).collect(),
+        spool,
+        key: key.to_vec(),
+        writer: writer.to_vec(),
+        size,
+        rec_head,
+        recipe_len,
+        done: 0,
+        at,
+        placed,
+        written: 0,
+    })
+}
 
-    // 4. write, without the lock
-    let mut at = range.at + SPAN_HEADER as u64;
-    let mut placed: Vec<(Hash, Bloc)> = Vec::with_capacity(fresh.len());
-    let mut written = 0u64;
-    let mut res: Result<(), GoErr> = Ok(());
-    let mut rec = Vec::with_capacity(BLOCK_HEADER + BLOCK_MAX);
-    for f in &fresh {
-        let r = f.cut.len;
-        let stored_len = f.stored.len(r) as usize;
-        rec.clear();
-        rec.resize(BLOCK_HEADER + stored_len, 0);
-        let got = match &f.stored {
-            Stored::Raw => read_at(body, f.cut.off, &mut rec[BLOCK_HEADER..]),
-            Stored::Mem(z) => {
-                rec[BLOCK_HEADER..].copy_from_slice(z);
-                Ok(())
+impl Span {
+    /// The pack and offset of the span header.
+    pub(crate) fn place(&self) -> (u32, u64) {
+        (self.range.pack, self.range.at)
+    }
+
+    /// The span's length, header included.
+    pub(crate) fn len(&self) -> i64 {
+        self.n
+    }
+
+    /// The hashes of the block records the span holds, in order.
+    pub(crate) fn fresh(&self) -> Vec<Hash> {
+        self.fresh.iter().map(|f| f.cut.hash).collect()
+    }
+
+    /// The records of the span (its blocks, then the recipe) and how many are written.
+    pub(crate) fn progress(&self) -> (usize, usize) {
+        (self.fresh.len() + 1, self.done)
+    }
+
+    /// Step 4, without the lock: write the next record. `Ok(true)` once the recipe is written.
+    pub(crate) fn write_next(&mut self, body: &Body) -> Result<bool, GoErr> {
+        if let Some(f) = self.fresh.get(self.done) {
+            let r = f.cut.len;
+            let stored_len = f.stored.len(r) as usize;
+            let mut rec = vec![0u8; BLOCK_HEADER + stored_len];
+            match &f.stored {
+                Stored::Raw => read_at(body, f.cut.off, &mut rec[BLOCK_HEADER..])?,
+                Stored::Mem(z) => rec[BLOCK_HEADER..].copy_from_slice(z),
+                Stored::Spool { off, .. } => match &self.spool {
+                    Some((file, name, _)) => file
+                        .read_exact_at(&mut rec[BLOCK_HEADER..], *off)
+                        .map_err(|e| GoErr::path("read", name, &e))?,
+                    None => return Err(GoErr::eof()),
+                },
             }
-            Stored::Spool { off, .. } => match &spool {
-                Some((file, name, _)) => file
-                    .read_exact_at(&mut rec[BLOCK_HEADER..], *off)
-                    .map_err(|e| GoErr::path("read", name, &e)),
-                None => Err(GoErr::eof()),
-            },
-        };
-        if let Err(e) = got {
-            res = Err(e);
-            break;
+            let head = block_head(r, f.stored.flags(), &f.cut.hash, &rec[BLOCK_HEADER..]);
+            rec[..BLOCK_HEADER].copy_from_slice(&head);
+            gofs::write_all_at(&self.range.file, &self.range.path, &rec, self.at).1?;
+            self.placed.push((
+                f.cut.hash,
+                Bloc {
+                    pack: self.range.pack,
+                    off: self.at as u32,
+                    s: stored_len as u32,
+                    r,
+                    flags: f.stored.flags(),
+                },
+            ));
+            self.written += u64::from(r);
+            self.at += rec.len() as u64;
+            self.done += 1;
+            return Ok(false);
         }
-        let head = block_head(r, f.stored.flags(), &f.cut.hash, &rec[BLOCK_HEADER..]);
-        rec[..BLOCK_HEADER].copy_from_slice(&head);
-        if let (_, Err(e)) = gofs::write_all_at(&range.file, &range.path, &rec, at) {
-            res = Err(e);
-            break;
+        if self.done > self.fresh.len() {
+            return Ok(true);
         }
-        placed.push((
-            f.cut.hash,
-            Bloc {
-                pack: range.pack,
-                off: at as u32,
-                s: stored_len as u32,
-                r,
-                flags: f.stored.flags(),
-            },
-        ));
-        written += u64::from(r);
-        at += rec.len() as u64;
+        let recipe = recipe_record(
+            self.range.time,
+            &self.writer,
+            &self.key,
+            self.size as u64,
+            &self.hashes,
+        );
+        gofs::write_all_at(&self.range.file, &self.range.path, &recipe, self.at).1?;
+        self.at += recipe.len() as u64;
+        self.done += 1;
+        self.spool = None;
+        Ok(true)
     }
-    let recipe_at = at;
-    if res.is_ok() {
-        let hashes: Vec<Hash> = cuts.iter().map(|c| c.hash).collect();
-        let recipe = recipe_record(range.time, writer, key, size as u64, &hashes);
-        res = gofs::write_all_at(&range.file, &range.path, &recipe, recipe_at).1;
-    }
-    drop(spool);
+}
 
-    // 5. publish, under the exclusive lock
+/// Step 5, under the exclusive lock: after a failed write (`res`) give the range back or mark
+/// the span dead (`EKSD`); else index the new blocks (unless a tier-0 copy already is), then
+/// the key, and seal the pack if this was its last reservation.
+pub(crate) fn publish(s: &Shared, span: Span, res: Result<(), GoErr>) -> Result<(), GoErr> {
     let mut inner = s.write();
+    let range = &span.range;
     end_reservation(&mut inner, range.pack);
     if let Err(e) = res {
-        let r = (range.pack, &*range.file, &range.path[..], range.at, n);
+        let r = (range.pack, &*range.file, &range.path[..], range.at, span.n);
         return Err(publish_failed(
             s,
             &mut inner,
             r,
             MAGIC_SPAN_DEAD,
-            key,
-            written,
-            size,
+            &span.key,
+            span.written,
+            span.size,
             Some(e),
         ));
     }
-    for (h, b) in placed {
+    for (h, b) in span.placed {
         let index_it = inner
             .blocks
             .get(&h)
@@ -346,15 +455,17 @@ pub(crate) fn put_blocks(
             inner.block_insert(&h, b);
         }
     }
+    // the recipe is the last record: it starts where the blocks end
+    let recipe_at = span.at - (span.rec_head + span.recipe_len) as u64;
     let loc = Loc {
         pack: range.pack,
-        off: (recipe_at + rec_head as u64) as u32,
-        len: recipe_len as u32,
+        off: (recipe_at + span.rec_head as u64) as u32,
+        len: span.recipe_len as u32,
         writer: range.writer,
         time: range.time,
         recipe: true,
     };
-    index(s, &mut inner, key, loc);
+    index(s, &mut inner, &span.key, loc);
     seal_if_done(s, &mut inner, range.pack);
     kick_if_over(s, &inner);
     Ok(())

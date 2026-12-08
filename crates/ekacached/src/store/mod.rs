@@ -460,6 +460,50 @@ pub enum DemoteStep {
     Failed(u32),
 }
 
+/// A PUT of a value over `INLINE_MAX` between `putBlocks` steps 3 and 5
+/// ([`Store::reserve_blocks`]; the model replay).
+pub struct SpanPut {
+    span: spans::Span,
+    body: Body,
+}
+
+impl fmt::Debug for SpanPut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (pack, at) = self.span.place();
+        f.debug_struct("SpanPut")
+            .field("pack", &pack)
+            .field("at", &at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpanPut {
+    /// The pack the span is in.
+    pub fn pack(&self) -> u32 {
+        self.span.place().0
+    }
+
+    /// The offset of the span header.
+    pub fn offset(&self) -> u64 {
+        self.span.place().1
+    }
+
+    /// The span's length, header included.
+    pub fn span_len(&self) -> i64 {
+        self.span.len()
+    }
+
+    /// The hashes of the block records the span holds, in order.
+    pub fn fresh(&self) -> Vec<Hash> {
+        self.span.fresh()
+    }
+
+    /// The span's records (its blocks, then the recipe) and how many are written.
+    pub fn progress(&self) -> (usize, usize) {
+        self.span.progress()
+    }
+}
+
 /// A copy of the store's state for tests and the model replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -564,6 +608,62 @@ impl Store {
     /// Step 3: publish what [`Reservation::write`] wrote.
     pub fn publish(&self, w: Written) -> Result<(), GoErr> {
         write::publish(&self.shared, w)
+    }
+
+    /// Steps 0-3 of `putBlocks` on their own (the model replay: `spec/blocks.qnt` `doReserve`):
+    /// cut, probe, compress, then reserve the span and write its header (`ecd-store.md` §Put).
+    pub fn reserve_blocks(&self, key: &[u8], value: Vec<u8>) -> Result<SpanPut, GoErr> {
+        let size = i64::try_from(value.len()).unwrap_or(i64::MAX);
+        validate_put(key, size)?;
+        if size <= INLINE_MAX {
+            return Err(GoErr::msg("bad put"));
+        }
+        let body = Body::Mem(value);
+        let prep = spans::prepare(&self.shared, size, &body)?;
+        let span = spans::reserve(&self.shared, prep, key, size, b"")?;
+        Ok(SpanPut { span, body })
+    }
+
+    /// Step 4 for one record of the span (`doWrite`): `Ok(true)` once the recipe is written.
+    pub fn write_next(&self, p: &mut SpanPut) -> Result<bool, GoErr> {
+        p.span.write_next(&p.body)
+    }
+
+    /// Step 5 (`doPublish`). A span not completely written fails as if its next write had.
+    pub fn publish_blocks(&self, p: SpanPut) -> Result<(), GoErr> {
+        let (n, done) = p.span.progress();
+        let res = if done == n {
+            Ok(())
+        } else {
+            Err(GoErr::msg("not written"))
+        };
+        spans::publish(&self.shared, p.span, res)
+    }
+
+    /// Step 5 after a failed write (`doFail`): the range is given back or the span marked dead.
+    pub fn fail_blocks(&self, p: SpanPut, err: GoErr) -> GoErr {
+        match spans::publish(&self.shared, p.span, Err(err)) {
+            Err(e) => e,
+            Ok(()) => GoErr::msg("published"),
+        }
+    }
+
+    /// Rotate now if the active pack is not empty, as a reservation that does not fit would
+    /// (the model replay, whose pack limit counts abstract lengths).
+    pub fn rotate_now(&self) -> Result<(), GoErr> {
+        let mut inner = self.shared.write();
+        let Some(active) = inner.active else {
+            return Err(GoErr::msg("store closed"));
+        };
+        if inner.packs.get(&active).is_none_or(|p| p.size == 0) {
+            return Ok(());
+        }
+        write::rotate(&self.shared, &mut inner, active.wrapping_add(1))
+    }
+
+    /// `moveDown(id)` whatever `victim()` would pick (the model replay: `demote`, `evict`).
+    pub fn move_down(&self, id: u32) -> Result<(), GoErr> {
+        demote::move_down(&self.shared, id)
     }
 
     /// GETs that found a bad record since the store opened.
