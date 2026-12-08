@@ -135,4 +135,5 @@ The plan does not resolve these. Each blocks only the item named:
 | [13-rollout.md](13-rollout.md) | packaging, mixed fleets, cutover, legacy removal, TODO list |
 | [14-ecd-remote.md](14-ecd-remote.md) | ecd as a networked, multi-client cache: prior art, requirements, architecture, decisions of 2026-11-30, phases R1–R5 |
 | [15-block-store.md](15-block-store.md) | a content-addressed block store: decisions of 2026-12-04, the measurements, a design sketch (not adopted), phases B0–B4 |
+| [16-performance.md](16-performance.md) | performance review of 2026-12-08: where a hit spends its time, ranked improvements, the ones that need sign-off |
 | [STATUS.md](STATUS.md) | what is done per phase, test and performance results, decisions awaiting sign-off |
