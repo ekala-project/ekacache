@@ -1,0 +1,231 @@
+# 16. Performance review
+
+Status: review done 2026-12-08 against main at `4d1150d`, with the benchmark suite of
+[doc/benchmarks.md](../doc/benchmarks.md). Only the pipelined PUTs (§E) are implemented. Items marked
+**needs sign-off** change something a behaviour doc specifies and wait for adoption
+(`behaviors/README.md` §Adopted changes). The rest leave every byte, key, message and on-disk
+format as it is.
+
+## Where a hit spends its time
+
+Measured on an otherwise quiet Ryzen AI 9 HX 370 (`scripts/bench.sh`, medians):
+
+| Benchmark | Time | Reading |
+|---|---|---|
+| `e2e/baseline/spawn-true` | 0.86 ms | the floor: fork, exec and the loader, for any process |
+| `e2e/cc/hit/trivial` | 1.20 ms | so ec's own work on a trivial hit is about 0.35 ms |
+| `e2e/cc/hit/300-headers` | 2.16 ms | 300 tree headers read and hashed |
+| `e2e/rustc/hit/lib` (1.6 MiB rlib + 0.45 MiB rmeta) | 12.4 ms | almost all of it waiting for ecd to send the value |
+| `daemon/connect+hello` | 28 µs | per ec process |
+| `daemon/get/64B` vs `daemon/get/4K` | 18.5 µs vs 25.9 µs | an inline record vs the smallest block recipe |
+| `store/get/2047B` | 1.5 µs | one inline record |
+| `store/get/4K` | 6.8 µs | the smallest recipe: 4.6× the time for 2× the bytes |
+| `store/get/1M` (object-like) | 1.89 ms, 528 MiB/s | |
+| `store/get/1M-random` (raw blocks) | 0.48 ms, 2.0 GiB/s | same reads without zstd: decompression setup is ~75% of the cost |
+| `daemon/get/1M` | 2.5 ms, 396 MiB/s | |
+| `daemon/get/4K`, 64 pipelined | 9.4 µs per GET | STATUS.md had 4 µs before B2 |
+| `store/rotate/worst-concurrent-get` | 2.9 ms | a GET that overlaps a seal waits for all of it |
+
+The block store (B2) made every value above 2047 B a recipe. Most objects, and every rlib, are
+above it. The recipe read path is now the largest cost on a hit, and the rustc hit shows it
+end to end: strace shows ec's reads arriving at about 64 KiB per millisecond.
+
+## A. ecd: the recipe read path (largest gain on hits)
+
+**A1. One `pread`, three allocations and a new zstd context per 4 KiB block**
+(`store/read.rs` `load_block`, `read_blocks`).
+
+- `zstd::bulk::decompress` builds and frees a `DCtx` on every call (`bulk::decompress` is
+  `Decompressor::new()?.decompress()`). `load_block` also allocates `vec![0; 49 + s]` and the
+  output `Vec`, drains the header off raw blocks (a memmove), and `read_blocks` copies the
+  result once more into the caller's buffer.
+- **Change:**
+  - Keep one `zstd::bulk::Decompressor` per `ValueReader` (or thread-local), and
+    `decompress_to_buffer` straight into the caller's buffer when it has room.
+  - Read runs of blocks that are contiguous in one pack (a fresh PUT writes a value's blocks
+    back to back) with one `pread` into a reused buffer of up to 256 KiB. Still check each
+    block's header, hash and CRC on its own slice, so a failure is still attributed per block.
+    Fall back to per-block reads when a coalesced read comes up short.
+- **Expected:** `store/get/1M` towards `store/get/1M-random` (about 4×), `store/get/4K` about
+  2×, and the rustc hit roughly halved.
+- **Spec:** `ecd-store.md` §Integrity requires that each block is read whole and checked
+  before its bytes are delivered. This keeps that. Recency is unchanged.
+- **Benchmarks:** `store/get/*`, `daemon/get/*`, `e2e/rustc/hit/*`.
+
+**A2. `contains` (HAS, read-ahead) resolves the whole recipe** (`read.rs` `contains` →
+`resolve_recipe`). `store/contains/recipe-1M` costs about 25–40 µs, against 0.15 µs for an
+inline value. The recipe read is spec'd (§Get looks the blocks up). A1's reused buffers make
+it cheaper, but it stays proportional to the block count. Benchmark: `store/contains/*`.
+
+**A3. The GET header and body go out in two writes** (`server/mod.rs` `get`: `write`,
+`flush`, then `write_all(&buf)`; the same in `net/mod.rs` for TLS).
+
+- **Change:** send `OK n\n` and the first chunk in one `write_vectored`.
+- **Expected:** one syscall, and often one client wakeup, per hit: about 1–3 µs.
+- **Spec:** `ecd-protocol.md` §GET says "write and flush the header". The bytes and their
+  order are identical, and Q-PROTO-8 (a hang-up after the header) still happens the same way.
+  Arguably not observable; **ask for a wording sign-off.**
+
+**A4. Per-GET allocations.** `lookup` copies the key (`key.to_vec()`), `read_chunk` zero-fills
+a fresh buffer of up to 256 KiB on every GET, and `format!("OK {}\n")` allocates. Keep a chunk
+buffer on `Conn`, read into its spare capacity, and format the length into a stack buffer.
+Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones.
+
+**A5. `block_in_place` for every GET, HAS and PUT** (`server::blocking`). It hands the worker
+core to another thread (a futex wake) even for a page-cache hit. A fast path could do the
+index lookup and the first `pread` inline with `preadv2(RWF_NOWAIT)`, and fall back to
+`blocking` on `EAGAIN`. Expected about 3 µs per GET, more pipelined. It is a threading-model
+change (decision 6 in STATUS.md), so measure it with `daemon/get/*-concurrent-*` before and
+after. No behaviour change.
+
+**A6. A small hit does two `pread`s** (`read.rs` `start` reads the head, then the value is read
+separately). When the whole record fits in a chunk, read head and value in one `pread`, check,
+and hand back the slice. About 0.5–1 µs. §Integrity is unchanged.
+
+## B. ec: receiving and restoring values
+
+**B1. `Client::recv_exactly` grows its `Vec` by doubling from 1 MiB** and copies every byte
+through the 64 KiB staging buffer (`client.rs`). `ec/client/get/64M` runs at 2.0 GiB/s against
+6.8 GiB/s for 1 MiB.
+
+- **Change:** drain the staging buffer, then `read` straight into the `Vec`'s spare capacity,
+  growing geometrically from a larger first step (4–16 MiB). Keep the 1 MiB cap on the
+  *first* allocation so a hostile length still cannot reserve 2 GiB up front.
+- **Expected:** about 2 fewer copies of each value: several ms on a large rlib hit.
+- **Benchmark:** `ec/client/get/*`.
+
+**B2. `unmask_out(…).into_owned()` copies the object, the depfile and stderr** even when the
+`Cow` is borrowed, which it always is in path mode (`cc/lookup.rs`). Take the `Vec` back when
+borrowed. About 60–100 µs per MB of object. The bytes are unchanged.
+
+**B3. `unpack_files` sets permissions by path after the rename** (`rustc/pack.rs`,
+`util::write_file`). `fchmod` on the open fd before the rename saves a path lookup per file and
+gives the same final mode. Small; benchmark `ec/rustc/unpack_files/28M`.
+
+**B4. Static linking of `ec`** (`default.nix`, release flags). On every invocation the dynamic
+loader maps libzstd and libgcc_s, applies about 540 relocations and probes about 22 hwcaps
+paths, roughly 100–150 µs. That is a third of ec's own 0.35 ms on a trivial hit. ec does no
+NSS lookups or `dlopen`, so `+crt-static` with a static libzstd is safe. It is a build change
+only; benchmark `e2e/cc/hit/trivial` and `e2e/ec/help`.
+
+**B5. Read the HELLO reply later** (`client.rs` `connect`, `cc/mod.rs`). Send `HELLO 2` on
+connect, and read its reply just before the first request, so the round trip overlaps the
+toolchain canonicalisation and k1 hashing. `ec-cache-client.md` §Version negotiation forbids
+pipelining requests behind HELLO, not delaying the read. Up to the full 28 µs
+(`daemon/connect+hello`). Every failure path must still reach the uncached run.
+
+## C. ec: keys and manifests (content mode, large builds)
+
+**C1. `mask_hashes` and `resolve_all` are quadratic** (`store_path.rs`: `t.splice` per hit
+moves the whole tail). `mask/hashes/depfile-300` runs at 192 MiB/s, against 7 GiB/s for
+`mask_random_names` over the same text. A C++ depfile naming about 1000 store paths costs
+milliseconds per hit in content mode. Build the output in one pass. A 32-character hash never
+contains `/`, so resuming at `h + 1` gives the same result as skipping the hash. Check with the
+`ec-keys.md` vectors plus a proptest against the old function.
+
+**C2. Validation costs about 0.8 µs per manifest line** (`manifest/validate/300-store-paths`:
+232 µs). Each line allocates a resolved path (`parse`), an id (`S:` + path), and
+`Hasher::field` makes a `to_string` for the length prefix. Format lengths into a stack buffer,
+borrow the path when `resolve` returns it unchanged, and compare the `S:` id without building
+it. Expected about 2× on validation, which is 10% of a hit with 300 store headers.
+
+**C3. rustc `--extern` files are read whole and, in content mode, copied again by `mask_out`
+before hashing** (`rustc/key.rs` → `Store::input_id_with` → `content_id`).
+
+- **Change:** stream the file through a reused buffer, and feed `mask_out`'s pieces straight
+  into the hasher (the placeholder in place of each hit, carrying `needle.len() - 1` bytes
+  across chunk ends). The digest is unchanged, because BLAKE3 is incremental.
+- **Expected:** removes an allocation the size of the file and one or two copies of it per
+  extern.
+- **Needs sign-off:** an IDS prefetch for store-path externs (a bigger IDS request).
+
+**C4. Smaller allocations, worth taking together:**
+- `Env::raw_entries` copies every `k=v` for `key_environment`;
+- `Store::key` builds three `Vec`s per argument (`mask/key/store-arg` takes 1.2 µs);
+- `replace_all` allocates when nothing matches;
+- `build_with_env` stats each `!` path before deduplicating it.
+
+Each costs microseconds.
+
+## D. ecd: throughput, tail latency, start-up
+
+**D1. Rotation and eviction hold the write lock through the seal** (`write.rs` `write_hint`,
+`demote.rs`). That covers the fsyncs and a walk of the whole index and block map.
+`store/rotate/worst-concurrent-get` equals the whole seal (2.9 ms with 200k keys) and grows
+with the key count. Q-STORE-12 allows a per-pack key set, which removes the map walk.
+**Needs sign-off:** moving the hint write or the unlink outside the lock changes what a hint
+may contain and the order in §moveDown.
+
+**D2. The PUT block path** (`spans.rs`) builds a new zstd `CCtx` per block and makes one
+`pwrite` per block record. A reused `bulk::Compressor` at level 1 gives the same frames, and
+batched pwrites of consecutive records give the same bytes. Expected 1.5–3× on
+`store/put/64K` and `store/put/1M`. It is off the hit path.
+
+**D3. Start-up hint load** (`load.rs`): per-entry `Vec`s for writer and key, a key copy into the
+index, the writer interned (and hashed) for every entry, and no `reserve`.
+`store/load/200k-keys` takes 146 ms, so a store of a few million keys takes seconds to open.
+Read the hint in large buffers, build each key once, cache the last writer and reserve from
+the hint size. §load and Q-STORE-15 still hold.
+
+**D4. Index hashing:** SipHash on every map, and a publish hashes the key four or five times
+(`get`, `unindex`, `remove`, `insert`, prefixes). Use the `entry` API. A seeded faster hasher
+(foldhash) needs a new dependency and an `01-workspace.md` row. Central-store keys are
+client-chosen, so keep the hasher seeded.
+
+**D5. Cold IDS hashes files one at a time** in one blocking call (`server/mod.rs`,
+`identity.rs`). Hashing the batch on a few threads keeps the answer order and the output.
+`hash_reader` also zero-fills a 64 KiB buffer per file. `daemon/ids/100-cold`: 1.3 ms.
+
+**D6. The central server re-frames every GET hit** at zstd level 1 (`net/mod.rs`,
+`framing::frame_value`: `framing/frame_value/1M` takes 5.8 ms). An LRU of framed bytes keyed
+by record location would give the same bytes, because level-1 one-shot compression is
+deterministic. **Needs sign-off:** a network protocol version with raw bodies would change
+§Bodies.
+
+**D7. Small items:**
+- `bufio::memchr` and gocache's `LineReader` scan byte by byte; the `memchr` crate is already
+  a dependency, and Go bodies can be megabytes on one line.
+- `frame::encode` compresses into a temporary and copies it.
+- `framing::read_all` zero-fills 64 KiB for any value.
+- Each connection allocates and zero-fills a 64 KiB read buffer.
+
+## E. Needs sign-off (larger, behaviour-visible)
+
+| Change | Saves | Spec it touches |
+|---|---|---|
+| Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing |
+| Hint write and pack unlink outside the store lock | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
+| Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies |
+| A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state |
+
+Decided on 2026-12-08:
+
+- **Adopted and done:** the PUTs of a cc or rustc store are pipelined in one `PutMany`
+  (`behaviors/ec-cc-mode.md` §Pipelined PUTs). That saves 2–3 round trips per miss, so tens
+  of µs against a compile of tens of ms; no benchmark resolves it.
+- **Declined:** sending `GET r/…` before the manifest is validated. It would have saved a
+  round trip in content mode, but on `inputs-changed` the daemon would serve GETs for a
+  result that is not used. That changes the hit counters, recency and read-through.
+
+## Already good
+
+Leave these as they are:
+- CRC32C is hardware-accelerated (`crc32c/1M`: 12.6 GiB/s).
+- BLAKE3 uses SIMD (3 GiB/s single-threaded).
+- Request parsing does not allocate.
+- The four result GETs go out in one write.
+- IDS is batched.
+- Path mode never opens store files.
+- A hit spawns no process.
+- There is no fsync on the ec side.
+- Counters are relaxed atomics.
+- Logging costs nothing unless enabled.
+
+## Suggested order
+
+1. A1, measured with `store/get/*` and `e2e/rustc/*`: the largest hit-path gain, and it
+   restores the pre-B2 latency for objects above 2 KiB.
+2. B1 and B2, the cheap copies on ec's side.
+3. A3, A4, A6 and C2, small per-hit costs.
+4. B4, a build-only change worth a third of ec's own hit time.
+5. D1 and D3, tail latency and start-up as stores grow.
