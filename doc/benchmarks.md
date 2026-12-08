@@ -54,7 +54,10 @@ says `faster` or `slower` only when the change is larger than half the wider of 
 p10–p90 spreads (at least 2%). Otherwise it says `~`.
 
 Run on a quiet machine. A parallel build roughly doubles every process-level number, and the
-spread column shows it. The suite does not drop the page cache, so store reads are
+spread column shows it. On a CPU with two kinds of core, pin the run to one kind. The Ryzen AI 9
+HX 370 has four Zen 5 cores (CPUs 0–3, with 12–15 as their SMT siblings) and eight Zen 5c cores
+at two thirds of the clock. An unpinned run lands on either, so a median can move by 1.5–2×
+between runs. `taskset -c 0-3 scripts/bench.sh …` keeps it on the fast cores. The suite does not drop the page cache, so store reads are
 page-cache reads, which is the common case for a hit.
 
 ## What each group measures
