@@ -9,6 +9,7 @@ repeating them.
 | [development.md](development.md) | you are building, testing or debugging CI |
 | [conventions.md](conventions.md) | you are about to write code |
 | [recipes.md](recipes.md) | you are fixing a bug, matching a quirk, adding a test or changing behaviour |
+| [benchmarks.md](benchmarks.md) | you are measuring or changing performance |
 
 The detailed sources, in order of authority:
 

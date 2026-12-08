@@ -33,7 +33,7 @@ The full description is in [12-testing.md](../implementation/12-testing.md).
 | L2 ported tests | the C++/Go unit tests of jig and jigd, ported (the originals went with `legacy/`, last at `86ea083`) | `legacy_port.rs`, `legacy_store.rs`, `serve.rs`, `identity.rs` |
 | L4 Quint MBT | replay ITF traces from `spec/` against the code | `*_itf.rs`, `nix_store_quint.rs`, `gocache_mbt.rs`, `scripts/gen-itf.sh` |
 | L5 fuzzing | 12 targets, no panics and oracle checks | `fuzz/`, `scripts/fuzz.sh` |
-| perf | hit latency and daemon round trips | `scripts/bench.sh` |
+| perf | every layer of a hit, from hashing and the store to whole ec processes ([benchmarks.md](benchmarks.md)) | `benches/` in each crate, `scripts/bench.sh` |
 | remote | in-process central servers and upstreams with rcgen certificates | `crates/ekacached/tests/remote.rs`, `upstream.rs`, `daemon.rs` |
 | remote model | `spec/remote.qnt` invariants by simulation (no replay) | the `quint` CI job |
 | load | N TLS clients pipelining PUT/GET at a release `ecd`; throughput and peak RSS | `crates/ekacached/examples/load.rs` |
