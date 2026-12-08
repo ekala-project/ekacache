@@ -1,20 +1,32 @@
 //! Offline survey of the duplicate values in a pack store, for the study of content addressing.
 //! Read-only and not part of the daemon: `examples/dups.rs` is its command line.
 //!
-//! It reads the pack format from before B2 (records `EKR1`/`EKRD`, the layout of the value
-//! records of `ecd-store.md` §Pack file format) and the central layout of `ecd-remote.md`
-//! §Central store layout. B2 stores start empty, so this is what there is to survey; a pack of
-//! the B2 format is scanned no further than its first record. Every record of every pack is scanned, with the
-//! acceptance rules of §load for an unsealed pack: a record whose CRC does not match is skipped,
-//! and the scan of a pack stops at the first bytes that are not a plausible record. Of the
-//! records of one key the later one wins (pack id, then offset), as in `load`. The live values
-//! are then grouped by a BLAKE3 hash of their stored bytes (what ecd receives: ec's
-//! length-prefixed zstd frame), and optionally of their decoded bytes.
+//! It reads both pack formats, telling them apart by a pack's first magic, with the central
+//! layout of `ecd-remote.md` §Central store layout:
+//!
+//! - **Before B2** (records `EKR1`/`EKRD`, the layout of the value records of `ecd-store.md`
+//!   §Pack file format). Every record of every pack is scanned, with the acceptance rules of
+//!   §load for an unsealed pack: a record whose CRC does not match is skipped, and the scan of a
+//!   pack stops at the first bytes that are not a plausible record. Of the records of one key the
+//!   later one wins (pack id, then offset), as in `load`. The live values are then grouped by a
+//!   BLAKE3 hash of their stored bytes (what ecd receives: ec's length-prefixed zstd frame), and
+//!   optionally of their decoded bytes ([`Survey::report`]).
+//! - **B2** (`ecd-store.md` §Pack file format: `EKV1` value records, `EKS1` spans holding `EKB1`
+//!   blocks and an `EKC1` recipe, dead `EKVD`/`EKSD` stepped over), scanned as §load scans an
+//!   unsealed pack: a span whose items stop parsing is left at that item (torn), and the scan of
+//!   a pack stops at the first bytes that are not a plausible record or span. Of the value and
+//!   recipe records of one key the later one wins, as above. The report
+//!   ([`Survey::block_report`]) gives the logical bytes (inline values plus each recipe's total
+//!   `T`), the distinct blocks by hash (a hash recorded again, in another span or pack, is a
+//!   recopy: §Put, §moveDown), their stored and raw bytes, and so what deduplication and
+//!   compression each saved. A store holds packs of one format, since B2 removes the old ones at
+//!   load (§Old packs), but a directory with both is reported in two parts.
 //!
 //! Differences from what a running daemon would index, all small: hint files are not read, so a
 //! record with a bad CRC in a sealed pack is not counted (the daemon indexes it and fails the
-//! GET); purge rules (`PURGES`) are not applied; and in a pack being written, records after a
-//! reserved range whose value has not landed yet are not read (they are counted as the tail).
+//! GET); purge rules (`PURGES`) are not applied; in a pack being written, records after a
+//! reserved range whose value has not landed yet are not read (they are counted as the tail);
+//! and every block present counts, where the daemon's block index keeps one location per hash.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,8 +36,12 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::chunk::{Params, blocks};
-use super::record::{MAGIC_OLD, REC_HEADER, parse_record_header};
-use super::{MAX_KEY, MAX_VALUE};
+use super::record::{
+    BLOCK_HEADER, Head, MAGIC, MAGIC_BLOCK, MAGIC_DEAD, MAGIC_OLD, MAGIC_RECIPE, MAGIC_SPAN,
+    MAGIC_SPAN_DEAD, REC_HEADER, SPAN_HEADER, parse_block_header, parse_record_header,
+    parse_span_header,
+};
+use super::{BLOCK_MAX, INLINE_MAX, MAX_KEY, MAX_VALUE};
 use crate::crc32c::Crc;
 
 /// One record whose CRC matched.
@@ -103,6 +119,221 @@ pub fn scan_pack(path: &Path, mut f: impl FnMut(Record<'_>)) -> io::Result<PackS
     Ok(out)
 }
 
+/// A record or block of a B2 pack whose CRC matched.
+pub enum Item<'a> {
+    /// An `EKV1` value record: `len` is its value's length.
+    Value { off: u64, key: &'a [u8], len: u64 },
+    /// An `EKC1` recipe: the value's total length `T` and its hashes (32 bytes each).
+    Recipe {
+        off: u64,
+        key: &'a [u8],
+        total: u64,
+        hashes: &'a [u8],
+    },
+    /// An `EKB1` block record: stored length `s`, raw length `r`.
+    Block { hash: &'a [u8; 32], s: u32, r: u32 },
+}
+
+/// What the scan of one B2 pack found.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlockPackScan {
+    pub values: u64,
+    pub recipes: u64,
+    pub blocks: u64,
+    pub dead_values: u64,
+    pub dead_spans: u64,
+    /// Spans whose items stopped parsing before the span's end (a write cut off).
+    pub torn_spans: u64,
+    pub bad_crc: u64,
+    /// Where the scan stopped; `size - end` bytes were not read.
+    pub end: u64,
+    pub size: u64,
+}
+
+/// Whether a pack's first magic is one B2 writes (`ecd-store.md` §Pack file format).
+fn is_block_pack(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|f| f.read_exact_at(&mut magic, 0))
+        .is_ok()
+        && [MAGIC, MAGIC_DEAD, MAGIC_SPAN, MAGIC_SPAN_DEAD].contains(&magic)
+}
+
+/// Scan one B2 pack from the start as `ecd-store.md` §load scans an unsealed pack, calling `f`
+/// for each value record, recipe and block whose CRC matches.
+pub fn scan_block_pack(path: &Path, mut f: impl FnMut(Item<'_>)) -> io::Result<BlockPackScan> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut out = BlockPackScan {
+        size,
+        ..BlockPackScan::default()
+    };
+    let mut buf = Vec::new();
+    let mut off = 0u64;
+    loop {
+        let mut magic = [0u8; 4];
+        if size - off < SPAN_HEADER as u64 || file.read_exact_at(&mut magic, off).is_err() {
+            break;
+        }
+        if magic == MAGIC || magic == MAGIC_DEAD {
+            let mut hdr = [0u8; REC_HEADER];
+            if size - off < REC_HEADER as u64 || file.read_exact_at(&mut hdr, off).is_err() {
+                break;
+            }
+            let h = parse_record_header(&hdr);
+            let end = off + h.rec_len();
+            if h.klen == 0
+                || h.klen as usize > MAX_KEY
+                || i64::from(h.vlen) > INLINE_MAX
+                || end > size
+            {
+                break;
+            }
+            if magic == MAGIC_DEAD {
+                out.dead_values += 1;
+            } else {
+                match read_checked(&file, off, &hdr, &h, &mut buf) {
+                    None => break,
+                    Some(false) => out.bad_crc += 1,
+                    Some(true) => {
+                        out.values += 1;
+                        let w = usize::from(h.wlen);
+                        f(Item::Value {
+                            off,
+                            key: &buf[w..w + h.klen as usize],
+                            len: u64::from(h.vlen),
+                        });
+                    }
+                }
+            }
+            off = end;
+        } else if magic == MAGIC_SPAN || magic == MAGIC_SPAN_DEAD {
+            let mut hdr = [0u8; SPAN_HEADER];
+            if file.read_exact_at(&mut hdr, off).is_err() {
+                break;
+            }
+            let Some((_, len)) = parse_span_header(&hdr) else {
+                break;
+            };
+            if len > 1 << 32 || off + SPAN_HEADER as u64 + len > size {
+                break;
+            }
+            let end = off + SPAN_HEADER as u64 + len;
+            if magic == MAGIC_SPAN_DEAD {
+                out.dead_spans += 1;
+            } else {
+                scan_span(
+                    &file,
+                    off + SPAN_HEADER as u64,
+                    end,
+                    &mut buf,
+                    &mut out,
+                    &mut f,
+                );
+            }
+            off = end;
+        } else {
+            break;
+        }
+    }
+    out.end = off;
+    Ok(out)
+}
+
+/// The items of one span (§load `scanSpan`), stopping at the first that cannot be parsed.
+fn scan_span(
+    file: &File,
+    mut at: u64,
+    end: u64,
+    buf: &mut Vec<u8>,
+    out: &mut BlockPackScan,
+    visit: &mut impl FnMut(Item<'_>),
+) {
+    while at < end {
+        let mut magic = [0u8; 4];
+        if file.read_exact_at(&mut magic, at).is_err() {
+            break;
+        }
+        if magic == MAGIC_BLOCK && at + BLOCK_HEADER as u64 <= end {
+            let mut hdr = [0u8; BLOCK_HEADER];
+            if file.read_exact_at(&mut hdr, at).is_err() {
+                break;
+            }
+            let head = parse_block_header(&hdr);
+            let rec_end = at + BLOCK_HEADER as u64 + u64::from(head.s);
+            if !head.plausible(BLOCK_MAX as u32) || rec_end > end {
+                break;
+            }
+            buf.resize(head.s as usize, 0);
+            if file.read_exact_at(buf, at + BLOCK_HEADER as u64).is_err() {
+                break;
+            }
+            if Crc::new().update(&hdr[8..]).update(buf).finish() == head.crc {
+                out.blocks += 1;
+                visit(Item::Block {
+                    hash: &head.hash,
+                    s: head.s,
+                    r: head.r,
+                });
+            } else {
+                out.bad_crc += 1;
+            }
+            at = rec_end;
+        } else if magic == MAGIC_RECIPE && at + REC_HEADER as u64 <= end {
+            let mut hdr = [0u8; REC_HEADER];
+            if file.read_exact_at(&mut hdr, at).is_err() {
+                break;
+            }
+            let head = parse_record_header(&hdr);
+            if head.klen == 0
+                || head.klen as usize > MAX_KEY
+                || head.vlen < 40
+                || !(head.vlen - 8).is_multiple_of(32)
+                || at + head.rec_len() > end
+            {
+                break;
+            }
+            match read_checked(file, at, &hdr, &head, buf) {
+                None => break,
+                Some(false) => out.bad_crc += 1,
+                Some(true) => {
+                    out.recipes += 1;
+                    let wlen = usize::from(head.wlen);
+                    let kend = wlen + head.klen as usize;
+                    let mut total = [0u8; 8];
+                    total.copy_from_slice(&buf[kend..kend + 8]);
+                    visit(Item::Recipe {
+                        off: at,
+                        key: &buf[wlen..kend],
+                        total: u64::from_le_bytes(total),
+                        hashes: &buf[kend + 8..],
+                    });
+                }
+            }
+            at += head.rec_len();
+        } else {
+            break;
+        }
+    }
+    if at < end {
+        out.torn_spans += 1;
+    }
+}
+
+/// Read the rest of the value or recipe record at `off` (writer, key, body) into `buf` and
+/// check its CRC. `None` on an I/O error.
+fn read_checked(
+    file: &File,
+    off: u64,
+    hdr: &[u8; REC_HEADER],
+    h: &Head,
+    buf: &mut Vec<u8>,
+) -> Option<bool> {
+    buf.resize(usize::try_from(h.rec_len()).ok()? - REC_HEADER, 0);
+    file.read_exact_at(buf, off + REC_HEADER as u64).ok()?;
+    Some(Crc::new().update(&hdr[8..]).update(buf).finish() == h.crc)
+}
+
 type Hash = [u8; 16];
 /// A live entry's key: its store (a central shard, or the local store) and the stored key.
 type LiveKey = (u16, Box<[u8]>);
@@ -148,6 +379,23 @@ pub struct Survey {
     pub superseded_bytes: u64,
     pub tail_bytes: u64,
     pub tail_packs: u64,
+    b2: BlockSide,
+}
+
+/// A live key of a B2 store: its record's place, its value's length, and a recipe's hashes.
+struct BlockLive {
+    pack: u32,
+    off: u64,
+    len: u64,
+    hashes: Option<Vec<[u8; 32]>>,
+}
+
+/// What the B2 packs hold: live keys, every distinct block (`(s, r)`), and the scan counters.
+#[derive(Default)]
+struct BlockSide {
+    live: HashMap<LiveKey, BlockLive>,
+    blocks: HashMap<[u8; 32], (u32, u32)>,
+    counts: BlockCounts,
 }
 
 impl Survey {
@@ -157,6 +405,7 @@ impl Survey {
             groups: Vec::new(),
             packs: HashMap::new(),
             live: HashMap::new(),
+            b2: BlockSide::default(),
             pack_files: 0,
             skipped_packs: 0,
             disk_bytes: 0,
@@ -200,13 +449,26 @@ impl Survey {
 
     fn add_pack(&mut self, path: &Path) {
         let Some(id) = pack_id(path) else { return };
-        self.pack_files += 1;
         let g = self.group(path);
+        let b2 = is_block_pack(path);
+        if b2 {
+            self.b2.counts.pack_files += 1;
+        } else {
+            self.pack_files += 1;
+        }
         if self.packs.contains_key(&(g, id)) {
-            self.skipped_packs += 1;
+            if b2 {
+                self.b2.counts.skipped_packs += 1;
+            } else {
+                self.skipped_packs += 1;
+            }
             return;
         }
         self.packs.insert((g, id), path.to_path_buf());
+        if b2 {
+            self.add_block_pack(path, g, id);
+            return;
+        }
         let Survey {
             decoder,
             live,
@@ -257,6 +519,150 @@ impl Survey {
             }
             Err(_) => self.skipped_packs += 1,
         }
+    }
+
+    fn add_block_pack(&mut self, path: &Path, g: u16, id: u32) {
+        let BlockSide {
+            live,
+            blocks,
+            counts,
+        } = &mut self.b2;
+        let scan = scan_block_pack(path, |item| {
+            let (off, key, len, hashes) = match item {
+                Item::Block { hash, s, r } => {
+                    if blocks.insert(*hash, (s, r)).is_some() {
+                        counts.recopied += 1;
+                        counts.recopied_bytes += u64::from(s);
+                    }
+                    return;
+                }
+                Item::Value { off, key, len } => (off, key, len, None),
+                Item::Recipe {
+                    off,
+                    key,
+                    total,
+                    hashes,
+                } => {
+                    let hs = hashes
+                        .chunks_exact(32)
+                        .map(|c| {
+                            let mut h = [0u8; 32];
+                            h.copy_from_slice(c);
+                            h
+                        })
+                        .collect();
+                    (off, key, total, Some(hs))
+                }
+            };
+            let new = BlockLive {
+                pack: id,
+                off,
+                len,
+                hashes,
+            };
+            match live.get_mut(&(g, key.into())) {
+                Some(old) if (old.pack, old.off) > (id, off) => {
+                    counts.superseded += 1;
+                    counts.superseded_bytes += new.len;
+                }
+                Some(old) => {
+                    counts.superseded += 1;
+                    counts.superseded_bytes += old.len;
+                    *old = new;
+                }
+                None => {
+                    live.insert((g, key.into()), new);
+                }
+            }
+        });
+        match scan {
+            Ok(s) => {
+                counts.disk_bytes += s.size;
+                counts.values += s.values;
+                counts.recipes += s.recipes;
+                counts.blocks += s.blocks;
+                counts.dead_values += s.dead_values;
+                counts.dead_spans += s.dead_spans;
+                counts.torn_spans += s.torn_spans;
+                counts.bad_crc += s.bad_crc;
+                if s.end < s.size {
+                    counts.tail_packs += 1;
+                    counts.tail_bytes += s.size - s.end;
+                }
+            }
+            Err(_) => counts.skipped_packs += 1,
+        }
+    }
+
+    /// Whether any B2 pack was found.
+    pub fn has_block_packs(&self) -> bool {
+        self.b2.counts.pack_files > 0
+    }
+
+    /// Whether any non-empty pack of the format from before B2 was found (an empty pack, such
+    /// as a B2 store's new active one, has no magic to tell; it counts with the old ones).
+    pub fn has_old_packs(&self) -> bool {
+        self.disk_bytes > 0
+    }
+
+    /// Summarise the B2 packs.
+    pub fn block_report(&self) -> BlockStoreReport {
+        let b = &self.b2;
+        let mut rep = BlockStoreReport {
+            counts: b.counts.clone(),
+            live_keys: b.live.len() as u64,
+            distinct_blocks: b.blocks.len() as u64,
+            ..BlockStoreReport::default()
+        };
+        for (s, r) in b.blocks.values() {
+            rep.block_stored_bytes += u64::from(*s);
+            rep.block_raw_bytes += u64::from(*r);
+        }
+        let mut referenced: HashSet<&[u8; 32]> = HashSet::new();
+        let mut classes: Vec<BlockClassRow> = Vec::new();
+        for ((g, key), l) in &b.live {
+            let central = !self.groups[*g as usize].is_empty();
+            let name = class(key, central);
+            let ci = classes
+                .iter()
+                .position(|r| r.name == name)
+                .unwrap_or_else(|| {
+                    classes.push(BlockClassRow {
+                        name: name.to_owned(),
+                        ..BlockClassRow::default()
+                    });
+                    classes.len() - 1
+                });
+            let row = &mut classes[ci];
+            row.bytes += l.len;
+            match &l.hashes {
+                None => {
+                    rep.inline_keys += 1;
+                    rep.inline_bytes += l.len;
+                    row.inline += 1;
+                }
+                Some(hs) => {
+                    rep.recipe_keys += 1;
+                    rep.recipe_bytes += l.len;
+                    rep.refs += hs.len() as u64;
+                    row.recipes += 1;
+                    if hs.iter().any(|h| !b.blocks.contains_key(h)) {
+                        rep.dangling += 1;
+                    }
+                    referenced.extend(hs.iter());
+                }
+            }
+        }
+        for h in referenced {
+            if let Some((s, r)) = b.blocks.get(h) {
+                rep.referenced_blocks += 1;
+                rep.referenced_stored_bytes += u64::from(*s);
+                rep.referenced_raw_bytes += u64::from(*r);
+            }
+        }
+        classes.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+        rep.classes = classes;
+        rep
     }
 
     /// Group the live values and summarise; `top` is how many of the most wasteful duplicated
@@ -859,6 +1265,192 @@ impl fmt::Display for Report {
                     keys.join(" ")
                 )?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// The B2 scan's counters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockCounts {
+    pub pack_files: u64,
+    pub skipped_packs: u64,
+    pub disk_bytes: u64,
+    pub values: u64,
+    pub recipes: u64,
+    pub blocks: u64,
+    pub dead_values: u64,
+    pub dead_spans: u64,
+    pub torn_spans: u64,
+    pub bad_crc: u64,
+    /// Value and recipe records a later record of the same key replaced, and their logical
+    /// bytes.
+    pub superseded: u64,
+    pub superseded_bytes: u64,
+    /// Block records whose hash an earlier one already had, and their stored bytes.
+    pub recopied: u64,
+    pub recopied_bytes: u64,
+    pub tail_bytes: u64,
+    pub tail_packs: u64,
+}
+
+/// One key class of a B2 store.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockClassRow {
+    pub name: String,
+    pub inline: u64,
+    pub recipes: u64,
+    /// Logical bytes: the values' lengths.
+    pub bytes: u64,
+}
+
+/// The B2 part of the survey. Logical bytes are the values' lengths: an inline value's `v`, a
+/// recipe's `T`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BlockStoreReport {
+    pub counts: BlockCounts,
+    pub live_keys: u64,
+    pub inline_keys: u64,
+    pub inline_bytes: u64,
+    pub recipe_keys: u64,
+    pub recipe_bytes: u64,
+    /// The live recipes' hashes, counted with repeats.
+    pub refs: u64,
+    /// Live recipes with a hash no block record has.
+    pub dangling: u64,
+    /// Every distinct block present, and their stored (`s`) and raw (`r`) bytes.
+    pub distinct_blocks: u64,
+    pub block_stored_bytes: u64,
+    pub block_raw_bytes: u64,
+    /// The distinct blocks some live recipe names.
+    pub referenced_blocks: u64,
+    pub referenced_stored_bytes: u64,
+    pub referenced_raw_bytes: u64,
+    pub classes: Vec<BlockClassRow>,
+}
+
+impl BlockStoreReport {
+    pub fn logical_bytes(&self) -> u64 {
+        self.inline_bytes + self.recipe_bytes
+    }
+
+    /// What the live keys take: inline values, the blocks they name, and the recipes' hashes
+    /// (record headers and keys left out).
+    pub fn held_bytes(&self) -> u64 {
+        self.inline_bytes + self.referenced_stored_bytes + self.refs * REF_BYTES
+    }
+}
+
+impl fmt::Display for BlockStoreReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = &self.counts;
+        writeln!(
+            f,
+            "block packs         {} files, {} on disk ({} skipped)",
+            c.pack_files,
+            human(c.disk_bytes),
+            c.skipped_packs
+        )?;
+        writeln!(
+            f,
+            "records   {} values, {} recipes, {} blocks read: {} live keys, {} superseded ({})",
+            c.values,
+            c.recipes,
+            c.blocks,
+            self.live_keys,
+            c.superseded,
+            human(c.superseded_bytes),
+        )?;
+        writeln!(
+            f,
+            "          {} dead values, {} dead spans, {} torn spans, {} bad CRC",
+            c.dead_values, c.dead_spans, c.torn_spans, c.bad_crc
+        )?;
+        if c.tail_packs > 0 {
+            writeln!(
+                f,
+                "          {} not read at the end of {} packs (torn, or being written)",
+                human(c.tail_bytes),
+                c.tail_packs
+            )?;
+        }
+        writeln!(f)?;
+        writeln!(
+            f,
+            "live keys           {}: {} inline ({}), {} recipes ({}, {} block references)",
+            self.live_keys,
+            self.inline_keys,
+            human(self.inline_bytes),
+            self.recipe_keys,
+            human(self.recipe_bytes),
+            self.refs
+        )?;
+        if self.dangling > 0 {
+            writeln!(
+                f,
+                "                    {} recipes dangle (a block was evicted)",
+                self.dangling
+            )?;
+        }
+        writeln!(
+            f,
+            "blocks              {} distinct, {} stored, {} raw; {} recopied ({})",
+            self.distinct_blocks,
+            human(self.block_stored_bytes),
+            human(self.block_raw_bytes),
+            c.recopied,
+            human(c.recopied_bytes)
+        )?;
+        let unnamed = self.distinct_blocks - self.referenced_blocks;
+        if unnamed > 0 {
+            writeln!(
+                f,
+                "                    {unnamed} not named by a live recipe ({} stored)",
+                human(self.block_stored_bytes - self.referenced_stored_bytes)
+            )?;
+        }
+        writeln!(
+            f,
+            "logical             {}; held {} ({}): inline, named blocks and recipes",
+            human(self.logical_bytes()),
+            human(self.held_bytes()),
+            ratio(self.held_bytes(), self.logical_bytes())
+        )?;
+        let dedup = self.recipe_bytes.saturating_sub(self.referenced_raw_bytes);
+        writeln!(
+            f,
+            "  deduplication     recipes {} over {} of distinct blocks: saved {} ({})",
+            human(self.recipe_bytes),
+            human(self.referenced_raw_bytes),
+            human(dedup),
+            pct(dedup, self.recipe_bytes)
+        )?;
+        let zstd = self
+            .referenced_raw_bytes
+            .saturating_sub(self.referenced_stored_bytes);
+        writeln!(
+            f,
+            "  compression       blocks {} raw, {} stored: saved {} ({})",
+            human(self.referenced_raw_bytes),
+            human(self.referenced_stored_bytes),
+            human(zstd),
+            pct(zstd, self.referenced_raw_bytes)
+        )?;
+        writeln!(f)?;
+        writeln!(
+            f,
+            "{:<16} {:>10} {:>10} {:>11}",
+            "key class", "inline", "recipes", "bytes"
+        )?;
+        for r in &self.classes {
+            writeln!(
+                f,
+                "{:<16} {:>10} {:>10} {:>11}",
+                r.name,
+                r.inline,
+                r.recipes,
+                human(r.bytes)
+            )?;
         }
         Ok(())
     }
