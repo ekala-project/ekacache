@@ -103,7 +103,7 @@ pub(crate) fn victim(s: &Shared, inner: &Inner) -> Option<u32> {
 }
 
 /// `moveDown(p)`: evict from the last tier, else demote to the next one.
-fn move_down(s: &Shared, id: u32) -> Result<(), GoErr> {
+pub(crate) fn move_down(s: &Shared, id: u32) -> Result<(), GoErr> {
     match begin(s, id)? {
         Begun::Evicted => Ok(()),
         Begun::Copied(p) => {
