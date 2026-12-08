@@ -2,7 +2,7 @@
 //! study. Read-only; safe to run against a live store (as a user who can read its packs).
 //!
 //! ```console
-//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] [--blocks[=SIZES]] [--zstd-level N] <dir>...
+//! $ cargo run --release -p ekacached --example dups -- [--decoded] [--top N] [--blocks[=SIZES]] [--zstd-level N] [--totals] <dir>...
 //! ```
 //!
 //! Pass every directory of **one** store: a local store's tier directories (by default
@@ -25,7 +25,9 @@
 //!
 //! Packs of the block store (B2) get a report of their own: live keys inline and as recipes,
 //! their logical bytes, the distinct blocks with their stored and raw bytes, and what
-//! deduplication and compression saved. See `ekacached::store::survey`.
+//! deduplication and compression saved. See `ekacached::store::survey`. `--totals` prints
+//! only three of its numbers, in bytes, for scripts: logical, distinct raw blocks, and their
+//! stored bytes.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,6 +39,7 @@ fn main() -> ExitCode {
     let mut top = 10;
     let mut block_sizes: Option<Vec<usize>> = None;
     let mut level = 1;
+    let mut totals = false;
     let mut dirs = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
                 Some(n) => level = n,
                 None => return usage(),
             },
+            Some("--totals") => totals = true,
             Some("--blocks") => block_sizes = Some(vec![1, 2, 4, 8, 16, 32]),
             Some(s) if s.starts_with("--blocks=") => {
                 match s["--blocks=".len()..]
@@ -78,6 +82,16 @@ fn main() -> ExitCode {
             eprintln!("dups: {}: {e}", d.display());
             return ExitCode::FAILURE;
         }
+    }
+    if totals {
+        let r = survey.block_report();
+        println!(
+            "{} {} {}",
+            r.logical_bytes(),
+            r.block_raw_bytes,
+            r.block_stored_bytes
+        );
+        return ExitCode::SUCCESS;
     }
     // the report of packs from before B2, and one of B2 packs
     let old = survey.has_old_packs() || !survey.has_block_packs();
@@ -114,7 +128,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: dups [--decoded] [--top N] [--blocks[=KIB,...]] [--zstd-level N] <store dir>..."
+        "usage: dups [--decoded] [--top N] [--blocks[=KIB,...]] [--zstd-level N] [--totals] <store dir>..."
     );
     ExitCode::from(2)
 }
