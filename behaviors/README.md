@@ -44,7 +44,7 @@ that source; ec and ecd behave the same.
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..16 |
-| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..11 |
+| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..12 |
 | [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
@@ -120,6 +120,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | Values over 2 047 bytes stored as recipes over content-addressed blocks (BLAKE3-256, content-defined 4 KiB average, zstd level 1 per block) written in spans; value records `EKV1`; hints with an `EKH2` header; block index, dangling recipes, block recency | ecd-store.md §Cutting blocks, §Pack file format, §Hint file format, §Put, §Get, §Integrity, §load, §moveDown; `spec/blocks.qnt` | packs of the 2026-12-01 format are removed at load (§Old packs) |
 | Central shards pool blocks per shard across namespaces; network bodies are framed values decoded by the server and encoded by builders (`ERR badvalue`); block metrics | ecd-remote.md §Central store layout, §Bodies, §Local GET, §Write-behind, §Metrics | network wire unchanged |
 
+## Adopted changes (signed off 2026-12-08)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| The PUTs of a cc or rustc store are pipelined in one `PutMany`, same order, every reply checked (ADOPTED Q-CLIENT-2 unchanged) | ec-cc-mode.md §Pipelined PUTs, ec-rustc-mode.md §Compile and store | ecd unchanged; one round trip per store instead of one per PUT; keys and stored values unchanged |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps
@@ -135,6 +141,7 @@ the current behaviour.
 | keys | Q-KEY-13 | hash GCC's programs (`cc1`…, `as`, `ld`), clang config and GCC specs files into `toolchain=`; key `CCC_OVERRIDE_OPTIONS`, `SDKROOT`, `*_DEPLOYMENT_TARGET`; `DEPENDENCIES_OUTPUT`/`SUNPRO_DEPENDENCIES` uncacheable | every cc key changes (with `cc-schema=`) |
 | keys | Q-RS-9 | rustc: `RUSTUP_TOOLCHAIN` and `rustc -vV` in k1 | rustc keys change (`rs-schema` bump) |
 | rustc | Q-RS-10 | uncacheable: `@argfile` arguments and `-Z` flags that print to stdout | fewer hits; no key changes |
+| rustc | Q-RS-12 | cache proc-macro crates, the linker's identity in their k1 (opt-in `EKACACHE_RUSTC_PROC_MACRO=1` to measure) | none; proc-macro keys are new |
 | client | Q-CLIENT-9 | cc/rustc: failed PUTs logged to `$EKACACHE_LOG` only, not stderr (narrows adopted Q-CLIENT-2) | stderr bytes change |
 | parsing | Q-DIR-4, -5, Q-DISPATCH-3..5 | path sanitising for get-dir; errors instead of aborts; exec/fork diagnostics | none for valid input |
 | nix | Q-NIX-4..9 | see ec-nix-store.md | per item |
