@@ -460,7 +460,8 @@ For non-links, `build_time` is true if any input that is not a store path
    - `!Deterministic(run)`: status ≥ 128, or stderr contains `unable to execute command` or
      `PLEASE submit a bug report` (`process.cc:547-550`). The Rust port adds the resource-error strings of Q-CC-5 (adopted).
 3. Otherwise: `manifest = BuildManifest(cache, k1, inputs, inv.source, absent)`, then three
-   sequential PUTs, each waiting for its `OK`:
+   sequential PUTs, each waiting for its `OK` (the Rust port pipelines them, §Pipelined
+   PUTs):
    1. `m/<k1>` = manifest text
    2. `r/<k2>` = `to_string(status)`
    3. `e/<k2>` = `MaskOut(stderr)`
@@ -474,7 +475,8 @@ For non-links, `build_time` is true if any input that is not a store path
    remove the temp file and print the text.
 2. **Not stored** (outcome `compiled-unstored`, `kMissUnstored`, return 0) if `dep_text` is
    none, `object` is none, links and `link_dep_text` is none, or `build_time`.
-3. Otherwise: `BuildManifest(cache, k1, inputs, inv.source, absent)`, then sequential PUTs:
+3. Otherwise: `BuildManifest(cache, k1, inputs, inv.source, absent)`, then sequential PUTs
+   (the Rust port pipelines them, §Pipelined PUTs):
    1. `m/<k1>` = manifest text
    2. `o/<k2>` = `MaskOut(object)`
    3. `e/<k2>` = `MaskOut(stderr)`
@@ -483,7 +485,30 @@ For non-links, `build_time` is true if any input that is not a store path
    Outcome `compiled` (`kMissStored`). Return 0.
 
 The manifest is PUT first in both cases. A concurrent reader that sees `m/` before `o/` gets
-`object-gone` and recompiles, which is harmless. `primary_source` is compared to manifest
+`object-gone` and recompiles, which is harmless.
+
+### Pipelined PUTs
+
+**Adopted change (2026-12-08):** the Rust port MUST send the PUTs of a store, in the order
+listed above, with one `PutMany` (`ec-cache-client.md` §Commands): every `PUT` is sent before
+any reply is read, then one reply is read per PUT sent. This replaces one round trip per
+PUT with one for the store.
+
+- ecd handles the requests of a connection one after another (`ecd-protocol.md` §Pipelining
+  and ordering), so the order in which entries become visible to other connections is
+  unchanged: `m/` is published first and a reader can still only see `object-gone`.
+- Adopted Q-CLIENT-2 still holds. Each reply is checked for exactly `OK`; the first PUT whose
+  reply is anything else (or is missing) is the one reported as `ec: cache put <key> failed`,
+  the connection is then dead, and the store is logged as not stored. ecd hangs up on a PUT it
+  cannot store, so the PUTs already sent behind it are never read and nothing behind a failed
+  PUT is stored. What differs from sequential PUTs is only that those later requests reach
+  the socket before the failure is known.
+- On versions 0 and 1 a value that cannot be framed stops the sending at that PUT, as a
+  sequential store skips the rest.
+- DONE is sent after the replies have been read (adopted Q-CC-2).
+
+Every stored value is correct for its key whatever else is stored, so a partly stored batch
+can cause misses but never a wrong hit. `primary_source` is compared to manifest
 inputs as a string, so a depfile that spells the source differently (`./x.c`) also lists it
 in the manifest.
 
