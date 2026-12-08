@@ -28,6 +28,11 @@
 #
 #   HARNESS_TOOLCHAIN=$(nix-build --no-out-link ../corepkgs -A rustc -A cargo | sed 's|$|/bin|' | paste -sd:)
 #
+# With HARNESS_SERIES="v0.1.0 v0.2.0 ..." it builds each tag in turn into one store instead,
+# then the last tag again (all hits), and prints after each tag what its misses added to the
+# store: logical bytes, distinct raw block bytes, stored bytes, and what block deduplication
+# and compression saved on them.
+#
 # Exits 1 if a check fails: a warm or reopened build that is not all hits, a binary that
 # differs between the cold and the warm build, or a bad record in the store.
 set -eu
@@ -121,13 +126,69 @@ build() {
     sha=$(sha256sum "$work/src/target/release/$binname" | cut -c1-16)
     counts=$(cut -f2 "$log" | sort | uniq -c | awk '{printf "%s %s, ", $1, $2}')
     say "$phase ($tag): $((t1 - t0)) s, binary $sha; ${counts% , }"
-    eval "sha_$phase=$sha"
+    eval "sha_$(echo "$phase" | tr -c "A-Za-z0-9_\n" _)=$sha"
 }
 
 # the outcomes of a phase other than hits, for cacheable invocations
 misses() {
     cut -f2 "$work/logs/$1.ec.log" | grep -v -x -e cached -e cached-error -e uncacheable -e uncacheable-nosrc -e linked -e query -e failed | sort | uniq -c || true
 }
+
+# dups' report in bytes: logical recipe bytes, distinct raw block bytes, stored block bytes
+store_bytes() {
+    "$bin/examples/dups" "$work/cache/ekacache/packs" >"$work/logs/$1.dups" 2>&1
+    python3 -I -c '
+import re, sys
+units = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+def b(n, u):
+    return round(float(n) * units[u])
+text = open(sys.argv[1]).read()
+r = re.search(r"recipes \(([\d.]+) (\w+),", text)
+k = re.search(r"distinct, ([\d.]+) (\w+) stored, ([\d.]+) (\w+) raw", text)
+print(b(*r.groups()) if r else 0, b(*k.groups()[2:]) if k else 0, b(*k.groups()[:2]) if k else 0)
+' "$work/logs/$1.dups"
+}
+
+# what a tag's misses added: the last six numbers are the store before and after it
+added() {
+    python3 -I -c '
+import sys
+a = [int(x) for x in sys.argv[2:]]
+(l0, r0, s0), (l1, r1, s1) = a[-6:-3], a[-3:]
+dl, dr, ds = l1 - l0, r1 - r0, s1 - s0
+m = 1 << 20
+print("%s: +%.1f logical, +%.1f raw, +%.1f stored; dedup %.0f%%, zstd %.0f%%" % (
+    sys.argv[1], dl / m, dr / m, ds / m,
+    100 * (1 - dr / dl) if dl else 0, 100 * (1 - ds / dr) if dr else 0))
+' "$@"
+}
+
+if [ -n "${HARNESS_SERIES:-}" ]; then
+    say "harness: $repo series $HARNESS_SERIES in $work"
+    start_ecd
+    say "what each tag's misses added (MiB): logical, distinct raw blocks, stored; saved by dedup, by zstd"
+    set -- 0 0 0
+    last=
+    for tag in $HARNESS_SERIES; do
+        build "$tag" "$tag"
+        # shellcheck disable=SC2046
+        set -- "$@" $(store_bytes "$tag")
+        added "$tag" "$@" | tee -a "$summary"
+        last=$tag
+    done
+    build again "$last"
+    [ -z "$(misses again)" ] || fail "again: not all hits: $(misses again | tr '\n' ' ')"
+    say "--- STATS"
+    stats | tee -a "$summary"
+    stop_ecd TERM
+    say "--- dups"
+    "$bin/examples/dups" "$work/cache/ekacache/packs" 2>&1 | tee -a "$summary"
+    if grep -E '[1-9][0-9]* bad CRC' "$summary" >/dev/null; then
+        fail "the store holds records with a bad CRC"
+    fi
+    [ "$status" -eq 0 ] && say "ok"
+    exit "$status"
+fi
 
 say "harness: $repo $from -> $to in $work"
 start_ecd
