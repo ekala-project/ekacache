@@ -118,8 +118,7 @@ weeks, and a central store. Those numbers decide B-D2 and the block size.
 
 The model is [`spec/blocks.qnt`](../spec/blocks.qnt), a module next to `store.qnt` so that
 `store_itf` keeps replaying the value-record model (its traces only ever write values of at
-most `inlineMax` bytes, so they drive the B2 code unchanged; there is no trace replay of
-`blocks.qnt` yet). Its `safety`
+most `inlineMax` bytes, so they drive the B2 code unchanged). Its `safety`
 invariant says that a GET serves a miss or exactly a value some PUT stored under the key
 (`indexSound`: the indexed recipe is that PUT's list of hashes; `blocksSound`: every block
 entry points at a written record of that hash), that a recipe dangles only after an eviction or
@@ -128,26 +127,22 @@ shared block, a block copied again from the cold tier, eviction leaving a recipe
 block reused at reserve and evicted before publish, a torn span, the torn tail and failed
 spans.
 
-Not yet written: trace replay of `blocks.qnt`. It needs, in order:
+`tests/blocks_itf.rs` replays traces of `blocks.qnt` (generated through
+`tests/itf-wrappers/blocks_long.qnt`, which restarts less often than `step` so that PUTs get
+published; [12 §L4](12-testing.md)):
 
-1. A staged form of `putBlocks` behind a test feature: reserve a span for a given list of
-   hashes (returning which are fresh), write its records one at a time, publish or fail it.
-   The model's `doReserve`/`doWrite`/`doPublish`/`doFail` interleave PUTs at those points,
-   which `Store::put` does in one call.
-2. A body per abstract hash that the chunker cuts at exactly the model's boundaries. Each
-   model block becomes a 16 KiB run with no cut point inside it (cut at `max`), found once
-   by search and kept in the test; the replay then compares real block hashes through a
-   model-hash to BLAKE3 map.
-3. `crashWith(power, keep, keepRecs)`: truncate the active pack inside a span after
-   `keepRecs` records, as `store_itf` truncates after records today.
-4. Real lengths in the model. `store.qnt` counts bytes (a 25-byte record header, a 64-byte
-   pack limit), so `store_itf` can compare offsets, sizes and rotations exactly; `blocks.qnt`
-   counts abstract units (a span header 1, a block record 2, a pack limit 9). The replay needs
-   an instance of the module with the real span header (16), block record (49 + `s`, with `s`
-   fixed by item 2's bodies) and recipe lengths, and a pack limit to match.
-
-The scenario tests in `tests/blocks.rs` cover each action today; the replay would add the
-interleavings.
+1. `putBlocks` in stages: `Store::reserve_blocks` runs steps 0-3 and returns a `SpanPut`
+   (its pack, offset, length and fresh hashes), `write_next` writes one record, and
+   `publish_blocks` or `fail_blocks` runs step 5. `Store::put` chains the same stages.
+2. Each model hash is a 16 KiB block of pseudo-random bytes in which the chunker finds no cut,
+   built at the start of the test by changing the byte after which it would cut; a value then
+   cuts at exactly its blocks' boundaries, and the bytes do not compress (`s = r = 16384`).
+3. `crashWith(power, keep, keepRecs)` truncates each picked pack where the model's `lose`
+   ends it.
+4. The model keeps its abstract lengths. The replay maps a model offset to bytes by walking
+   the model file's spans (span header 16, block record 49 + 16384, recipe record 26 + 8 +
+   32n), maps `live` the same way, and does not use the store's pack limit: where the model
+   rotates, it calls `Store::rotate_now` before reserving.
 
 What the draft keeps: the `STATS` line (`keys` counts keys, `live` includes block bytes), the
 key formats, whole-pack LRU without reference counts, adopted Q-STORE-16 (nothing but lookups
@@ -164,6 +159,7 @@ and one header write under the lock), and `HAS` reading no value bytes.
 | `ekacached::store::demote` | eviction drops block entries |
 | `ekacached::framing`, `server`, `net`, `upstream`, `central` | protocol version 2, framed values on v0/v1 and on the network, `ERR badvalue` |
 | `ekacache::client` | `HELLO 2`, raw values |
+| `tests/blocks_itf.rs` | replay of `spec/blocks.qnt` traces against `putBlocks` in stages, `move_down`, crashes and restarts |
 | `tests/blocks.rs` | round trips (memory and spooled bodies), shared blocks, compression, hints and the scan, torn spans and tails, lost and evicted blocks, recopy from the cold tier, bad blocks and recipes, old packs, old hints |
 | `tests/serve.rs`, `client_ecd.rs`, `remote.rs`, `upstream.rs` | the wire side: raw and framed values by version, mixed versions, bad values |
 

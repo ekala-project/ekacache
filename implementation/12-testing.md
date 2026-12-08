@@ -136,6 +136,7 @@ The `spec/` models stay as they are, and are the reference. They are not rewritt
 |---|---|---|
 | `slots.qnt` / `slotNesting` | `ekacached::slots` directly, plus a socket-level variant on the real server | `out`, `held`, queue contents, granted set; invariants incl. `noDeadWaiters` |
 | `store.qnt` | `ekacached::store::Store` with a test clock, tiny `packLimit`/budgets; crash = drop + reopen | index contents, `live`/`totals`, packs per tier; `indexSound`, `liveAccounting`, `tierTotals` |
+| `blocks.qnt` (through `tests/itf-wrappers/blocks_long.qnt`) | `ekacached::store::Store` with `putBlocks` in stages (`reserve_blocks`, `write_next`, `publish_blocks`, `fail_blocks`), a forced rotation where the model rotates, and `move_down`; each model hash a 16 KiB block the chunker does not cut; model offsets mapped to bytes; crash = drop, truncate where `lose` ends, reopen | index and block index, packs (tier, size, live, spans in flight, sealed), totals, files and hint entries, GET of every key whose blocks are indexed |
 | `ecd_protocol.qnt` | real ecd over a socket | replies, hang-ups |
 | `twokey.qnt` | `ekacache::twokey` over a fake filesystem | hit/miss decision, stored entries; soundness invariant |
 | `gocache.qnt` | gocacheprog processes + Rust ecd | `hitIsConsistent`, `noTornBodies`, `pointersAnnounced` |

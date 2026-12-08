@@ -112,13 +112,14 @@ checked through `package_flags`, not the binary. The file is read by a TOML-subs
 | Model | Traces | States | Notes |
 |---|---|---|---|
 | store | 100 | 6,100 | witnesses: eviction 5,056 and demoted 3,001 states; power-loss fallback and over-budget-after-start never occur (5,276 states have `powerLost`) |
+| blocks, long wrapper | 200 | 12,200 | 1,683 publishes, 202 failed spans, 400 crashes (power loss in 4,646 states), 249 GETs of dangling recipes; witnesses: dangling 3,803, recopy 6,874, shared 3,589, torn span block 24 and dead span 106 states; indexing a second tier-0 copy of a block at publish, or skipping the power-loss truncation, makes the replay fail |
 | slots, in-process | 200 | 12,200 | 373 states queue two or more waiters; an abandoned waiter is never granted |
 | slots, over ecd's socket | 200 | 11,655 | 21 traces stop early where ecd's sorted drain order differs from the model's free choice |
 | ecd_protocol | 300 | 1,497 | the model's own traces are short, as most requests end the connection |
 | ecd_protocol, long wrapper | 200 | 4,866 | 17 GET hits, 37 misses after eviction, 53 blocked SLOTs, 7 grants |
 | twokey | 300 | 9,300 | `witnessReplay` and `witnessCachedFailure` reached; dropping the missed-lookup paths makes the replay fail |
 
-The two wrapper modules (`tests/itf-wrappers/`) are subsets of their model's `step`;
+The three wrapper modules (`tests/itf-wrappers/`) are subsets of their model's `step`;
 `spec/*.qnt` is unchanged. Both socket replays fail, as they should, with one slot too many.
 
 ### L5: fuzzing
