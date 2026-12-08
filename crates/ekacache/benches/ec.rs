@@ -6,7 +6,9 @@
 //!   mode), the overhead ec adds to a miss, a rustc hit, and process start-up. They need ecd
 //!   (`$EC_RUST_ECD`, else an `ecd` next to the `ec` this bench was built with: run
 //!   `cargo build --release -p ekacached` first) and a C compiler (`$EKACACHE_TEST_GCC`, else
-//!   `cc` on PATH); rustc ones need `rustc` on PATH. Missing pieces skip with a message.
+//!   `cc` on PATH); rustc ones need `rustc` on PATH. Missing pieces skip with a message. They
+//!   run `$EC_RUST_EC` if set (say the static `ec` of `nix-build -A ekacache`), else the `ec`
+//!   this bench was built with.
 //!
 //! `cargo bench -p ekacache --bench ec -- [FILTER…] [--quick] [--save F] [--baseline F]`
 
@@ -289,8 +291,9 @@ fn e2e(b: &mut Bench) {
             run_ok(&mut Command::new(&t));
         });
     }
+    let ec = std::env::var_os("EC_RUST_EC").map_or_else(|| PathBuf::from(EC), PathBuf::from);
     b.run("e2e/ec/help", 0, || {
-        run_ok(Command::new(EC).arg("--help").stdout(Stdio::null()));
+        run_ok(Command::new(&ec).arg("--help").stdout(Stdio::null()));
     });
     let Some(ecd) = find_ecd() else {
         eprintln!(
@@ -305,8 +308,8 @@ fn e2e(b: &mut Bench) {
     };
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(EC, bin.join("cc")).unwrap();
-    std::os::unix::fs::symlink(EC, bin.join("rustcwrap")).unwrap();
+    std::os::unix::fs::symlink(&ec, bin.join("cc")).unwrap();
+    std::os::unix::fs::symlink(&ec, bin.join("rustcwrap")).unwrap();
     let src = root.join("src");
     std::fs::create_dir_all(src.join("include")).unwrap();
     std::fs::write(src.join("t.c"), "int main(void) { return 0; }\n").unwrap();
