@@ -28,6 +28,7 @@
 //! reserved range whose value has not landed yet are not read (they are counted as the tail);
 //! and every block present counts, where the daemon's block index keeps one location per hash.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
@@ -121,8 +122,13 @@ pub fn scan_pack(path: &Path, mut f: impl FnMut(Record<'_>)) -> io::Result<PackS
 
 /// A record or block of a B2 pack whose CRC matched.
 pub enum Item<'a> {
-    /// An `EKV1` value record: `len` is its value's length.
-    Value { off: u64, key: &'a [u8], len: u64 },
+    /// An `EKV1` value record at `off`: its value is `len` bytes at `voff`.
+    Value {
+        off: u64,
+        voff: u64,
+        key: &'a [u8],
+        len: u64,
+    },
     /// An `EKC1` recipe: the value's total length `T` and its hashes (32 bytes each).
     Recipe {
         off: u64,
@@ -130,8 +136,14 @@ pub enum Item<'a> {
         total: u64,
         hashes: &'a [u8],
     },
-    /// An `EKB1` block record: stored length `s`, raw length `r`.
-    Block { hash: &'a [u8; 32], s: u32, r: u32 },
+    /// An `EKB1` block record at `off`: stored length `s`, raw length `r`, flags (bit 0 zstd).
+    Block {
+        off: u64,
+        hash: &'a [u8; 32],
+        s: u32,
+        r: u32,
+        flags: u8,
+    },
 }
 
 /// What the scan of one B2 pack found.
@@ -200,6 +212,7 @@ pub fn scan_block_pack(path: &Path, mut f: impl FnMut(Item<'_>)) -> io::Result<B
                         let w = usize::from(h.wlen);
                         f(Item::Value {
                             off,
+                            voff: off + (REC_HEADER + w) as u64 + u64::from(h.klen),
                             key: &buf[w..w + h.klen as usize],
                             len: u64::from(h.vlen),
                         });
@@ -271,9 +284,11 @@ fn scan_span(
             if Crc::new().update(&hdr[8..]).update(buf).finish() == head.crc {
                 out.blocks += 1;
                 visit(Item::Block {
+                    off: at,
                     hash: &head.hash,
                     s: head.s,
                     r: head.r,
+                    flags: head.flags,
                 });
             } else {
                 out.bad_crc += 1;
@@ -382,19 +397,30 @@ pub struct Survey {
     b2: BlockSide,
 }
 
-/// A live key of a B2 store: its record's place, its value's length, and a recipe's hashes.
+/// A live key of a B2 store: its record's place, its value's length and (inline) place, and a
+/// recipe's hashes.
 struct BlockLive {
     pack: u32,
     off: u64,
+    voff: u64,
     len: u64,
     hashes: Option<Vec<[u8; 32]>>,
 }
 
-/// What the B2 packs hold: live keys, every distinct block (`(s, r)`), and the scan counters.
+/// One distinct block of a B2 store: its lengths, and the record a scan found it in.
+struct BlockAt {
+    s: u32,
+    r: u32,
+    flags: u8,
+    pack: (u16, u32),
+    off: u64,
+}
+
+/// What the B2 packs hold: live keys, every distinct block, and the scan counters.
 #[derive(Default)]
 struct BlockSide {
     live: HashMap<LiveKey, BlockLive>,
-    blocks: HashMap<[u8; 32], (u32, u32)>,
+    blocks: HashMap<[u8; 32], BlockAt>,
     counts: BlockCounts,
 }
 
@@ -528,15 +554,33 @@ impl Survey {
             counts,
         } = &mut self.b2;
         let scan = scan_block_pack(path, |item| {
-            let (off, key, len, hashes) = match item {
-                Item::Block { hash, s, r } => {
-                    if blocks.insert(*hash, (s, r)).is_some() {
+            let (off, voff, key, len, hashes) = match item {
+                Item::Block {
+                    off,
+                    hash,
+                    s,
+                    r,
+                    flags,
+                } => {
+                    let at = BlockAt {
+                        s,
+                        r,
+                        flags,
+                        pack: (g, id),
+                        off,
+                    };
+                    if blocks.insert(*hash, at).is_some() {
                         counts.recopied += 1;
                         counts.recopied_bytes += u64::from(s);
                     }
                     return;
                 }
-                Item::Value { off, key, len } => (off, key, len, None),
+                Item::Value {
+                    off,
+                    voff,
+                    key,
+                    len,
+                } => (off, voff, key, len, None),
                 Item::Recipe {
                     off,
                     key,
@@ -551,12 +595,13 @@ impl Survey {
                             h
                         })
                         .collect();
-                    (off, key, total, Some(hs))
+                    (off, 0, key, total, Some(hs))
                 }
             };
             let new = BlockLive {
                 pack: id,
                 off,
+                voff,
                 len,
                 hashes,
             };
@@ -614,9 +659,9 @@ impl Survey {
             distinct_blocks: b.blocks.len() as u64,
             ..BlockStoreReport::default()
         };
-        for (s, r) in b.blocks.values() {
-            rep.block_stored_bytes += u64::from(*s);
-            rep.block_raw_bytes += u64::from(*r);
+        for at in b.blocks.values() {
+            rep.block_stored_bytes += u64::from(at.s);
+            rep.block_raw_bytes += u64::from(at.r);
         }
         let mut referenced: HashSet<&[u8; 32]> = HashSet::new();
         let mut classes: Vec<BlockClassRow> = Vec::new();
@@ -654,10 +699,10 @@ impl Survey {
             }
         }
         for h in referenced {
-            if let Some((s, r)) = b.blocks.get(h) {
+            if let Some(at) = b.blocks.get(h) {
                 rep.referenced_blocks += 1;
-                rep.referenced_stored_bytes += u64::from(*s);
-                rep.referenced_raw_bytes += u64::from(*r);
+                rep.referenced_stored_bytes += u64::from(at.s);
+                rep.referenced_raw_bytes += u64::from(at.r);
             }
         }
         classes.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
@@ -787,7 +832,9 @@ impl Survey {
     /// split into content-defined blocks of each average size in `avgs` (0 = whole values),
     /// and the distinct blocks counted, for all values and for `o/` values alone. With a
     /// `compressor` (bytes to compressed length), each distinct block's compressed size is
-    /// counted too. Reads every live value again.
+    /// counted too. Reads every live value again. A B2 store's values are read whole (a
+    /// recipe's blocks decompressed and joined; a dangling recipe is left out), and their
+    /// bytes "today" are their raw length.
     pub fn blocks(
         &self,
         avgs: &[usize],
@@ -816,6 +863,49 @@ impl Survey {
                 sc.add(raw, u64::from(l.len), compressor);
             }
         }
+        // B2 values: inline ones as stored, recipes put back together from their blocks
+        let mut order: Vec<_> = self.b2.live.iter().collect();
+        order.sort_by_key(|((g, _), l)| (*g, l.pack, l.off));
+        let mut files: HashMap<(u16, u32), File> = HashMap::new();
+        let mut value = Vec::new();
+        for ((g, key), l) in order {
+            value.clear();
+            match &l.hashes {
+                None => {
+                    let f = open_cached(&mut files, &self.packs, (*g, l.pack))?;
+                    buf.resize(l.len as usize, 0);
+                    f.read_exact_at(&mut buf, l.voff)?;
+                    value.extend_from_slice(&buf);
+                }
+                Some(hs) => {
+                    let mut whole = true;
+                    for h in hs {
+                        let Some(at) = self.b2.blocks.get(h) else {
+                            whole = false;
+                            break;
+                        };
+                        let f = open_cached(&mut files, &self.packs, at.pack)?;
+                        buf.resize(at.s as usize, 0);
+                        f.read_exact_at(&mut buf, at.off + BLOCK_HEADER as u64)?;
+                        if at.flags & 1 == 0 {
+                            value.extend_from_slice(&buf);
+                        } else {
+                            let raw = zstd::bulk::decompress(&buf, at.r as usize)?;
+                            value.extend_from_slice(&raw);
+                        }
+                    }
+                    // a dangling recipe has no value to simulate
+                    if !whole {
+                        continue;
+                    }
+                }
+            }
+            let central = !self.groups[*g as usize].is_empty();
+            let n = if class(key, central) == "o" { 2 } else { 1 };
+            for sc in &mut scopes[..n] {
+                sc.add(&value, value.len() as u64, compressor);
+            }
+        }
         let [all, objects] = scopes;
         Ok(BlockReport {
             decoded: self.decoder.is_some(),
@@ -823,6 +913,23 @@ impl Survey {
             all: all.rows,
             objects: objects.rows,
         })
+    }
+}
+
+/// The pack file `at`, opened once.
+fn open_cached<'a>(
+    files: &'a mut HashMap<(u16, u32), File>,
+    packs: &HashMap<(u16, u32), PathBuf>,
+    at: (u16, u32),
+) -> io::Result<&'a File> {
+    match files.entry(at) {
+        Entry::Occupied(e) => Ok(e.into_mut()),
+        Entry::Vacant(e) => {
+            let path = packs
+                .get(&at)
+                .ok_or_else(|| io::Error::other("block in an unknown pack"))?;
+            Ok(e.insert(File::open(path)?))
+        }
     }
 }
 
