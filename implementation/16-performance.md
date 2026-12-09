@@ -200,13 +200,14 @@ touch, moved ±12–15% between runs, so the load was not quiet throughout.
 write-time check and the append, so `daemon/put/1M` took 4.2 ms of the client's time.
 **Done (2026-12-08):** the daemon answers once the body is read and queued, and queue workers
 store it (`ecd-store.md` §Put queue, `store/queue.rs`). Measured with the release ecd of
-`3c39eba` before and after, then the old one again: `daemon/put/1M` 4.20 → 0.48 ms, `64K`
-267 → 48 µs, `4K` 30.8 → 19.3 µs, `64B` 14.6 → 11.6 µs; the repeat of the old one matched
-the first within 3% on every PUT. The bench sends one PUT at a time, so this is the answer's
-latency; sustained throughput is still the workers' (up to eight stores at once, then the queue
-fills and PUTs wait). The load rose from 0.3 to 7.6 during the runs: the GET, HAS and connect
-rows moved by up to ±55% both ways between the two runs of the old daemon, and this change does
-not touch those paths beyond a lock-free check of the queue's length.
+`3c39eba` before and after, then the old one again, each run started at a load under 1.5:
+`daemon/put/1M` 4.35 → 0.53 ms, `64K` 266 → 38 µs, `4K` 29.6 → 10.0 µs, `64B` 14.1 → 8.4 µs;
+the repeat of the old one matched the first within 5% on every PUT. An earlier run under load
+(up to 7.6) gave the same `1M` and `64K` gains. The bench sends one PUT at a time, so this is
+the answer's latency; sustained throughput is still the workers' (up to eight stores at once,
+then the queue fills and PUTs wait). GET, HAS and connect stay within the spread of the two old
+runs (`daemon/get/1M` 1.06 → 1.10 ms, the rest within 15%); the repeat of the old daemon gets
+`get/1M` about 35% faster than its first run, in both runs, an effect of run order.
 
 **D7. Small items:**
 - `bufio::memchr` and gocache's `LineReader` scan byte by byte; the `memchr` crate is already
