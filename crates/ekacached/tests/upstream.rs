@@ -498,11 +498,8 @@ fn identical_misses_share_one_fetch() {
 #[test]
 fn a_dead_server_opens_the_breaker_and_a_probe_closes_it() {
     let files = Files::new();
-    // a free port with nothing listening
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // a port with nothing listening, held so no other test takes it meanwhile
+    let (held, addr) = refusing_port();
     let a = local(upstream_cfg(
         &files,
         addr,
@@ -540,6 +537,7 @@ fn a_dead_server_opens_the_breaker_and_a_probe_closes_it() {
     assert!(eventually(|| field(&c.stats(), "up_dropped") == 1));
 
     // the server comes up on that port; after the period a probe closes the breaker
+    drop(held);
     let central = Central::start(&files, &label);
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(c.get(b"o/after"), None);
@@ -692,6 +690,17 @@ fn rendezvous_spreads_keys_and_is_stable() {
             assert_eq!(up2.server_for(k.as_bytes()), before, "{k}");
         }
     }
+}
+
+/// A port that refuses connections: a socket is bound to it but not listening, so no other
+/// test can bind it (or connect from it) until the socket is dropped. A port found free and
+/// let go could be taken before it is used.
+fn refusing_port() -> (rustix::fd::OwnedFd, SocketAddr) {
+    use rustix::net::{AddressFamily, SocketAddrV4, SocketType, bind, getsockname, socket};
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+    bind(&fd, &SocketAddrV4::new([127, 0, 0, 1].into(), 0)).unwrap();
+    let addr = SocketAddr::try_from(getsockname(&fd).unwrap()).unwrap();
+    (fd, addr)
 }
 
 /// A TCP relay to `to` that delays each direction by `delay`, and counts round trips.

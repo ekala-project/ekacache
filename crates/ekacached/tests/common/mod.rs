@@ -482,6 +482,25 @@ impl Daemon {
         Client::connect(&self.sock)
     }
 
+    /// Wait for a whole log line containing `needle` and return it, without its newline.
+    pub fn wait_line(&self, needle: &str) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let log = String::from_utf8_lossy(&self.log.lock().unwrap()).into_owned();
+            let line = log
+                .split_inclusive('\n')
+                .find(|l| l.ends_with('\n') && l.contains(needle));
+            if let Some(l) = line {
+                return l.trim_end_matches('\n').to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with {needle:?} in\n{log}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub fn pid(&self) -> rustix::process::Pid {
         rustix::process::Pid::from_child(&self.child)
     }
