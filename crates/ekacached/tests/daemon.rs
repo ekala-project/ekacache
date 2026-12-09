@@ -336,17 +336,12 @@ fn admin_endpoint_and_drain_with_a_config() {
     use std::io::{Read, Write};
     let bin = rust_ecd();
     let root = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let cfg = root.path().join("ekacache.json");
+    // port 0, read back from the log: a port found free here could be taken by another test
+    // before ecd binds it
     std::fs::write(
         &cfg,
-        format!(
-            r#"{{"admin_listen": "127.0.0.1:{port}", "limits": {{"drain_timeout_ms": 2500}}}}"#
-        ),
+        r#"{"admin_listen": "127.0.0.1:0", "limits": {"drain_timeout_ms": 2500}}"#,
     )
     .unwrap();
     let d = Daemon::start(
@@ -357,6 +352,8 @@ fn admin_endpoint_and_drain_with_a_config() {
             ("EKACACHED_CONFIG", cfg.to_str().unwrap()),
         ],
     );
+    let admin = d.wait_line("admin listening on http 127.0.0.1:");
+    let port: u16 = admin.rsplit(':').next().unwrap().parse().unwrap();
     let mut c = d.connect();
     c.put(b"o/k", b"v");
     // the PUT is stored after its answer and the scrape does not wait for it, but STATS does
