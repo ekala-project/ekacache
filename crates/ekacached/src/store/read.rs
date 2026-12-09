@@ -11,7 +11,9 @@
 //!
 //! [`ValueReader::next_frame`] hands a recipe's blocks out as zstd frames instead, for a framed
 //! value (`ecd-protocol.md` §GET, `ecd-remote.md` §Bodies): the stored frame of a compressed
-//! block, a raw-block frame ([`zpool::push_raw_frame`]) around a block stored raw.
+//! block, a raw-block frame ([`zpool::push_raw_frame`]) around a block stored raw. Adopted
+//! 2026-12-08: a compressed block's frame is sent without being decoded, as it was checked when
+//! it was written (§Integrity, §Put step 2).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -230,8 +232,9 @@ impl Recipe {
         Ok(k)
     }
 
-    /// Block `next` appended to `out` as one zstd frame, checked as [`Recipe::deliver`] checks
-    /// it; its raw length.
+    /// Block `next` appended to `out` as one zstd frame, its record checked as
+    /// [`Recipe::deliver`] checks it; its raw length. A compressed block is not decoded
+    /// (§Integrity, adopted 2026-12-08).
     fn frame(&mut self, out: &mut Vec<u8>) -> Result<u32, Stop> {
         let i = self.next;
         let (h, at) = self.record(i)?;
@@ -241,14 +244,6 @@ impl Recipe {
         if h.flags & FLAG_ZSTD == 0 {
             zpool::push_raw_frame(out, stored);
         } else {
-            // the decode is only the check; its output is discarded
-            self.cur.resize(h.r as usize, 0);
-            let ok = unzstd(stored, &mut self.cur);
-            self.cur.clear();
-            self.at = 0;
-            if !ok {
-                return Err(Stop::Bad(i));
-            }
             out.extend_from_slice(stored);
         }
         self.next += 1;
@@ -358,7 +353,7 @@ thread_local! {
 
 /// Decode `stored` into `out`; true if it decodes to exactly `out.len()` bytes. As with
 /// `bulk::decompress(stored, out.len())`, any valid frame is accepted.
-fn unzstd(stored: &[u8], out: &mut [u8]) -> bool {
+pub(super) fn unzstd(stored: &[u8], out: &mut [u8]) -> bool {
     let want = out.len();
     let mut run = |d: &mut Decompressor<'static>| matches!(d.decompress_to_buffer(stored, &mut *out), Ok(n) if n == want);
     let reused = DCTX.try_with(|cell| {
@@ -411,10 +406,10 @@ impl ValueReader {
         matches!(self.src, Src::Blocks(_))
     }
 
-    /// For a recipe, before any byte of it was read: check the next block as a read would
-    /// (§Integrity: the record whole, its entry, its CRC, and a compressed block's decode to
-    /// exactly `r` bytes) and append it to `out` as one zstd frame: the stored frame of a
-    /// compressed block, a raw-block frame around a block stored raw (`ecd-protocol.md` §GET,
+    /// For a recipe, before any byte of it was read: check the next block's record (§Integrity:
+    /// the record whole, its entry and its CRC; adopted 2026-12-08, a compressed block is not
+    /// decoded, as its frame was checked when it was written) and append it to `out` as one
+    /// zstd frame: the stored frame of a compressed block, a raw-block frame around a block stored raw (`ecd-protocol.md` §GET,
     /// `ecd-remote.md` §Bodies: "the stored compressed blocks as frames"). `Ok(false)` once
     /// every block is appended. A bad block fails as a read does; nothing of it is appended.
     pub fn next_frame(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {

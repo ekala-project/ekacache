@@ -323,8 +323,9 @@ pub fn frame_value(
 /// `frame_value` for a recipe (`ecd-protocol.md` §GET, `ecd-remote.md` §Bodies: "the stored
 /// compressed blocks as frames"): the raw length, then each block in order as a zstd frame, the
 /// stored frame of a compressed block and a raw-block frame around one stored raw. Nothing is
-/// recompressed; every block is still checked as a read checks it (`ecd-store.md`
-/// §Integrity), so a bad one fails the whole value before the reply header.
+/// recompressed or decoded: each block record's entry and CRC are checked (`ecd-store.md`
+/// §Integrity, adopted 2026-12-08: a frame was decoded and compared with its block when it was
+/// written), so a bad record fails the whole value before the reply header.
 fn frame_blocks(
     mut v: ValueReader,
     spool: impl FnOnce() -> Result<(File, Vec<u8>), GoErr>,

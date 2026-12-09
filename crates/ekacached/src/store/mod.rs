@@ -157,6 +157,8 @@ pub struct StoreFigures {
     pub block_raw_bytes: i64,
     /// GETs and HASes that found a recipe naming a block no longer stored
     pub dangling: i64,
+    /// blocks whose frame did not decode back at PUT and were stored raw (adopted 2026-12-08)
+    pub verify_errors: i64,
 }
 
 impl StoreFigures {
@@ -172,6 +174,7 @@ impl StoreFigures {
         self.block_bytes += o.block_bytes;
         self.block_raw_bytes += o.block_raw_bytes;
         self.dangling += o.dangling;
+        self.verify_errors += o.verify_errors;
         sum_into(&mut self.tier_bytes, &o.tier_bytes);
         sum_into(&mut self.budgets, &o.budgets);
         for (p, k, l) in o.prefixes {
@@ -378,6 +381,8 @@ pub(crate) struct Shared {
     pub crc_errors: std::sync::atomic::AtomicI64,
     /// GETs and HASes that found a dangling recipe (B2)
     pub dangling: std::sync::atomic::AtomicI64,
+    /// blocks whose frame did not decode back at PUT, stored raw (§Put step 2, 2026-12-08)
+    pub verify_errors: std::sync::atomic::AtomicI64,
     /// zstd compression contexts for block records, made at open
     pub zpool: zpool::Pool,
     inner: RwLock<Inner>,
@@ -552,6 +557,7 @@ impl Store {
             filter: cfg.filter,
             crc_errors: std::sync::atomic::AtomicI64::new(0),
             dangling: std::sync::atomic::AtomicI64::new(0),
+            verify_errors: std::sync::atomic::AtomicI64::new(0),
             zpool: zpool::Pool::new(),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
@@ -623,7 +629,7 @@ impl Store {
             return Err(GoErr::msg("bad put"));
         }
         let body = Body::Mem(value);
-        let prep = spans::prepare(&self.shared, size, &body)?;
+        let prep = spans::prepare(&self.shared, key, size, &body)?;
         let span = spans::reserve(&self.shared, prep, key, size, b"")?;
         Ok(SpanPut { span, body })
     }
@@ -754,6 +760,12 @@ impl Store {
         self.shared.dangling.load(Ordering::Relaxed)
     }
 
+    /// Blocks whose zstd frame did not decode back to the block at PUT, so they were stored
+    /// raw, since the store opened (`ecd-store.md` §Put step 2).
+    pub fn verify_errors(&self) -> i64 {
+        self.shared.verify_errors.load(Ordering::Relaxed)
+    }
+
     /// Everything `ecd-remote.md` §Metrics shows of a store.
     pub fn figures(&self) -> StoreFigures {
         let (blocks, block_bytes, block_raw_bytes) = {
@@ -774,6 +786,7 @@ impl Store {
             block_bytes,
             block_raw_bytes,
             dangling: self.dangling(),
+            verify_errors: self.verify_errors(),
         }
     }
 
