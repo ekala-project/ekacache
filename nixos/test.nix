@@ -148,7 +148,9 @@ pkgs.testers.runNixOSTest {
     with subtest("admin endpoint over the network"):
         assert builder1.succeed("curl -fsS http://central:9643/healthz") == "ok\n"
         assert builder1.succeed("curl -fsS http://central:9643/readyz") == "ready\n"
-        builder1.succeed("curl -fsS http://central:9643/metrics | grep -q '^ekacache_build_info'")
+        # grep without -q: it reads all of its input, so the writer never meets a closed pipe,
+        # which pipefail would turn into a failure once the output outgrows the pipe buffer
+        builder1.succeed("curl -fsS http://central:9643/metrics | grep '^ekacache_build_info' >/dev/null")
 
     with subtest("write-behind on one host, read-through on the other"):
         assert ask(builder1, "PUT o/vmtest 5\\nhello") == "OK\n"
@@ -158,7 +160,7 @@ pkgs.testers.runNixOSTest {
             timeout=30,
         )
         assert ask(builder2, "GET o/vmtest\\n") == "OK 5\nhello"
-        builder2.succeed("curl -fsS http://central:9643/metrics | grep -q 'ekacache_net_hits_total'")
+        builder2.succeed("curl -fsS http://central:9643/metrics | grep 'ekacache_net_hits_total' >/dev/null")
 
     with subtest("a sandboxed build reaches the socket"):
         builder2.succeed("nix-store --version")
@@ -170,7 +172,7 @@ pkgs.testers.runNixOSTest {
     with subtest("systemctl reload re-reads the config"):
         central.succeed("systemctl reload ekacache.service")
         central.wait_until_succeeds(
-            "journalctl -u ekacache.service -o cat | grep -q 'reload /etc/ekacache/ecd.json: 1 identities'"
+            "journalctl -u ekacache.service -o cat | grep 'reload /etc/ekacache/ecd.json: 1 identities' >/dev/null"
         )
         central.succeed("systemctl is-active ekacache.service")
         assert builder1.succeed("curl -fsS http://central:9643/readyz") == "ready\n"
