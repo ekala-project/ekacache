@@ -694,13 +694,35 @@ fn rendezvous_spreads_keys_and_is_stable() {
     }
 }
 
-/// A TCP proxy that delays every chunk by `delay` in each direction, like a WAN link: what
-/// shows whether pipelined misses cost one round trip or one each.
-fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
+/// A TCP relay to `to` that delays each direction by `delay`, and counts round trips.
+struct SlowLink {
+    addr: SocketAddr,
+    turns: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SlowLink {
+    /// Round trips so far, over all connections: times the client sent after the server had
+    /// (or for the first time on a connection). TLS hides the requests, but not whose turn it
+    /// is, and unlike a stopwatch this does not depend on how loaded the machine is.
+    fn turns(&self) -> usize {
+        self.turns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn slow_link(to: SocketAddr, delay: Duration) -> SlowLink {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
-    fn pump(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
+    /// `server_spoke`: the last data on this connection came from the server (or none yet);
+    /// `turns` is counted from the client's side only
+    fn pump(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        delay: Duration,
+        server_spoke: Arc<AtomicBool>,
+        turns: Option<Arc<AtomicUsize>>,
+    ) {
         let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 << 10];
@@ -708,6 +730,13 @@ fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
                 match from.read(&mut buf) {
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
+                        match &turns {
+                            Some(t) if server_spoke.swap(false, Ordering::SeqCst) => {
+                                t.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Some(_) => {}
+                            None => server_spoke.store(true, Ordering::SeqCst),
+                        }
                         if tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
                             return;
                         }
@@ -727,17 +756,26 @@ fn slow_link(to: SocketAddr, delay: Duration) -> SocketAddr {
     }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&turns);
     std::thread::spawn(move || {
         for c in l.incoming() {
             let Ok(c) = c else { return };
             let Ok(s) = TcpStream::connect(to) else {
                 continue;
             };
-            pump(c.try_clone().unwrap(), s.try_clone().unwrap(), delay);
-            pump(s, c, delay);
+            let server_spoke = Arc::new(AtomicBool::new(true));
+            pump(
+                c.try_clone().unwrap(),
+                s.try_clone().unwrap(),
+                delay,
+                Arc::clone(&server_spoke),
+                Some(Arc::clone(&counter)),
+            );
+            pump(s, c, delay, server_spoke, None);
         }
     });
-    addr
+    SlowLink { addr, turns }
 }
 
 /// Send `keys` as pipelined GETs and read the replies in order.
@@ -777,11 +815,11 @@ fn pipelined_misses_cost_one_round_trip() {
     }
     assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
 
-    // 200 ms each way: a round trip is at least 400 ms
+    // 200 ms each way, so a batch's writes are long done before its replies come back
     let slow = slow_link(central.addr, Duration::from_millis(200));
     let b = local(upstream_cfg(
         &files,
-        slow,
+        slow.addr,
         "ci.token",
         r#""deadline_ms": 5000"#,
     ));
@@ -789,20 +827,20 @@ fn pipelined_misses_cost_one_round_trip() {
     // open the pooled connection first (TLS and HELLO take round trips of their own)
     assert_eq!(cb.get(b"o/warm"), None);
 
-    let t = Instant::now();
+    let before = slow.turns();
     let got = get_pipelined(
         &mut cb,
         &[b"r/1", b"o/1", b"d/1", b"e/1", b"o/none", b"x/1"],
     );
-    let took = t.elapsed();
+    let trips = slow.turns() - before;
     let want: Vec<Option<Vec<u8>>> = ["r/1", "o/1", "d/1", "e/1"]
         .iter()
         .map(|k| Some(format!("value of {k}").into_bytes()))
         .chain([None, None])
         .collect();
     assert_eq!(got, want);
-    // six requests one at a time would be 2.4 s
-    assert!(took < Duration::from_millis(1200), "{took:?}");
+    // one at a time, the six requests would take six
+    assert_eq!(trips, 1, "round trips");
     let s = cb.stats();
     // o/none and x/1 were asked once, in the batch, not again by their own GETs
     assert_eq!(
@@ -866,28 +904,24 @@ fn pipelined_has_misses_go_up_together() {
     ca.put(b"o/1", b"1");
     ca.put(b"o/3", b"3");
     assert!(eventually(|| field(&ca.stats(), "up_puts") == 2));
-    // 200 ms each way, so a round trip is at least 400 ms. Read-ahead takes two: the batch,
-    // then the repeated o/1 (a trigger's own answer is not remembered). One at a time, the
-    // five requests would take five, at least 2.0 s.
+    // Read-ahead takes two round trips: the batch, then the repeated o/1 (a trigger's own
+    // answer is not remembered). One at a time, the five requests would take five. 200 ms each
+    // way, so a batch's writes are long done before its replies come back.
     let slow = slow_link(central.addr, Duration::from_millis(200));
     let b = local(upstream_cfg(
         &files,
-        slow,
+        slow.addr,
         "ci.token",
         r#""deadline_ms": 5000"#,
     ));
     let mut cb = b.connect();
     cb.send(b"HAS o/warm\n");
     assert_eq!(cb.line_str(), "0\n");
-    let t = Instant::now();
+    let before = slow.turns();
     cb.send(b"HAS o/1\nHAS o/2\nHAS o/3\nHAS o/1\nHAS o/4\n");
     let answers: Vec<String> = (0..5).map(|_| cb.line_str()).collect();
     assert_eq!(answers, ["1\n", "0\n", "1\n", "1\n", "0\n"]);
-    assert!(
-        t.elapsed() < Duration::from_millis(1600),
-        "{:?}",
-        t.elapsed()
-    );
+    assert_eq!(slow.turns() - before, 2, "round trips");
     // nothing was stored
     assert_eq!(field(&cb.stats(), "keys"), 0);
 }
