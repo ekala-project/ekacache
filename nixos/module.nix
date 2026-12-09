@@ -1,8 +1,13 @@
 # NixOS module for ecd: the local cache daemon, a central server, or both.
 #
-# Implements the service side of behaviors/ecd-daemon.md (§Command line, §Environment, §Signals
-# and shutdown) and behaviors/ecd-remote.md (§Command line and environment, §The config file,
-# §Signals, §Reload, §Admin endpoint, §Drain). The unit follows book/src/setup/running-ecd.md.
+# Implements the service side of behaviors/ecd-daemon.md (§Command line, §Environment, §Peer
+# authentication, §Signals and shutdown) and behaviors/ecd-remote.md (§Command line and
+# environment, §The config file, §Upstream, §Signals, §Reload, §Admin endpoint, §Drain). The unit
+# follows book/src/setup/running-ecd.md.
+#
+# `settings` is the EKACACHED_CONFIG file in the style of NixOS RFC 42: a freeform JSON value
+# whose documented fields (ecd-remote.md §The config file, §Upstream §Config) are typed options.
+# An option left at null is not written, so ecd applies its own default.
 #
 #   imports = [ (import /path/to/ekacache { inherit pkgs; }).nixosModules.ekacache ];
 #   services.ekacache.enable = true;
@@ -30,7 +35,192 @@ let
   # the ekacache package and its ecd output, built with this system's pkgs
   ekacachePkgs = import ../default.nix { inherit pkgs; };
 
-  settings = cfg.settings;
+  # --- types for the config file's values (ecd-remote.md §The config file) ---
+
+  # `<n>[M|G|T]`, no suffix = GiB, 0 = unbounded (adopted Q-DAEMON-1); an integer is GiB
+  budget = types.coercedTo types.ints.unsigned toString (
+    types.strMatching "[0-9]+[MmGgTt]?"
+    // {
+      description = "budget, <n>[M|G|T] (no suffix = GiB, 0 = unbounded)";
+    }
+  );
+  # an IP literal and a port: names are not resolved (§Listener)
+  address =
+    types.strMatching "([0-9]{1,3}(\\.[0-9]{1,3}){3}|[[][0-9A-Fa-f:.]+(%[A-Za-z0-9_.-]+)?[]]):[0-9]{1,5}"
+    // {
+      description = "ip:port or [ipv6]:port";
+    };
+  hex64 = types.strMatching "[0-9a-f]{64}" // {
+    description = "64 lowercase hex digits";
+  };
+  identityName = types.strMatching "[A-Za-z0-9._-]{1,64}" // {
+    description = "identity name (1 to 64 of [A-Za-z0-9._-])";
+  };
+  namespace = types.strMatching "[a-z0-9][a-z0-9._-]{0,63}" // {
+    description = "namespace (1 to 64 of [a-z0-9._-], starting with a letter or digit)";
+  };
+  # JSON integers in 1 ..= 2^31-1 (§Limits)
+  int31 = types.ints.between 1 2147483647;
+  int31OrZero = types.ints.between 0 2147483647;
+  # a file ecd reads at run time. Private files (keys, tokens) are strings, never Nix paths,
+  # so they cannot be copied into the world-readable store by accident.
+  publicFile = types.either types.path types.str;
+  privateFile = types.str;
+
+  opt =
+    type: description:
+    mkOption {
+      type = types.nullOr type;
+      default = null;
+      inherit description;
+    };
+
+  freeform =
+    options:
+    types.submodule {
+      freeformType = format.type;
+      inherit options;
+    };
+
+  listenerType = freeform {
+    address = mkOption {
+      type = address;
+      example = "0.0.0.0:7643";
+      description = "`ip:port` or `[ipv6]:port` to listen on. Port `0` picks a free port.";
+    };
+    tls = mkOption {
+      description = "The listener's TLS files.";
+      type = freeform {
+        cert = mkOption {
+          type = publicFile;
+          description = "PEM file with the server certificate chain.";
+        };
+        key = mkOption {
+          type = privateFile;
+          description = "PEM file with the server's private key (PKCS#8, PKCS#1 or SEC1). Must be readable by the `ekacache` user.";
+        };
+        client_ca = opt publicFile ''
+          PEM file of CA certificates that client certificates are verified against. With it,
+          a client certificate is optional; without it, clients authenticate with a token only.
+        '';
+      };
+    };
+  };
+
+  storeType = freeform {
+    dir = mkOption {
+      type = types.str;
+      example = "/var/lib/ekacache/central";
+      description = "Root of the central store. The module creates it, owned by `ekacache`.";
+    };
+    size = opt budget "Total hot budget. Null keeps ecd's default, 50 GiB.";
+    shards = opt (types.ints.between 1 256) "Number of shards, fixed when the store is created. Null keeps ecd's default, 16.";
+    cold_dir = opt types.str "Root of a cold tier, sharded the same way. The module creates it.";
+    cold_size = opt budget "Cold budget. Null keeps ecd's default, 0 (unbounded).";
+  };
+
+  identityType = freeform {
+    name = mkOption {
+      type = identityName;
+      description = "Unique name; appears in logs and the AUTH reply.";
+    };
+    token_sha256 = opt hex64 "SHA-256 of the bearer token's bytes. Never put the token itself here.";
+    cert_dns = opt types.str "A client certificate valid for this DNS name maps to this identity.";
+    cert_sha256 = opt hex64 "SHA-256 of the client's end-entity certificate (DER).";
+    read = mkOption {
+      type = types.listOf namespace;
+      default = [ ];
+      description = "Namespaces GET and HAS search, in this order.";
+    };
+    write = opt namespace "The one namespace PUT writes. Null makes the identity read-only.";
+    max_connections = opt int31OrZero "At most this many authenticated connections at once. Null or `0`: only the global cap.";
+    admin = opt types.bool "Whether the identity may send the purge verbs. Null keeps ecd's default, false.";
+    requests_per_second = opt int31OrZero "Rate of GET, HAS and PUT requests. Null or `0`: unlimited.";
+    bytes_per_second = opt budget "Rate of value bytes sent and received, as a budget. Null or `\"0\"`: unlimited.";
+  };
+
+  limitsType = freeform {
+    max_connections = opt int31 "Open network connections, all listeners together. ecd's default: 1024.";
+    handshake_timeout_ms = opt int31 "From accept until authentication is complete. ecd's default: 10000.";
+    idle_timeout_ms = opt int31 "Waiting for the next request line. ecd's default: 300000.";
+    io_timeout_ms = opt int31 "One read or write inside a request making no progress. ecd's default: 30000.";
+    max_put_memory = opt budget "PUT bodies held in memory, all connections together (`\"0\"` = unlimited). ecd's default: `\"1G\"`.";
+    throttle_max_ms = opt int31 "The longest a request waits for its identity's rate limit before `ERR busy`. ecd's default: 1000.";
+    drain_timeout_ms = opt int31 "The longest shutdown waits for connections and uploads. ecd's default: 10000.";
+  };
+
+  upstreamType = freeform {
+    servers = mkOption {
+      type = types.listOf address;
+      example = [ "10.0.0.5:7643" ];
+      description = "1 to 16 central servers, each `ip:port` (no name resolution).";
+    };
+    tls = mkOption {
+      description = "How the servers are verified, and the client certificate.";
+      type = freeform {
+        ca = mkOption {
+          type = publicFile;
+          description = "PEM file of the CA certificates the servers are verified against.";
+        };
+        cert = opt publicFile "Client certificate (PEM). Set together with `key`.";
+        key = opt privateFile "Client certificate's private key (PEM). Set together with `cert`; must be readable by the `ekacache` user.";
+        server_name = opt types.str "DNS name every server's certificate must be valid for. Null: the certificate must be valid for the server's IP address.";
+      };
+    };
+    token_file = opt privateFile "File holding the bearer token sent with AUTH, read once at startup; must be readable by the `ekacache` user.";
+    upload = opt types.bool "Whether to upload local PUTs. ecd's default: true.";
+    queue_entries = opt int31 "Most keys waiting for upload. ecd's default: 10000.";
+    connections = opt (types.ints.between 1 64) "Most read connections per server. ecd's default: 4.";
+    deadline_ms = opt int31 "The time budget of one upstream step. ecd's default: 2000.";
+    breaker_failures = opt int31 "Consecutive failures that open a server's breaker. ecd's default: 5.";
+  };
+
+  settingsType = freeform {
+    listen = mkOption {
+      type = types.listOf listenerType;
+      default = [ ];
+      description = "Network listeners (TCP + TLS). At least one runs the central role and needs {option}`services.ekacache.settings.store`.";
+    };
+    store = opt storeType "The central store; required when `listen` is not empty.";
+    identities = mkOption {
+      type = types.listOf identityType;
+      default = [ ];
+      description = "Who may connect to the listeners and what they may do.";
+    };
+    limits = mkOption {
+      type = limitsType;
+      default = { };
+      description = "Timeouts and caps for every listener, and the drain.";
+    };
+    upstream = opt upstreamType "The local role's central servers: read-through on misses and write-behind of local PUTs. Needs {option}`services.ekacache.local.enable`.";
+    admin_listen = opt address ''
+      `ip:port` of the plain HTTP endpoint for `/metrics`, `/healthz` and `/readyz`. It has no
+      TLS and no authentication: bind it to loopback or a private network.
+    '';
+  };
+
+  # drop the nulls (ecd's defaults) and the empty top-level sections, so an unconfigured
+  # module writes no file at all
+  clean =
+    v:
+    if builtins.isAttrs v && !lib.isDerivation v then
+      lib.mapAttrs (_: clean) (lib.filterAttrs (_: x: x != null) v)
+    else if builtins.isList v then
+      map clean v
+    else
+      v;
+  settings = lib.filterAttrs (
+    n: v:
+    !(
+      lib.elem n [
+        "listen"
+        "identities"
+        "limits"
+      ]
+      && (v == [ ] || v == { })
+    )
+  ) (clean cfg.settings);
+
   listen = settings.listen or [ ];
   hasListen = listen != [ ];
   configFile = format.generate "ecd.json" settings;
@@ -97,8 +287,12 @@ let
       EKACACHED_COLD = cfg.coldDir;
       EKACACHED_COLD_SIZE = cfg.coldSize;
       EKACACHED_SLOTS = if cfg.slots == null then null else toString cfg.slots;
+      NIX_STORE_DIR = cfg.storeDir;
     }
   );
+
+  upstreamTls = settings.upstream.tls or { };
+  buildUsersGroup = config.nix.settings.build-users-group or "nixbld";
 in
 {
   options.services.ekacache = {
@@ -124,7 +318,7 @@ in
       description = ''
         Run the local role: serve `ec` on the Unix socket {option}`services.ekacache.socket` and
         map it into Nix build sandboxes. When false, ecd runs as a central server only and
-        {option}`services.ekacache.settings` must have at least one `listen` entry.
+        {option}`services.ekacache.settings.listen` needs at least one entry.
       '';
     };
 
@@ -144,34 +338,41 @@ in
     };
 
     size = mkOption {
-      type = types.nullOr types.str;
+      type = types.nullOr budget;
       default = null;
       example = "100G";
-      description = "`EKACACHED_SIZE`: the hot tier's budget, `<n>[M|G|T]` (no suffix = GiB, `0` = unbounded). Null keeps ecd's default.";
+      description = "`EKACACHED_SIZE`: the hot tier's budget, `<n>[M|G|T]` (no suffix = GiB, `0` = unbounded). Null keeps ecd's default, 50 GiB.";
     };
 
     coldDir = mkOption {
       type = types.nullOr types.str;
       default = null;
       example = "/mnt/slow/ekacache";
-      description = "`EKACACHED_COLD`: directory of the cold tier.";
+      description = "`EKACACHED_COLD`: directory of a second, slower tier that takes what the hot tier pushes out.";
     };
 
     coldSize = mkOption {
-      type = types.nullOr types.str;
+      type = types.nullOr budget;
       default = null;
       example = "1T";
-      description = "`EKACACHED_COLD_SIZE`: the cold tier's budget, same syntax as {option}`services.ekacache.size`.";
+      description = "`EKACACHED_COLD_SIZE`: the cold tier's budget, same syntax as {option}`services.ekacache.size`. Null keeps ecd's default, 0 (unbounded).";
     };
 
     slots = mkOption {
       type = types.nullOr types.ints.positive;
       default = null;
-      description = "`EKACACHED_SLOTS`: the job slot limit. Null keeps ecd's default.";
+      description = "`EKACACHED_SLOTS`: the host-wide limit of concurrent compiles. Null keeps ecd's default, the number of CPUs ecd may run on.";
+    };
+
+    storeDir = mkOption {
+      type = types.str;
+      default = builtins.storeDir;
+      defaultText = lib.literalExpression "builtins.storeDir";
+      description = "`NIX_STORE_DIR`: the only tree the IDS request answers for. Keep it the store `ec` was built for.";
     };
 
     settings = mkOption {
-      type = format.type;
+      type = settingsType;
       default = { };
       example = lib.literalExpression ''
         {
@@ -184,26 +385,30 @@ in
         }
       '';
       description = ''
-        The `EKACACHED_CONFIG` file: listeners, the central store, identities, limits, upstream
-        and `admin_listen`, linked at `/etc/ekacache/ecd.json`. Empty means no config file. With a
-        listener, a change to identities or limits alone reloads ecd on a rebuild;
-        other changes restart it. The file is written to the world-readable Nix store: put secrets in files referenced by path (`token_file`, `tls.key`) and give
-        identities as `token_sha256`, never a token itself. Unknown fields are an error to ecd.
+        The `EKACACHED_CONFIG` file (JSON), linked at `/etc/ekacache/ecd.json`: listeners, the
+        central store, identities, limits, upstream and `admin_listen`. Options left at null
+        are not written and keep ecd's defaults; when nothing is set there is no config file.
+        Fields without an option are passed through as given, and ecd rejects unknown ones.
+
+        With a listener, a change to identities or limits alone reloads ecd on a rebuild;
+        other changes restart it. The file is in the world-readable Nix store: put secrets in
+        files referenced by path (`token_file`, `tls.key`) and give identities as
+        `token_sha256`, never a token itself.
       '';
     };
 
     openFirewall = mkOption {
       type = types.bool;
       default = false;
-      description = "Open the TCP ports of the `listen` addresses in {option}`services.ekacache.settings`.";
+      description = "Open the TCP ports of {option}`services.ekacache.settings.listen`.";
     };
 
     openAdminFirewall = mkOption {
       type = types.bool;
       default = false;
       description = ''
-        Open the TCP port of `admin_listen`. The admin endpoint is plain HTTP with no
-        authentication: open it only on a trusted network.
+        Open the TCP port of {option}`services.ekacache.settings.admin_listen`. The admin
+        endpoint is plain HTTP with no authentication: open it only on a trusted network.
       '';
     };
   };
@@ -222,7 +427,41 @@ in
         assertion = !hasListen || settings ? store;
         message = "services.ekacache: settings.listen needs settings.store";
       }
+      {
+        assertion =
+          !(settings ? upstream)
+          || (
+            builtins.length settings.upstream.servers >= 1 && builtins.length settings.upstream.servers <= 16
+          );
+        message = "services.ekacache: settings.upstream.servers needs 1 to 16 entries";
+      }
+      {
+        assertion = (upstreamTls ? cert) == (upstreamTls ? key);
+        message = "services.ekacache: settings.upstream.tls.cert and .key go together";
+      }
+      {
+        assertion = lib.all (i: i ? token_sha256 || i ? cert_dns || i ? cert_sha256) (
+          settings.identities or [ ]
+        );
+        message = "services.ekacache: every identity in settings.identities needs token_sha256, cert_dns or cert_sha256";
+      }
+      {
+        assertion =
+          let
+            names = map (i: i.name) (settings.identities or [ ]);
+          in
+          lib.length names == lib.length (lib.unique names);
+        message = "services.ekacache: the names in settings.identities must be unique";
+      }
     ];
+
+    # ecd serves a build only if its primary group is nixbld (ecd-daemon.md §Peer
+    # authentication), or its uid is in nix's auto-allocated range
+    warnings = optional (cfg.local.enable && buildUsersGroup != "nixbld") ''
+      services.ekacache: nix.settings.build-users-group is "${buildUsersGroup}", but ecd only
+      serves build users whose primary group is "nixbld" (or auto-allocated uids). Builds will
+      get no cache.
+    '';
 
     users.users.ekacache = {
       isSystemUser = true;
