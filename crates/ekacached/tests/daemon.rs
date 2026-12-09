@@ -359,6 +359,9 @@ fn admin_endpoint_and_drain_with_a_config() {
     );
     let mut c = d.connect();
     c.put(b"o/k", b"v");
+    // the PUT is stored after its answer and the scrape does not wait for it, but STATS does
+    // (ecd-store.md §Put queue, ecd-protocol.md §STATS)
+    assert!(c.stats().contains(" keys=1 "));
     let get = |path: &str| {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
