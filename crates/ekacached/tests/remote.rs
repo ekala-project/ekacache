@@ -636,6 +636,21 @@ fn timeouts_close_silently() {
     assert!(matches!(raw.read(&mut b), Ok(0) | Err(_)));
 }
 
+/// The idle timeout, not the handshake deadline, governs an authenticated connection: the TLS
+/// layer leaves a read pending from before AUTH, and it once kept the handshake's timeout.
+#[test]
+fn an_idle_session_outlives_the_handshake_timeout() {
+    let srv = Central::start(&format!(
+        r#"{IDENTITIES}, "limits": {{"handshake_timeout_ms": 200}}"#
+    ));
+    let mut c = srv.session(CI);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(c.put("o/k", b"v"), "OK\n");
+    std::thread::sleep(Duration::from_millis(800));
+    c.send(b"PING\n");
+    assert_eq!(c.line(), "OK\n");
+}
+
 #[test]
 fn connection_caps() {
     let srv = Central::start(
