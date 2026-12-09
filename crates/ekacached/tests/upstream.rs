@@ -374,12 +374,22 @@ fn uploads_are_framed_and_badvalue_drops_the_key() {
     );
     assert_eq!(got[2].0, b"o/big");
     assert!(ekacache_core::frame::decode(&got[2].1).unwrap() == big);
-    // a spooled framed value carries its content size, like `ZSTD_compress`
-    let wire = &got[2].1;
-    assert_eq!(
-        zstd::zstd_safe::get_frame_content_size(&wire[4..]).ok(),
-        Some(Some(big.len() as u64))
-    );
+    // a spooled framed value is the stored blocks, one frame each (§Bodies, B2); every frame
+    // carries its content size, like `ZSTD_compress`, and they add up to the value
+    let mut rest = &got[2].1[4..];
+    let (mut frames, mut total) = (0, 0u64);
+    while !rest.is_empty() {
+        let n = zstd::zstd_safe::find_frame_compressed_size(rest).unwrap();
+        let size = zstd::zstd_safe::get_frame_content_size(&rest[..n]).ok();
+        let Some(Some(size)) = size else {
+            panic!("frame {frames} has no content size")
+        };
+        total += size;
+        frames += 1;
+        rest = &rest[n..];
+    }
+    assert_eq!(total, big.len() as u64);
+    assert!(frames > 1, "{frames} frames");
     assert!(eventually(|| field(&c.stats(), "up_puts") == 2));
     let s = c.stats();
     assert_eq!(field(&s, "up_dropped"), 1, "{s}");

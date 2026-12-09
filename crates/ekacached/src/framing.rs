@@ -270,13 +270,17 @@ impl Read for At<'_> {
     }
 }
 
-/// Read the whole value and frame it at level 1: in memory below `SPOOL_MIN` raw bytes, else in
-/// a spool from `spool`. Errors of the reader (a CRC mismatch: `is_crc_error`) come back as
-/// they are; a value shorter than its length is `UnexpectedEof`.
+/// Read the whole value and frame it: in memory below `SPOOL_MIN` raw bytes, else in a spool
+/// from `spool`. A recipe is sent as its stored blocks, one frame each ([`frame_blocks`]); a
+/// value record is compressed at level 1. Errors of the reader (a CRC mismatch:
+/// `is_crc_error`) come back as they are; a value shorter than its length is `UnexpectedEof`.
 pub fn frame_value(
     mut v: ValueReader,
     spool: impl FnOnce() -> Result<(File, Vec<u8>), GoErr>,
 ) -> io::Result<Framed> {
+    if v.is_recipe() {
+        return frame_blocks(v, spool);
+    }
     let raw = v.len();
     if raw < SPOOL_MIN as u64 {
         let mut buf = Vec::with_capacity(raw as usize);
@@ -312,6 +316,45 @@ pub fn frame_value(
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     enc.finish()?.flush()?;
+    let len = file.metadata()?.len();
+    Ok(Framed::Spool { file, len })
+}
+
+/// `frame_value` for a recipe (`ecd-protocol.md` §GET, `ecd-remote.md` §Bodies: "the stored
+/// compressed blocks as frames"): the raw length, then each block in order as a zstd frame, the
+/// stored frame of a compressed block and a raw-block frame around one stored raw. Nothing is
+/// recompressed; every block is still checked as a read checks it (`ecd-store.md`
+/// §Integrity), so a bad one fails the whole value before the reply header.
+fn frame_blocks(
+    mut v: ValueReader,
+    spool: impl FnOnce() -> Result<(File, Vec<u8>), GoErr>,
+) -> io::Result<Framed> {
+    let raw = v.len();
+    let header = u32::try_from(raw).map_err(io::Error::other)?.to_le_bytes();
+    if raw < SPOOL_MIN as u64 {
+        // a recipe's frames are no longer than its raw bytes plus a few per block
+        let mut out = Vec::with_capacity(frame::HEADER + raw as usize / 2);
+        out.extend_from_slice(&header);
+        while v.next_frame(&mut out)? {}
+        if v.remaining() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        return Ok(Framed::Mem(out));
+    }
+    let (mut file, _name) =
+        spool().map_err(|e| io::Error::other(String::from_utf8_lossy(&e.text()).into_owned()))?;
+    let mut buf = Vec::with_capacity(STEP + 2 * crate::store::BLOCK_MAX);
+    buf.extend_from_slice(&header);
+    while v.next_frame(&mut buf)? {
+        if buf.len() >= STEP {
+            file.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    if v.remaining() != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    file.write_all(&buf)?;
     let len = file.metadata()?.len();
     Ok(Framed::Spool { file, len })
 }

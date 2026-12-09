@@ -184,7 +184,9 @@ client-chosen, so keep the hasher seeded.
 `framing::frame_value`: `framing/frame_value/1M` takes 5.8 ms). An LRU of framed bytes keyed
 by record location would give the same bytes, because level-1 one-shot compression is
 deterministic. **Needs sign-off:** a network protocol version with raw bodies would change
-§Bodies.
+§Bodies. **Done another way (2026-12-08):** `frame_value` sends a recipe as its stored
+blocks, one zstd frame each (a raw-block frame around a block stored raw), which §Bodies
+already allows. Nothing is recompressed; each block is still checked as a read checks it.
 
 **D7. Small items:**
 - `bufio::memchr` and gocache's `LineReader` scan byte by byte; the `memchr` crate is already
