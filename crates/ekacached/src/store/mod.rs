@@ -26,6 +26,7 @@ mod record;
 mod spans;
 pub mod survey;
 mod write;
+mod zpool;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -377,6 +378,8 @@ pub(crate) struct Shared {
     pub crc_errors: std::sync::atomic::AtomicI64,
     /// GETs and HASes that found a dangling recipe (B2)
     pub dangling: std::sync::atomic::AtomicI64,
+    /// zstd compression contexts for block records, made at open
+    pub zpool: zpool::Pool,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -549,6 +552,7 @@ impl Store {
             filter: cfg.filter,
             crc_errors: std::sync::atomic::AtomicI64::new(0),
             dangling: std::sync::atomic::AtomicI64::new(0),
+            zpool: zpool::Pool::new(),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()

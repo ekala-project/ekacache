@@ -160,7 +160,10 @@ may contain and the order in §moveDown.
 **D2. The PUT block path** (`spans.rs`) builds a new zstd `CCtx` per block and makes one
 `pwrite` per block record. A reused `bulk::Compressor` at level 1 gives the same frames, and
 batched pwrites of consecutive records give the same bytes. Expected 1.5–3× on
-`store/put/64K` and `store/put/1M`. It is off the hit path.
+`store/put/64K` and `store/put/1M`. It is off the hit path. **Done in part (2026-12-08):**
+step 2 of `putBlocks` takes one `Compressor` for all its blocks from a pool made at open
+(`store/zpool.rs`); the frames are byte-identical (`zpool` tests, the `ecd-store.toml` vectors). `store/put/*` moved 1–4%,
+inside its spread, so the context was not the cost; batched pwrites are still open.
 
 **D3. Start-up hint load** (`load.rs`): per-entry `Vec`s for writer and key, a key copy into the
 index, the writer interned (and hashed) for every entry, and no `reserve`.

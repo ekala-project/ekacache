@@ -8,7 +8,8 @@
 //! lock decide again which blocks are fresh, reserve the span and write its header (3); write
 //! the block records and the recipe without the lock (4); publish under the lock (5). A spooled
 //! body keeps its compressed blocks in a second unlinked spool, so the RAM a PUT holds stays
-//! below `SPOOL_MIN` plus 32 bytes per block.
+//! below `SPOOL_MIN` plus 32 bytes per block. Step 2 uses one compression context from the
+//! store's pool ([`super::zpool`]) for all of the PUT's blocks.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -25,7 +26,7 @@ use super::write::{
     Body, Range, end_reservation, index, kick_if_over, presync_before_rotate, publish_failed,
     reserve_range, seal_if_done,
 };
-use super::{BLOCK_MAX, Shared};
+use super::{BLOCK_MAX, Shared, zpool};
 use crate::goerr::GoErr;
 use crate::gofs;
 
@@ -156,24 +157,29 @@ fn distinct(cuts: &[Cut]) -> Vec<Cut> {
         .collect()
 }
 
-/// Step 2: compress one block at zstd level 1; keep the frame only if it is shorter.
+/// Step 2: compress one block at zstd level 1 with `zc` into `z`; keep the frame only if it is
+/// shorter. Without a context (none could be made) the block is stored raw.
+#[allow(clippy::too_many_arguments)]
 fn compress(
     body: &Body,
     c: &Cut,
     spool: &mut Option<(File, Vec<u8>, u64)>,
     s: &Shared,
+    zc: Option<&mut zstd::bulk::Compressor<'static>>,
     buf: &mut Vec<u8>,
+    z: &mut Vec<u8>,
 ) -> Result<Stored, GoErr> {
     buf.resize(c.len as usize, 0);
     read_at(body, c.off, buf)?;
-    let Ok(z) = zstd::bulk::compress(buf, 1) else {
+    let Some(zc) = zc else {
         return Ok(Stored::Raw);
     };
-    if z.len() >= buf.len() {
+    if !zpool::compress_into(zc, buf, z) || z.len() >= buf.len() {
         return Ok(Stored::Raw);
     }
+    let z = &z[..];
     match body {
-        Body::Mem(_) => Ok(Stored::Mem(z)),
+        Body::Mem(_) => Ok(Stored::Mem(z.to_vec())),
         Body::Spool { .. } => {
             if spool.is_none() {
                 let (f, name) = super::write::create_spool(s)?;
@@ -182,8 +188,7 @@ fn compress(
             let Some((f, name, end)) = spool.as_mut() else {
                 return Ok(Stored::Raw);
             };
-            f.write_all(&z)
-                .map_err(|e| GoErr::path("write", name, &e))?;
+            f.write_all(z).map_err(|e| GoErr::path("write", name, &e))?;
             let at = *end;
             *end += z.len() as u64;
             Ok(Stored::Spool {
@@ -243,13 +248,25 @@ pub(crate) fn prepare(s: &Shared, size: i64, body: &Body) -> Result<Prep, GoErr>
             .collect()
     };
 
-    // 2. compress, without the lock
+    // 2. compress, without the lock, with one context for all the blocks
     let mut spool = None;
     let mut buf = Vec::with_capacity(BLOCK_MAX);
+    let mut z = Vec::with_capacity(zstd::zstd_safe::compress_bound(BLOCK_MAX));
     let mut compressed: HashMap<Hash, Stored> = HashMap::with_capacity(probed.len());
-    for c in &probed {
-        compressed.insert(c.hash, compress(body, c, &mut spool, s, &mut buf)?);
+    let mut zc = if probed.is_empty() {
+        None
+    } else {
+        s.zpool.compressor()
+    };
+    let res = probed.iter().try_for_each(|c| {
+        let st = compress(body, c, &mut spool, s, zc.as_mut(), &mut buf, &mut z)?;
+        compressed.insert(c.hash, st);
+        Ok::<(), GoErr>(())
+    });
+    if let Some(zc) = zc {
+        s.zpool.give_compressor(zc);
     }
+    res?;
     Ok(Prep {
         cuts,
         uniq,
