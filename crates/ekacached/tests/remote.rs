@@ -934,24 +934,26 @@ fn rate_limit_throttles_then_answers_busy() {
     let srv = Central::start(
         r#""identities": [
             {"name": "slow", "token_sha256": "{CI}", "read": ["ci"], "write": "ci",
-             "requests_per_second": 4}
-        ], "limits": {"throttle_max_ms": 400}"#,
+             "requests_per_second": 2}
+        ], "limits": {"throttle_max_ms": 900}"#,
     );
-    // 4 tokens, then a wait of 250 ms: throttled, not refused
+    // 2 tokens, so the first two requests run at once however slow the machine is; the third
+    // waits for the refill, up to 500 ms (less the time the first two took): throttled, not
+    // refused
     let mut s = srv.session(CI);
     let start = Instant::now();
-    for _ in 0..4 {
+    for _ in 0..2 {
         assert_eq!(s.get("o/x"), None);
     }
-    assert!(start.elapsed() < Duration::from_millis(200));
+    assert_eq!(ident_figures(&srv, "slow").throttled_ns, 0);
     assert_eq!(s.get("o/x"), None);
-    assert!(start.elapsed() >= Duration::from_millis(150));
+    assert!(start.elapsed() >= Duration::from_millis(400));
     // PING and STATS are free
     s.send(b"PING\n");
     assert_eq!(s.line(), "OK\n");
     let f = ident_figures(&srv, "slow");
-    assert_eq!(f.requests, [5, 0, 0]);
-    assert!(f.throttled_ns > 100_000_000, "{f:?}");
+    assert_eq!(f.requests, [3, 0, 0]);
+    assert!(f.throttled_ns > 0, "{f:?}");
     assert_eq!(f.rate_busy, 0);
 
     // 2 tokens, then a wait of 500 ms > 100: busy, the PUT body is skipped, and the
