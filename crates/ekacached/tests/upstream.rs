@@ -430,6 +430,8 @@ fn a_bad_local_record_drops_the_upload_without_touching_the_breaker() {
     assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), b"o/held");
     // the uploader is waiting on o/held; o/bad and o/last queue behind it
     c.put(b"o/bad", b"value");
+    // the PUT is stored after its answer (ecd-store.md §Put queue)
+    a.ctx.store.settle();
     let packs = a.root().join("packs");
     let pack = std::fs::read_dir(&packs)
         .unwrap()

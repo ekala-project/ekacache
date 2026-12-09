@@ -46,7 +46,7 @@ An error accepting a connection, such as running out of file descriptors, does n
 
 | Signal | Effect |
 |---|---|
-| SIGINT, SIGTERM | stop listening, remove the socket, [drain](../setup/central-cache.md#shutting-down) if `EKACACHED_CONFIG` is set, finish pending demotions, seal the active pack, exit 0. Repeats are ignored |
+| SIGINT, SIGTERM | stop listening, remove the socket, [drain](../setup/central-cache.md#shutting-down) if `EKACACHED_CONFIG` is set, store the writes already answered, finish pending demotions, seal the active pack, exit 0. Repeats are ignored |
 | SIGHUP | with an `EKACACHED_CONFIG` that has listeners: reloads the identities, TLS files and limits ([Rotating credentials](../setup/central-cache.md#rotating-credentials)). Otherwise terminates without sealing |
 | SIGQUIT | terminates with a core dump |
 | SIGKILL | terminates; the next start recovers the active pack |

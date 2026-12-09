@@ -267,7 +267,34 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
             |f| f.verify_errors,
         ),
     ];
-    for (name, kind, help, get) in blocks {
+    // ecd-store.md §Put queue (adopted 2026-12-08)
+    let queue: [(&str, &str, &str, Get); 4] = [
+        (
+            "ekacache_store_queue_puts",
+            "gauge",
+            "PUTs answered and not yet stored",
+            |f| f.queue.puts,
+        ),
+        (
+            "ekacache_store_queue_bytes",
+            "gauge",
+            "their value bytes",
+            |f| f.queue.bytes,
+        ),
+        (
+            "ekacache_store_queue_memory_bytes",
+            "gauge",
+            "bytes of PUT bodies held in memory for the queue",
+            |f| f.queue.mem,
+        ),
+        (
+            "ekacache_store_queue_failed_total",
+            "counter",
+            "queued PUTs whose store failed after they were answered",
+            |f| f.queue.failed,
+        ),
+    ];
+    for (name, kind, help, get) in blocks.into_iter().chain(queue) {
         let mut f = family(o, name, kind, help);
         for (role, s) in stores {
             f.add(vec![lab("role", role)], Val::Int(get(s)));

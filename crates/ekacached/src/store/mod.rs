@@ -9,7 +9,9 @@
 //! by record offset), Q-STORE-2 (empty packs dropped at open and close), Q-STORE-5 (demoter
 //! kicked at open), Q-STORE-7 (fsync on seal and demotion), and the block store (B2, adopted
 //! 2026-12-05): values longer than `INLINE_MAX` are recipes over content-addressed blocks,
-//! written in spans (§Cutting blocks, §Pack file format, §Put, §Get; `spec/blocks.qnt`).
+//! written in spans (§Cutting blocks, §Pack file format, §Put, §Get; `spec/blocks.qnt`); and
+//! the PUT queue (§Put queue, adopted 2026-12-08; [`queue`]), through which the local daemon
+//! stores a PUT after answering it.
 //!
 //! The store is synchronous (`std::fs`, `std::sync`); the server calls it from blocking-pool
 //! threads. Locking mirrors Go's `mu sync.RWMutex`: `get` takes the read lock, `put`, seal,
@@ -21,6 +23,7 @@ mod demote;
 mod load;
 mod naming;
 mod pack;
+mod queue;
 mod read;
 mod record;
 mod spans;
@@ -39,6 +42,10 @@ pub use clock::{Clock, SystemClock, TestClock};
 pub use demote::Prepared;
 pub use naming::scanf_pack_id;
 pub use pack::{Bloc, Loc};
+pub use queue::{
+    MemClaim, QUEUE_BYTES, QUEUE_MEM, QUEUE_PUTS, QUEUE_WORKERS, QueueFigures, QueueLimits,
+    QueuedPut,
+};
 pub use read::ValueReader;
 pub use read::is_crc_error;
 pub use record::{
@@ -102,6 +109,8 @@ pub struct StoreConfig {
     pub force_copy: bool,
     /// the purge rules (central shards)
     pub filter: Option<Filter>,
+    /// the PUT queue's workers and limits (§Put queue)
+    pub queue: QueueLimits,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -112,6 +121,7 @@ impl fmt::Debug for StoreConfig {
             .field("touch_every_ns", &self.touch_every_ns)
             .field("demoter", &self.demoter)
             .field("force_copy", &self.force_copy)
+            .field("queue", &self.queue)
             .finish_non_exhaustive()
     }
 }
@@ -127,6 +137,7 @@ impl StoreConfig {
             demoter: DemoterMode::Thread,
             force_copy: false,
             filter: None,
+            queue: QueueLimits::default(),
         }
     }
 }
@@ -159,6 +170,8 @@ pub struct StoreFigures {
     pub dangling: i64,
     /// blocks whose frame did not decode back at PUT and were stored raw (adopted 2026-12-08)
     pub verify_errors: i64,
+    /// the PUT queue now (§Put queue, adopted 2026-12-08)
+    pub queue: QueueFigures,
 }
 
 impl StoreFigures {
@@ -175,6 +188,10 @@ impl StoreFigures {
         self.block_raw_bytes += o.block_raw_bytes;
         self.dangling += o.dangling;
         self.verify_errors += o.verify_errors;
+        self.queue.puts += o.queue.puts;
+        self.queue.bytes += o.queue.bytes;
+        self.queue.mem += o.queue.mem;
+        self.queue.failed += o.queue.failed;
         sum_into(&mut self.tier_bytes, &o.tier_bytes);
         sum_into(&mut self.budgets, &o.budgets);
         for (p, k, l) in o.prefixes {
@@ -385,6 +402,8 @@ pub(crate) struct Shared {
     pub verify_errors: std::sync::atomic::AtomicI64,
     /// zstd compression contexts for block records, made at open
     pub zpool: zpool::Pool,
+    /// PUTs answered but not yet stored (§Put queue)
+    pub queue: queue::Queue,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -559,6 +578,7 @@ impl Store {
             dangling: std::sync::atomic::AtomicI64::new(0),
             verify_errors: std::sync::atomic::AtomicI64::new(0),
             zpool: zpool::Pool::new(),
+            queue: queue::Queue::new(cfg.queue),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()
@@ -587,15 +607,52 @@ impl Store {
     }
 
     /// `Get`: a reader over the value, or `None`. Moves the pack's recency (and, at most
-    /// every touchEvery, its mtime). Also serves HAS. Works after `close`.
+    /// every touchEvery, its mtime). Also serves HAS. Works after `close`. A key with a queued
+    /// PUT is looked up once that PUT is stored (§Put queue).
     pub fn get(&self, key: &[u8]) -> Option<ValueReader> {
+        self.shared.queue.wait_for(key);
         read::get(&self.shared, key)
     }
 
-    /// Whether `key` would be found by [`Store::get`], without its recency effect. Not part
-    /// of Go's store: read-ahead uses it (`ecd-remote.md` §Read-ahead step 2).
+    /// Whether `key` would be found by [`Store::get`], without its recency effect, and
+    /// without waiting: a key with a queued PUT is there. Not part of Go's store: read-ahead
+    /// uses it (`ecd-remote.md` §Read-ahead step 2).
     pub fn contains(&self, key: &[u8]) -> bool {
-        read::contains(&self.shared, key)
+        self.shared.queue.has(key) || read::contains(&self.shared, key)
+    }
+
+    /// Room in the PUT queue's memory for a body of `size` bytes about to be read, or `None`
+    /// if the body is to be spooled instead: `size` is at least `SPOOL_MIN`, or the bodies in
+    /// memory would go over their limit (§Put queue).
+    pub fn claim_memory(&self, size: i64) -> Option<MemClaim> {
+        self.shared.queue.claim(size)
+    }
+
+    /// Queue a PUT, to be stored by the queue's workers (§Put queue): `Ok(None)` once queued,
+    /// `Ok(Some(p))` if the queue is full ([`Store::queue_put_wait`] waits for room). The
+    /// errors are `bad put` and `store closed`. Does not block.
+    pub fn queue_put(&self, p: QueuedPut) -> Result<Option<QueuedPut>, GoErr> {
+        self.shared.queue.push(&self.shared, p, false)
+    }
+
+    /// [`Store::queue_put`], waiting while the queue is full.
+    pub fn queue_put_wait(&self, p: QueuedPut) -> Result<(), GoErr> {
+        self.shared.queue.push(&self.shared, p, true).map(|_| ())
+    }
+
+    /// PUTs queued or being stored.
+    pub fn queued(&self) -> usize {
+        self.shared.queue.len()
+    }
+
+    /// Wait until every PUT queued before this call is stored or has failed.
+    pub fn settle(&self) {
+        self.shared.queue.settle();
+    }
+
+    /// Tests: hold the PUT queue's workers, or let them go on. `close` lets them go.
+    pub fn pause_queue(&self, paused: bool) {
+        self.shared.queue.pause(paused);
     }
 
     /// `Put` with a body already read (see [`Store::read_body`]), with an empty writer name
@@ -787,13 +844,16 @@ impl Store {
             block_raw_bytes,
             dangling: self.dangling(),
             verify_errors: self.verify_errors(),
+            queue: self.shared.queue.figures(),
         }
     }
 
-    /// `Close`: refuse further Puts, let the demoter finish every pending demotion, then seal
-    /// the active pack (adopted Q-STORE-2: delete it instead if it is empty). Descriptors stay
+    /// `Close`: refuse further PUTs to the queue and store the ones it holds (§Put queue),
+    /// then refuse further Puts, let the demoter finish every pending demotion, then seal the
+    /// active pack (adopted Q-STORE-2: delete it instead if it is empty). Descriptors stay
     /// open and `get` keeps working. A second call does nothing.
     pub fn close(&self) -> Result<(), GoErr> {
+        self.shared.queue.stop(true);
         {
             let mut inner = self.shared.write();
             if inner.closed {
@@ -905,9 +965,11 @@ impl Store {
 }
 
 impl Drop for Store {
-    /// Dropping without `close` is a crash as far as the disk is concerned: nothing is sealed.
-    /// The demoter thread is only told to stop (after the work it already has).
+    /// Dropping without `close` is a crash as far as the disk is concerned: nothing is sealed,
+    /// and the PUTs still queued are lost (the ones being stored finish). The demoter thread is
+    /// only told to stop (after the work it already has).
     fn drop(&mut self) {
+        self.shared.queue.stop(false);
         if let Kicker::Thread(tx) = &self.shared.kicker {
             tx.lock().unwrap_or_else(PoisonError::into_inner).take();
         }

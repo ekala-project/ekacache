@@ -22,6 +22,13 @@ same file under another key) costs only its new blocks and a short list of their
 block is compressed with zstd when that makes it shorter. A block is shared only within the
 main tier: a value that needs a block held only in the cold tier writes it again.
 
+`ecd` answers a write as soon as it has received the value, and stores it in the
+background: cutting, compressing and writing do not hold up the compile that sent it. A read
+of a value still waiting to be stored waits for it. At most 64 MiB of waiting values are kept
+in memory; beyond that they wait in unlinked temporary files in the main tier. If `ecd` falls
+more than 1 GiB (or 16 384 values) behind, new writes wait for room before they are answered.
+The `ekacache_store_queue_*` metrics show the backlog ([Monitoring](monitoring.md)).
+
 **Keep the pack directories for `ecd` alone.** Don't put other files in them. Stray files
 whose names look like packs can confuse startup or stop eviction.
 
@@ -52,6 +59,8 @@ is then a miss, and its key is dropped the first time it is looked up; the
   tier are synced too.
 - Individual writes to the active pack are **not** synced. After a power loss, the latest
   entries can be lost, and an older value of a key can come back.
+- Values that `ecd` has answered but not yet stored are lost if `ecd` is killed or crashes.
+  A clean stop (SIGINT or SIGTERM) stores them first.
 - Every record and block carries a checksum. At startup, `ecd` checks each pack that was
   still being written, skips records whose write was cut off (`pack N: skipped M torn
   records`), truncates a partial last record (`pack N: truncating torn tail …`) and seals it.
@@ -68,8 +77,9 @@ miss.
 
 ## Disk full
 
-- A write that fails is rolled back and logged as `put <key>: <error>`. `ec` prints
-  `ec: cache put <key> failed`, and the build carries on uncached.
+- A write that fails is rolled back and logged as `put <key>: <error>`. `ec` was answered
+  before the write, so it reports nothing and the build carries on; the value is just not
+  cached. `ekacache_store_queue_failed_total` counts these failures.
 - A full disk while `ecd` is starting can make it fail to start, or stop eviction. Free
   some space or lower `EKACACHED_SIZE`. An over-budget store is trimmed at startup.
 
