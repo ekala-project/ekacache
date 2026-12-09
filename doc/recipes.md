@@ -36,8 +36,10 @@ the doc heading it comes from. `scripts/check-vectors.sh` checks the coverage.
 2. Implement it in `config.rs`, `net/` or `metrics.rs`, and test it in
    `crates/ekacached/tests/remote.rs` (config messages in the `config.rs` unit tests).
 3. If it is something an operator sets, update the book (`setup/central-cache.md`,
-   `monitoring.md`), and the NixOS module if it needs a new option, a writable directory or a
-   port; run `nix-build -A tests.nixos` after touching the module.
+   `monitoring.md`). A new config field gets a typed option in `nixos/module.nix` (the
+   `settingsType` submodules, `null` by default so ecd keeps its default) and a row in the
+   `settings` table of `book/src/setup/nixos.md`; add a writable directory or a firewall port
+   there too if it needs one. Run `nix-build -A tests.nixos` after touching the module.
 4. A reloadable setting must be handled in `daemon.rs` `reload()` and listed in ecd-remote.md
    §Reload; anything else belongs in the "need a restart" check, and in the module's
    `restartSettings`.

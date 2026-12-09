@@ -54,6 +54,8 @@ let
       imports = [ ./module.nix ];
       services.ekacache = {
         enable = true;
+        # an integer budget is GiB (the module writes EKACACHED_SIZE=2)
+        size = 2;
         settings = {
           upstream = {
             servers = [ "${nodes.central.networking.primaryIPAddress}:7643" ];

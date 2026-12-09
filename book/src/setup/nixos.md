@@ -119,13 +119,44 @@ All under `services.ekacache`:
 | `local.enable` | `true` | serve the Unix socket and map it into the sandbox; `false` needs `settings.listen` |
 | `socket` | `/nix/var/nix/ekacache/socket` | the socket path on the host; builds always see the default path |
 | `cacheDir` | `/var/cache/ekacache` | `XDG_CACHE_HOME` |
-| `size` | `null` (ecd's default) | `EKACACHED_SIZE` |
+| `size` | `null` (50 GiB) | `EKACACHED_SIZE`; a string like `"100G"` or an integer number of GiB |
 | `coldDir` | `null` | `EKACACHED_COLD` |
-| `coldSize` | `null` | `EKACACHED_COLD_SIZE` |
-| `slots` | `null` (ecd's default) | `EKACACHED_SLOTS` |
+| `coldSize` | `null` (unbounded) | `EKACACHED_COLD_SIZE`, as `size` |
+| `slots` | `null` (the CPU count) | `EKACACHED_SLOTS` |
+| `storeDir` | `builtins.storeDir` | `NIX_STORE_DIR`, the tree `IDS` answers for |
 | `settings` | `{}` | the `EKACACHED_CONFIG` file; empty means none |
 | `openFirewall` | `false` | open the TCP ports of `settings.listen` |
 | `openAdminFirewall` | `false` | open the TCP port of `settings.admin_listen` |
 
-The local options (`socket`, `cacheDir`, `size`, `coldDir`, `coldSize`, `slots`) have no
-effect with `local.enable = false`.
+The local options (`socket`, `cacheDir`, `size`, `coldDir`, `coldSize`, `slots`, `storeDir`)
+have no effect with `local.enable = false`.
+
+### `settings`
+
+`settings` follows NixOS [RFC 42](https://github.com/NixOS/rfcs/blob/master/rfcs/0042-config-option.md):
+it is the config file itself, and every field of
+[the config file](central-cache.md) has a typed option, so a typo in a hash, a namespace, an
+address or a budget fails the NixOS build instead of `ecd`'s start. Each section is a list
+or set of these, named as in the file:
+
+| Section | Options |
+|---|---|
+| `listen` (list) | `address`, `tls.cert`, `tls.key`, `tls.client_ca` |
+| `store` | `dir`, `size`, `shards`, `cold_dir`, `cold_size` |
+| `identities` (list) | `name`, `token_sha256`, `cert_dns`, `cert_sha256`, `read`, `write`, `max_connections`, `admin`, `requests_per_second`, `bytes_per_second` |
+| `limits` | `max_connections`, `handshake_timeout_ms`, `idle_timeout_ms`, `io_timeout_ms`, `max_put_memory`, `throttle_max_ms`, `drain_timeout_ms` |
+| `upstream` | `servers`, `tls.ca`, `tls.cert`, `tls.key`, `tls.server_name`, `token_file`, `upload`, `queue_entries`, `connections`, `deadline_ms`, `breaker_failures` |
+| top level | `admin_listen` |
+
+An option left at `null` is not written, so `ecd` uses its own default. Budgets (`size`,
+`cold_size`, `max_put_memory`, `bytes_per_second`) take `"<n>[M|G|T]"` or an integer number
+of GiB. A field with no option is written as given, but `ecd` rejects fields it does not know.
+
+Private files (`tls.key`, `token_file`) must be strings, so a Nix path cannot copy a key
+into the store by accident. Certificates may be Nix paths. The module also checks the rules
+that span fields: `upstream.servers` has 1 to 16 entries, `upstream.tls.cert` and `.key` go
+together, every identity has a credential and identity names are unique.
+
+The module warns if `nix.settings.build-users-group` is not `nixbld`: `ecd` serves only build
+users whose primary group is `nixbld` (see
+[peer authentication](security.md)), so builds would get no cache.
