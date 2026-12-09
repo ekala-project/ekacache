@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{InProc, PATIENCE, eventually};
+use common::{InProc, PATIENCE, eventually, eventually_within};
 use ekacached::central::CentralStore;
 use ekacached::config::{Config, UpstreamCfg};
 use ekacached::log::{LogCapture, Logger};
@@ -145,8 +145,18 @@ impl Drop for Central {
     }
 }
 
-/// An upstream config: `extra` is JSON fields after `servers`, `tls` and `token_file`.
+/// An upstream config: `extra` is JSON fields after `servers`, `tls` and `token_file`. Unless
+/// it sets one, the deadline is `PATIENCE`, not the default 2 s: tests that are not about
+/// deadlines should not fail an upload because a loaded runner was slow.
 fn upstream_cfg(files: &Files, addr: SocketAddr, token: &str, extra: &str) -> UpstreamCfg {
+    let patience = format!(r#""deadline_ms": {}"#, PATIENCE.as_millis());
+    let extra = if extra.contains("deadline_ms") {
+        extra.to_owned()
+    } else if extra.is_empty() {
+        patience
+    } else {
+        format!("{patience}, {extra}")
+    };
     let json = format!(
         r#"{{"upstream": {{"servers": ["{addr}"], "tls": {{"ca": "{}"}},
              "token_file": "{}"{}{extra}}}}}"#,
@@ -239,8 +249,9 @@ fn a_put_on_one_host_is_a_hit_on_another() {
     let mut ca = a.connect();
     ca.put(b"o/k", b"value-from-a");
     ca.put(b"o/big", &vec![9u8; 5 << 20]);
+    // framing 5 MiB here and storing it there (an fsync) can take seconds each on a busy runner
     assert!(
-        eventually(|| field(&ca.stats(), "up_puts") == 2),
+        eventually_within(3 * PATIENCE, || field(&ca.stats(), "up_puts") == 2),
         "{}",
         ca.stats()
     );

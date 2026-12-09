@@ -1256,15 +1256,15 @@ fn reload_swaps_tls_files_and_limits() {
 fn a_large_get_to_a_slow_reader_is_flushed_to_the_end() {
     let srv = Central::start(IDENTITIES);
     let mut ci = srv.session(CI);
+    // the bug was a wait forever; a slow runner can take seconds over 24 MiB of TLS
+    ci.s.sock
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     let value = noise(24 << 20, 3);
     assert_eq!(ci.put("o/big", &value), "OK\n");
     for _ in 0..3 {
         ci.send(b"GET o/big\n");
         std::thread::sleep(Duration::from_millis(300));
-        ci.s.sock
-            // the bug was a wait forever; a slow runner can take seconds over 24 MiB of TLS
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
         assert!(ci.reply_value().unwrap() == value);
     }
 }

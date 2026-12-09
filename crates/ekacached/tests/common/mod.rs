@@ -269,8 +269,13 @@ pub fn escape(b: &[u8]) -> String {
 }
 
 /// Poll `f` until it is true or `PATIENCE` runs out.
-pub fn eventually(mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + PATIENCE;
+pub fn eventually(f: impl FnMut() -> bool) -> bool {
+    eventually_within(PATIENCE, f)
+}
+
+/// Poll `f` until it is true or `patience` runs out.
+pub fn eventually_within(patience: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + patience;
     while Instant::now() < deadline {
         if f() {
             return true;
