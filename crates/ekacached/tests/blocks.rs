@@ -668,3 +668,97 @@ fn blocks_in_a_slower_tier_are_copied_again() {
     assert_eq!(read(&s, b"o/b").unwrap(), v);
     check_accounting(&s);
 }
+
+/// The framed bytes of `key` as a version-0/1 GET or the network would send them.
+fn framed(s: &Store, key: &[u8]) -> std::io::Result<Vec<u8>> {
+    let v = s.get(key).unwrap();
+    let f = ekacached::framing::frame_value(v, || s.create_spool())?;
+    let mut out = vec![0u8; usize::try_from(f.len()).unwrap()];
+    let mut at = 0;
+    while at < out.len() {
+        let n = f.read_at(&mut out[at..], at as u64).unwrap();
+        assert!(n > 0);
+        at += n;
+    }
+    Ok(out)
+}
+
+/// The zstd frames after a framed value's 4-byte header.
+fn frames(wire: &[u8]) -> usize {
+    let mut rest = &wire[4..];
+    let mut n = 0;
+    while !rest.is_empty() {
+        let len = zstd::zstd_safe::find_frame_compressed_size(rest).unwrap();
+        assert!(matches!(
+            zstd::zstd_safe::get_frame_content_size(&rest[..len]),
+            Ok(Some(_))
+        ));
+        rest = &rest[len..];
+        n += 1;
+    }
+    n
+}
+
+// ecd-protocol.md §GET, ecd-remote.md §Bodies: a recipe is framed as its stored blocks, a
+// compressed block as its own frame and a raw one in a raw-block frame
+#[test]
+fn a_recipe_is_framed_as_its_stored_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _cap) = open(dir.path(), 64 << 20);
+    let mut v = text(30_000);
+    v.extend(noise(21, 30_000));
+    v.extend(text(10_000));
+    let mut big = noise(22, SPOOL_MIN as usize / 2);
+    big.extend(text(SPOOL_MIN as usize));
+    put(&s, b"o/mixed", &v);
+    put(&s, b"o/big", &big);
+    let snap = s.snapshot();
+    assert!(snap.blocks.values().any(|b| b.flags == 0));
+    assert!(snap.blocks.values().any(|b| b.flags == 1));
+    for (key, want) in [(&b"o/mixed"[..], &v), (b"o/big", &big)] {
+        let wire = framed(&s, key).unwrap();
+        assert_eq!(wire[..4], (want.len() as u32).to_le_bytes());
+        assert!(frames(&wire) > 2, "{}", frames(&wire));
+        assert_eq!(ekacache_core::frame::decode(&wire).as_ref(), Some(want));
+    }
+    assert_eq!(s.crc_errors(), 0);
+}
+
+// ecd-store.md §Integrity: framing still decodes every compressed block, so a block whose CRC
+// holds but whose frame does not decode fails the value before anything is sent
+#[test]
+fn framing_checks_each_block_decodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = text(40_000);
+    let (hash, off) = {
+        let (s, _cap) = open(dir.path(), 64 << 20);
+        put(&s, b"o/t", &v);
+        let snap = s.snapshot();
+        let (h, b) = snap.blocks.iter().min_by_key(|(_, b)| b.off).unwrap();
+        assert_eq!(b.flags, 1);
+        let r = (*h, b.off as usize);
+        s.close().unwrap();
+        r
+    };
+    let path = p(dir.path(), "000001.pack");
+    let mut b = std::fs::read(&path).unwrap();
+    let s_len = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap()) as usize;
+    // break the zstd magic, then make the record's CRC match again
+    b[off + 49] ^= 0xff;
+    let crc = crc32c(&b[off + 8..off + 49 + s_len]);
+    b[off + 4..off + 8].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &b).unwrap();
+    let (s, cap) = open(dir.path(), 64 << 20);
+    let e = framed(&s, b"o/t").unwrap_err();
+    assert!(is_crc_error(&e), "{e}");
+    let hex: String = hash.iter().fold(String::new(), |mut h, x| {
+        let _ = write!(h, "{x:02x}");
+        h
+    });
+    assert_eq!(
+        cap.strings(),
+        [format!("crc o/t: block {hex} mismatch in pack 000001")]
+    );
+    assert_eq!(s.crc_errors(), 1);
+    assert!(!s.snapshot().blocks.contains_key(&hash));
+}

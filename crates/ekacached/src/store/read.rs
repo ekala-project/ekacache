@@ -8,6 +8,10 @@
 //! context per thread, straight into the caller's buffer when it has room
 //! (`implementation/16-performance.md` A1). The bytes delivered, the errors, and the reads they
 //! come on are those of reading one block at a time.
+//!
+//! [`ValueReader::next_frame`] hands a recipe's blocks out as zstd frames instead, for a framed
+//! value (`ecd-protocol.md` §GET, `ecd-remote.md` §Bodies): the stored frame of a compressed
+//! block, a raw-block frame ([`zpool::push_raw_frame`]) around a block stored raw.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -24,7 +28,7 @@ use super::record::{
     parse_block_header, parse_record_header,
 };
 use super::write::rec_offset;
-use super::{INLINE_MAX, MAX_VALUE, Shared};
+use super::{INLINE_MAX, MAX_VALUE, Shared, zpool};
 use crate::crc32c::Crc;
 
 /// The error a [`ValueReader`] returns when the record is bad.
@@ -226,6 +230,31 @@ impl Recipe {
         Ok(k)
     }
 
+    /// Block `next` appended to `out` as one zstd frame, checked as [`Recipe::deliver`] checks
+    /// it; its raw length.
+    fn frame(&mut self, out: &mut Vec<u8>) -> Result<u32, Stop> {
+        let i = self.next;
+        let (h, at) = self.record(i)?;
+        let Some(stored) = self.run.get(at..at + h.s as usize) else {
+            return Err(Stop::Bad(i));
+        };
+        if h.flags & FLAG_ZSTD == 0 {
+            zpool::push_raw_frame(out, stored);
+        } else {
+            // the decode is only the check; its output is discarded
+            self.cur.resize(h.r as usize, 0);
+            let ok = unzstd(stored, &mut self.cur);
+            self.cur.clear();
+            self.at = 0;
+            if !ok {
+                return Err(Stop::Bad(i));
+            }
+            out.extend_from_slice(stored);
+        }
+        self.next += 1;
+        Ok(h.r)
+    }
+
     /// Block `i`'s record, read if `run` does not hold it, and checked (§Integrity): its header
     /// and where its stored bytes start in `run`.
     fn record(&mut self, i: usize) -> Result<(BlockHead, usize), Stop> {
@@ -375,6 +404,41 @@ impl ValueReader {
     /// Bytes not read yet.
     pub fn remaining(&self) -> u64 {
         self.len - self.pos
+    }
+
+    /// Is the value a recipe (B2), so that [`ValueReader::next_frame`] applies?
+    pub fn is_recipe(&self) -> bool {
+        matches!(self.src, Src::Blocks(_))
+    }
+
+    /// For a recipe, before any byte of it was read: check the next block as a read would
+    /// (§Integrity: the record whole, its entry, its CRC, and a compressed block's decode to
+    /// exactly `r` bytes) and append it to `out` as one zstd frame: the stored frame of a
+    /// compressed block, a raw-block frame around a block stored raw (`ecd-protocol.md` §GET,
+    /// `ecd-remote.md` §Bodies: "the stored compressed blocks as frames"). `Ok(false)` once
+    /// every block is appended. A bad block fails as a read does; nothing of it is appended.
+    pub fn next_frame(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
+        if self.bad {
+            return Err(crc_error());
+        }
+        let Src::Blocks(bs) = &mut self.src else {
+            return Err(crc_error());
+        };
+        if bs.at != bs.cur.len() {
+            // part of a block was read: the frames would not start at a block boundary
+            return Err(io::Error::other("next_frame after a partial read"));
+        }
+        if bs.next >= bs.blocks.len() {
+            return Ok(false);
+        }
+        match bs.frame(out) {
+            Ok(r) => {
+                self.pos += u64::from(r);
+                Ok(true)
+            }
+            Err(Stop::Bad(i)) => Err(self.fail(Some(i))),
+            Err(Stop::Io(e)) => Err(e),
+        }
     }
 
     /// The record is bad: report it once.

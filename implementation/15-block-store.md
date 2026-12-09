@@ -251,6 +251,7 @@ class. Its `--blocks` simulation still runs over values from before B2 only.
 3. GET on a version 0 or 1 connection (and every network GET) builds the framed value before
    the header. Sending the stored compressed blocks as concatenated frames avoids
    recompressing, but a raw block still needs a frame of its own; whether the simpler
-   recompress-everything path is fast enough is to be measured.
+   recompress-everything path is fast enough is to be measured. Settled 2026-12-08: a recipe
+   is framed as its stored blocks, a raw block in a raw-block frame (`framing::frame_blocks`).
 4. `examples/load.rs` sends arbitrary bodies to a central server; with §Bodies it must send
    framed values.
