@@ -189,6 +189,12 @@ blocks, one zstd frame each (a raw-block frame around a block stored raw), which
 already allows. Nothing is recompressed. Since the write-time check (`ecd-store.md` §Put,
 adopted 2026-12-08), a compressed block is decoded once when it is written, so framing checks
 only each block's entry and CRC and decodes nothing; a raw (v2) read still decodes.
+Measured against main (`6ceb571`), with main run again after to check drift:
+`framing/frame_value/1M` 2.04 ms → 71 µs, `4K` 11.1 → 0.84 µs; `store/get/*` unchanged
+(within 1%). The cost moved to PUT: `store/put/4K`, `64K` and `1M` are 16–20% slower at the
+median (about 0.55 ms on `1M`, a level-1 decode and compare of every compressed block), while
+the repeat run of main matched the first within 2%. `framing/decode_body`, which this does not
+touch, moved ±12–15% between runs, so the load was not quiet throughout.
 
 **D7. Small items:**
 - `bufio::memchr` and gocache's `LineReader` scan byte by byte; the `memchr` crate is already
