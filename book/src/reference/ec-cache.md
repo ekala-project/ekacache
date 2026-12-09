@@ -32,7 +32,7 @@ rename, with mode `0666 & ~umask`. `-` is an ordinary file name, not stdin or st
 | success | nothing | 0 |
 | `get`: not in the cache, or the file cannot be written | nothing | 1 |
 | `put`: the file cannot be read | nothing | 1 |
-| `put`: `ecd` refused the value (for example, over 2 GiB or a full disk) | `ec: cache put <key> failed` | 1 |
+| `put`: `ecd` refused the value (for example, over 2 GiB, no room for its temporary file, or shutting down) | `ec: cache put <key> failed` | 1 |
 | no daemon | nothing | 2 |
 | wrong number of arguments | nothing | 1 |
 

@@ -579,6 +579,8 @@ fn short_pack_misses() {
     let srv = InProc::start(1);
     let mut c = srv.connect();
     c.put(b"k", &[b'v'; 100]);
+    // the PUT is stored after its answer (ecd-store.md §Put queue)
+    srv.ctx.store.settle();
     for e in std::fs::read_dir(srv.root().join("packs")).unwrap() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == "pack") {

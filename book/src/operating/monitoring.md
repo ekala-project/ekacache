@@ -72,7 +72,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | Family | What |
 |---|---|
 | `ekacache_build_info`, `ekacache_start_time_seconds`, `ekacache_draining` | the process |
-| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums, compressed blocks that did not decode back when written (`verify_errors`); blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`) |
+| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums, compressed blocks that did not decode back when written (`verify_errors`); blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`); writes answered but not yet stored, their bytes and the part of them in memory (`queue_puts`, `queue_bytes`, `queue_memory_bytes`), and writes that failed after they were answered (`queue_failed_total`) |
 | `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
@@ -88,6 +88,10 @@ rate(ekacache_net_hits_total[5m]) / on(identity) rate(ekacache_net_requests_tota
 rate(ekacache_net_throttled_seconds_total[5m]) > 0
 # a disk going bad
 increase(ekacache_store_crc_errors_total[1h]) > 0
+# ecd falling behind on writes (it slows clients down past 1 GiB)
+ekacache_store_queue_bytes{role="local"} > 256 * 1024 * 1024
+# writes lost after they were answered, usually a full disk
+increase(ekacache_store_queue_failed_total[1h]) > 0
 ```
 
 ## Per-compile log
@@ -153,7 +157,11 @@ ec: cache put <key> failed
 ```
 
 on stderr. The compile still succeeds, but nothing is stored. Look in `ecd`'s log for the
-reason, usually a full disk.
+reason.
+
+`ecd` answers a store request before it writes the value, so a write that fails after that,
+usually because the disk is full, is not reported by `ec`. It appears only in `ecd`'s log, as
+`put <key>: <error>`, and in `ekacache_store_queue_failed_total`.
 
 ## The daemon log
 

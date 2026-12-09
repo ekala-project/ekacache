@@ -19,7 +19,7 @@ use ekacached::log::{LogCapture, Logger};
 use ekacached::peer::Auth;
 use ekacached::server::{self, Ctx};
 use ekacached::slots::Slots;
-use ekacached::store::{Store, StoreConfig, Tier};
+use ekacached::store::{QueueLimits, Store, StoreConfig, Tier};
 use ekacached::upstream::Upstream;
 use tokio::sync::Notify;
 
@@ -297,13 +297,23 @@ impl InProc {
     }
 
     pub fn with_auth(slots: i64, auth: Auth) -> InProc {
-        InProc::build(slots, auth, None)
+        InProc::build(slots, auth, None, QueueLimits::default())
+    }
+
+    /// A server whose store's PUT queue has these limits (`ecd-store.md` §Put queue).
+    pub fn with_queue(queue: QueueLimits) -> InProc {
+        InProc::build(2, Auth::from_system(), None, queue)
     }
 
     /// A server whose local role has an upstream (`ecd-remote.md` §Upstream), made from the
     /// server's logger; its uploader runs on the server's runtime.
     pub fn with_upstream(make: impl FnOnce(Logger) -> Upstream) -> InProc {
-        InProc::build(4, Auth::from_system(), Some(Box::new(make)))
+        InProc::build(
+            4,
+            Auth::from_system(),
+            Some(Box::new(make)),
+            QueueLimits::default(),
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -311,6 +321,7 @@ impl InProc {
         slots: i64,
         auth: Auth,
         up: Option<Box<dyn FnOnce(Logger) -> Upstream + '_>>,
+        queue: QueueLimits,
     ) -> InProc {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().as_os_str().as_encoded_bytes().to_vec();
@@ -320,6 +331,7 @@ impl InProc {
             budget: 1 << 30,
         }]);
         cfg.logger = log.clone();
+        cfg.queue = queue;
         let store = Store::open(cfg).unwrap();
         let idents = Identities::new(&root);
         let mut ctx = Ctx::new(store, idents, Slots::new(slots), auth, log.clone());

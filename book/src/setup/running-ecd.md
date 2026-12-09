@@ -96,9 +96,10 @@ The settings that matter:
 
 - **`Restart=always`.** `ecd` retries accept errors such as running out of file descriptors
   instead of exiting, but restart it whatever the exit status.
-- **A generous stop timeout.** On SIGTERM `ecd` waits for pending demotions to the cold tier,
-  which can take minutes when that tier is on another filesystem. A second SIGTERM is
-  ignored; SIGKILL is safe, and the next start recovers the unsealed pack.
+- **A generous stop timeout.** On SIGTERM `ecd` stores the writes it has already answered,
+  then waits for pending demotions to the cold tier, which can take minutes when that tier is
+  on another filesystem. A second SIGTERM is ignored; SIGKILL is safe, and the next start
+  recovers the unsealed pack, but it loses the answered writes not yet stored.
 - **Don't send SIGHUP** unless `EKACACHED_CONFIG` has `listen` entries, where it
   [reloads the file](central-cache.md#rotating-credentials). Otherwise SIGHUP terminates
   `ecd` without sealing the active pack. Recovery at the next start handles that, but it is
@@ -113,7 +114,8 @@ SIGINT or SIGTERM:
 1. stops accepting connections and removes the socket;
 2. with `EKACACHED_CONFIG` set, [drains](central-cache.md#shutting-down) network connections
    and the upload queue, for up to `drain_timeout_ms`;
-3. waits for pending demotions and evictions;
+3. stores the writes it has answered but not yet stored, then waits for pending demotions
+   and evictions;
 4. seals the active pack, and exits 0.
 
 Open connections are dropped without replies. The builds behind them see a miss and compile

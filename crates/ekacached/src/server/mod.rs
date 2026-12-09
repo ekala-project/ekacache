@@ -15,6 +15,10 @@
 //! 1 a PUT body is decoded before it is stored and a GET hit is framed before its header
 //! (§GET, §PUT; [`crate::framing`]). With an upstream, GET and HAS misses read through and look ahead at
 //! the pipelined requests (`ecd-remote.md` §Local GET, §Local HAS, §Read-ahead). Store calls and IDS hashing run off the async workers ([`blocking`]).
+//!
+//! Adopted 2026-12-08 (§PUT, §STATS, `ecd-store.md` §Put queue): a PUT is answered once its
+//! body is read and queued, and the store's queue workers store it afterwards; STATS first
+//! waits for the PUTs queued before it.
 
 pub mod bufio;
 
@@ -37,7 +41,7 @@ use crate::identity::Identities;
 use crate::log::Logger;
 use crate::peer::Auth;
 use crate::slots::{Acquire, Slots};
-use crate::store::{Body, SPOOL_MIN, Store, ValueReader, is_crc_error, validate_put};
+use crate::store::{Body, QueuedPut, Store, ValueReader, is_crc_error, validate_put};
 use crate::upstream::Upstream;
 use bufio::{GoBufWriter, LineError, LineReader};
 
@@ -371,6 +375,11 @@ impl Conn<'_> {
                 self.wr.write(b"OK\n").await?;
             }
             Request::Stats => {
+                // §STATS (2026-12-08): the PUTs answered before it are stored first
+                if ctx.store.queued() > 0 {
+                    let c = Arc::clone(ctx);
+                    blocking(move || c.store.settle()).await.ok_or(Hangup)?;
+                }
                 let line = ctx.stats_line();
                 self.wr.write(&line).await?;
             }
@@ -505,33 +514,45 @@ impl Conn<'_> {
         .ok_or(Hangup)?
     }
 
-    /// `Store.Put` from the connection: validate, read the body (memory below 4 MiB, else an
-    /// unlinked spool in tier 0), decode it below version 2 (§PUT step 5, `bad value`), then
-    /// append in a blocking call.
+    /// A PUT from the connection (§PUT, adopted 2026-12-08): validate, read the body (into
+    /// memory if the store's queue has room for it, else an unlinked spool in tier 0), decode
+    /// it below version 2 (step 5, `bad value`), then queue it. A full queue is waited on in a
+    /// blocking call; otherwise nothing here blocks.
     async fn put(&mut self, key: &[u8], size: i64) -> Result<(), GoErr> {
         validate_put(key, size)?;
-        let body = self.read_body(size).await?;
-        let (c, k) = (Arc::clone(self.ctx), key.to_vec());
-        let framed = self.ver < 2;
-        blocking(move || {
-            let (size, body) = if framed {
-                framing::decode_body(body, size, || c.store.create_spool())
-                    .map_err(framing::DecodeError::into_goerr)?
-            } else {
-                (size, body)
-            };
-            c.store.put(&k, size, body)
-        })
-        .await
-        .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
+        let claim = self.ctx.store.claim_memory(size);
+        let body = self.read_body(size, claim.is_some()).await?;
+        let c = Arc::clone(self.ctx);
+        if self.ver < 2 {
+            let k = key.to_vec();
+            return blocking(move || {
+                let (size, body) = framing::decode_body(body, size, || c.store.create_spool())
+                    .map_err(framing::DecodeError::into_goerr)?;
+                c.store
+                    .queue_put_wait(QueuedPut::new(&k, size, body, claim))
+            })
+            .await
+            .unwrap_or_else(|| Err(GoErr::msg("put panicked")));
+        }
+        Self::queue(c, QueuedPut::new(key, size, body, claim)).await
     }
 
-    /// The body as Go's `Put` reads it: `io.ReadFull` into memory below `SPOOL_MIN` (`EOF` if
+    /// Queue `p`, waiting in a blocking call only if the queue is full.
+    async fn queue(c: Arc<Ctx>, p: QueuedPut) -> Result<(), GoErr> {
+        let Some(p) = c.store.queue_put(p)? else {
+            return Ok(());
+        };
+        blocking(move || c.store.queue_put_wait(p))
+            .await
+            .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
+    }
+
+    /// The body as Go's `Put` reads it: `io.ReadFull` into memory when `mem` (`EOF` if
     /// nothing came, `unexpected EOF` if part did), else `io.CopyN` into the spool (`EOF` if it
     /// ends early). Bytes already buffered after the request line come first.
-    async fn read_body(&mut self, size: i64) -> Result<Body, GoErr> {
+    async fn read_body(&mut self, size: i64, mem: bool) -> Result<Body, GoErr> {
         let len = usize::try_from(size).unwrap_or(0);
-        if size < SPOOL_MIN {
+        if mem {
             let mut buf = vec![0u8; len];
             let mut done = 0;
             while done < len {
