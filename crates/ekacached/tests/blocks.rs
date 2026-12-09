@@ -724,14 +724,15 @@ fn a_recipe_is_framed_as_its_stored_blocks() {
     assert_eq!(s.crc_errors(), 0);
 }
 
-// ecd-store.md §Integrity: framing still decodes every compressed block, so a block whose CRC
-// holds but whose frame does not decode fails the value before anything is sent
-#[test]
-fn framing_checks_each_block_decodes() {
-    let dir = tempfile::tempdir().unwrap();
+/// Open a store holding `o/t` (compressible), break its first block record with `damage` (given
+/// the pack bytes, the record's offset and its `s`), and reopen it.
+fn with_damaged_block(
+    dir: &Path,
+    damage: impl FnOnce(&mut Vec<u8>, usize, usize),
+) -> (Store, LogCapture, ekacached::store::Hash) {
     let v = text(40_000);
     let (hash, off) = {
-        let (s, _cap) = open(dir.path(), 64 << 20);
+        let (s, _cap) = open(dir, 64 << 20);
         put(&s, b"o/t", &v);
         let snap = s.snapshot();
         let (h, b) = snap.blocks.iter().min_by_key(|(_, b)| b.off).unwrap();
@@ -740,24 +741,59 @@ fn framing_checks_each_block_decodes() {
         s.close().unwrap();
         r
     };
-    let path = p(dir.path(), "000001.pack");
+    let path = p(dir, "000001.pack");
     let mut b = std::fs::read(&path).unwrap();
     let s_len = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap()) as usize;
-    // break the zstd magic, then make the record's CRC match again
-    b[off + 49] ^= 0xff;
-    let crc = crc32c(&b[off + 8..off + 49 + s_len]);
-    b[off + 4..off + 8].copy_from_slice(&crc.to_le_bytes());
+    damage(&mut b, off, s_len);
     std::fs::write(&path, &b).unwrap();
-    let (s, cap) = open(dir.path(), 64 << 20);
-    let e = framed(&s, b"o/t").unwrap_err();
-    assert!(is_crc_error(&e), "{e}");
-    let hex: String = hash.iter().fold(String::new(), |mut h, x| {
-        let _ = write!(h, "{x:02x}");
-        h
+    let (s, cap) = open(dir, 64 << 20);
+    (s, cap, hash)
+}
+
+// ecd-store.md §Integrity (adopted 2026-12-08): framing checks a block record's CRC but does
+// not decode its frame, which was checked when it was written; a raw read still decodes it and
+// finds it bad
+#[test]
+fn framing_does_not_decode_stored_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    // break the zstd magic, then make the record's CRC match again
+    let (s, cap, hash) = with_damaged_block(dir.path(), |b, off, s_len| {
+        b[off + 49] ^= 0xff;
+        let crc = crc32c(&b[off + 8..off + 49 + s_len]);
+        b[off + 4..off + 8].copy_from_slice(&crc.to_le_bytes());
     });
+    let wire = framed(&s, b"o/t").unwrap();
+    assert_eq!(ekacache_core::frame::decode(&wire), None);
+    assert_eq!(s.crc_errors(), 0);
+    assert!(cap.strings().is_empty());
+    let mut out = Vec::new();
+    let e = s.get(b"o/t").unwrap().read_to_end(&mut out).unwrap_err();
+    assert!(is_crc_error(&e), "{e}");
     assert_eq!(
         cap.strings(),
-        [format!("crc o/t: block {hex} mismatch in pack 000001")]
+        [format!(
+            "crc o/t: block {} mismatch in pack 000001",
+            hex(&hash)
+        )]
+    );
+    assert_eq!(s.crc_errors(), 1);
+}
+
+// §Integrity: a block record whose CRC does not hold fails framing before anything is sent
+#[test]
+fn framing_checks_each_block_crc() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, cap, hash) = with_damaged_block(dir.path(), |b, off, s_len| {
+        b[off + 49 + s_len / 2] ^= 1;
+    });
+    let e = framed(&s, b"o/t").unwrap_err();
+    assert!(is_crc_error(&e), "{e}");
+    assert_eq!(
+        cap.strings(),
+        [format!(
+            "crc o/t: block {} mismatch in pack 000001",
+            hex(&hash)
+        )]
     );
     assert_eq!(s.crc_errors(), 1);
     assert!(!s.snapshot().blocks.contains_key(&hash));

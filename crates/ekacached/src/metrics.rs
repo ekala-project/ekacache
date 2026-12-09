@@ -238,7 +238,7 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
         }
     }
     // B2 (ecd-store.md §In-memory state)
-    let blocks: [(&str, &str, &str, Get); 4] = [
+    let blocks: [(&str, &str, &str, Get); 5] = [
         ("ekacache_store_blocks", "gauge", "block entries", |f| {
             f.blocks
         }),
@@ -259,6 +259,12 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
             "counter",
             "GETs and HASes that found a recipe naming a block no longer stored",
             |f| f.dangling,
+        ),
+        (
+            "ekacache_store_verify_errors_total",
+            "counter",
+            "blocks whose zstd frame did not decode back to the block at PUT and were stored raw",
+            |f| f.verify_errors,
         ),
     ];
     for (name, kind, help, get) in blocks {

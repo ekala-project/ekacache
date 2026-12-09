@@ -56,6 +56,9 @@ is then a miss, and its key is dropped the first time it is looked up; the
   still being written, skips records whose write was cut off (`pack N: skipped M torn
   records`), truncates a partial last record (`pack N: truncating torn tail …`) and seals it.
   The complete blocks of a value whose write was cut off are kept for later values.
+- A compressed block is decoded and compared with its bytes once, when it is written; a
+  block that does not decode back is stored uncompressed instead. Reads then rely on the
+  checksum.
 - Every read checks the checksums as the value is sent. A value that fails is dropped from
   the index and logged as `crc <key>: mismatch in pack N`; a block that fails is dropped and
   logged as `crc <key>: block <hash> mismatch in pack N`. Either way the client sees a miss.
