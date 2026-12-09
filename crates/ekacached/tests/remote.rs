@@ -919,9 +919,7 @@ fn rate_limit_throttles_then_answers_busy() {
     let srv = Central::start(
         r#""identities": [
             {"name": "slow", "token_sha256": "{CI}", "read": ["ci"], "write": "ci",
-             "requests_per_second": 4},
-            {"name": "tight", "token_sha256": "{RO}", "read": ["ci"], "write": "ci",
-             "requests_per_second": 2}
+             "requests_per_second": 4}
         ], "limits": {"throttle_max_ms": 400}"#,
     );
     // 4 tokens, then a wait of 250 ms: throttled, not refused
@@ -941,8 +939,15 @@ fn rate_limit_throttles_then_answers_busy() {
     assert!(f.throttled_ns > 100_000_000, "{f:?}");
     assert_eq!(f.rate_busy, 0);
 
-    // 2 tokens, then a wait of 500 ms > 400: busy, the PUT body is skipped, and the
-    // connection stays open
+    // 2 tokens, then a wait of 500 ms > 100: busy, the PUT body is skipped, and the
+    // connection stays open. Its own server, so the refill during the first two requests has
+    // 400 ms to eat into before the wait drops to the limit (slow runners).
+    let srv = Central::start(
+        r#""identities": [
+            {"name": "tight", "token_sha256": "{RO}", "read": ["ci"], "write": "ci",
+             "requests_per_second": 2}
+        ], "limits": {"throttle_max_ms": 100}"#,
+    );
     let mut t = srv.session(RO);
     assert_eq!(t.put("o/a", b"1"), "OK\n");
     t.send(b"HAS o/a\n");
