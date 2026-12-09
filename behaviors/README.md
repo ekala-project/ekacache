@@ -125,6 +125,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | Change | Specified in | Compatibility |
 |---|---|---|
 | The PUTs of a cc or rustc store are pipelined in one `PutMany`, same order, every reply checked (ADOPTED Q-CLIENT-2 unchanged) | ec-cc-mode.md §Pipelined PUTs, ec-rustc-mode.md §Compile and store | ecd unchanged; one round trip per store instead of one per PUT; keys and stored values unchanged |
+| A compressed block is checked when it is written: `putBlocks` decodes each new frame and compares it with the block, storing the block raw if it does not match (logged, `verify_errors`), and the record is built from bytes with the checked CRC. Framed GETs send stored frames without decoding them; raw GETs still decode and check the length | ecd-store.md §Put, §In-memory state, §Integrity; ecd-remote.md §Metrics | pack format unchanged. Blocks written before it were not checked at PUT: a framed GET sends them unchecked, and a receiver that cannot decode one treats it as a miss (`bad value`, ec-cache-client.md §GET) |
 
 ## Proposed changes awaiting sign-off
 

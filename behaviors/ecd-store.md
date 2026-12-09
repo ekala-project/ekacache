@@ -220,6 +220,8 @@ is in the recipe. `blocks` holds one copy of each block hash.
 - `dangling` counts GETs and HASes that found a recipe whose block is not in `blocks` (§Get).
 - `crc_errors` counts GETs that found a bad record since the store opened (§Integrity); only the
   central STATS line prints it ([ecd-remote.md §STATS](ecd-remote.md#stats)).
+- `verify_errors` counts blocks whose zstd frame did not decode back to the block at PUT and
+  were stored raw (§Put step 2; adopted 2026-12-08).
 
 ## Writing
 
@@ -271,7 +273,12 @@ fresh = the distinct hashes of hs, in order of first appearance, that are not in
         or whose block is in a pack with tier > 0
 # 2. without the lock
 for h in fresh: z = ZSTD_compress(block of h, level 1)
-                store z with flag 1 if len(z) < len(block), else the block with flag 0
+                if len(z) >= len(block): store the block with flag 0
+                elif ZSTD_decompress(z) is exactly the block's bytes:          # (2026-12-08)
+                    store z with flag 1; zcrc[h] = crc32c(z)
+                else:                                  # z does not decode back to the block
+                    store the block with flag 0; verify_errors += 1
+                    log "put <key>: block <hash as 64 lowercase hex digits> does not decode, stored raw"
                 # kept in memory for an in-memory body; for a spooled body, appended to a
                 # second unlinked put-*.tmp spool in tier 0, so RAM per PUT stays below 4 MiB
 # 3. reserve, under mu (exclusive)
@@ -291,6 +298,8 @@ pwrite(active.file, span head("EKS1", crc32c(L), L), at)
 # 4. write, without the lock
 at at+16, pwrite each fresh block record, then the recipe record ("EKC1", time), each with its
 crc32c                    # a block stored raw is re-read from the body (or its spool)
+                          # a compressed block whose bytes no longer have crc32c zcrc[h] fails
+                          # this step: "block <hash as 64 lowercase hex digits> changed after its check"
 
 # 5. publish, under mu (exclusive)
 publish(range, failed = step 4 failed, dead magic "EKSD")               # failure -> return it
@@ -332,6 +341,14 @@ indexKey(key, l):                                      # under mu (exclusive)
 ```
 
 In `putBlocks` step 4, `<m>` in the error counts the value's bytes whose blocks were written.
+
+(Adopted 2026-12-08.) **A compressed block is checked once, when it is written.** Step 2 decodes
+each frame it is about to store and compares it with the block byte for byte, then takes the
+CRC32C of the frame; step 4 builds the record from bytes that still have that CRC, and the
+record's CRC covers them from then on. So the bytes a block record holds are a frame that
+decodes to its block, and a read needs only the record's CRC to know it still holds them
+(§Integrity). A frame that does not decode back is not an error: the block is stored raw, as an
+incompressible one is. A block a PUT reuses is not checked again.
 
 `sealIfDone(p)`: if `p` is not the active pack, has `outstanding == 0` and is not sealed, seal
 it (§Seal); a seal error is logged as `pack %06d: <err>` and the pack stays unsealed. A pack
@@ -466,8 +483,12 @@ record as the value is read:
   `inlineMax < T ≤ 2<<30`. A recipe whose blocks' `r` do not sum to `T` fails the same way.
 - **Block record.** The reader reads each block record whole (at most `49 + blockMax` bytes)
   before it delivers any of its bytes, and checks the magic `EKB1`, that `s`, `r`, flags and
-  the hash equal the block entry and the recipe, and the CRC. A compressed block must decode to
-  exactly `r` bytes. The BLAKE3 hash is not recomputed.
+  the hash equal the block entry and the recipe, and the CRC. The BLAKE3 hash is not recomputed.
+  (Adopted 2026-12-08.) A reader that delivers raw bytes decodes a compressed block, and it must
+  decode to exactly `r` bytes. A reader that frames the value (ecd-protocol.md §GET on versions
+  0 and 1, ecd-remote.md §Bodies) sends the stored frame without decoding it: the frame was
+  decoded and compared with its block when it was written (§Put step 2), and the CRC shows it is
+  unchanged.
 - A read that finds the file shorter than the record fails the same way.
 
 A value or recipe failure drops the index entry if it still points at that record (its pack's

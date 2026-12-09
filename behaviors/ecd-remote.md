@@ -852,6 +852,7 @@ Each running store, with `role` `local` or `central` (a central value sums its s
 | `ekacache_store_block_bytes` | gauge | `role` | (B2) their stored bytes (`s`, compressed or not) |
 | `ekacache_store_block_raw_bytes` | gauge | `role` | (B2) their raw bytes (`r`) |
 | `ekacache_store_dangling_total` | counter | `role` | (B2) GETs and HASes that found a recipe naming a block no longer stored |
+| `ekacache_store_verify_errors_total` | counter | `role` | (2026-12-08) blocks whose zstd frame did not decode back to the block at PUT and were stored raw (ecd-store.md §Put) |
 
 A key's **prefix** is its bytes before the first `/`: the namespace in a central store, the
 entry kind (`o`, `r`, `m`, …) in a local one. A prefix that is not 1 to 64 bytes of
