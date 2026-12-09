@@ -23,6 +23,10 @@ format, §In-memory state, §Put, §Seal, §Get, §Integrity, §Recency, §load,
 §Durability; the earlier text is at commit `5f4737e`. Packs of the 2026-12-01 format are
 removed at load (§Old packs).
 
+**PUT queue (adopted 2026-12-08):** the local daemon answers a PUT once its value is queued, and
+worker threads store it afterwards (§Put queue). A lookup of a queued key waits for it. This
+changes §Close and §Durability, and [ecd-protocol.md](ecd-protocol.md) §PUT and §STATS.
+
 Sources: `jigd/store.go` (`OpenStore`, `load`, `seal`, `rotate`, `Get`, `Put`, `kick`,
 `demoter`, `victim`, `moveDown`, `moveFile`, `Stats`, `Close`), `jigd/main.go:main` (tier
 construction), `jigd/store_test.go` (all tests). Formal models: [`spec/store.qnt`](../spec/store.qnt) (value records, budgets, demotion,
@@ -383,9 +387,67 @@ sealed, as an empty active pack is at Close (adopted Q-STORE-2).
   once (adopted Q-STORE-5).
 - The body is read before the lock is taken, and written without it. A slow uploader or a
   slow disk does not block other writers or readers, and the RAM held per PUT stays below
-  4 MiB (plus the hashes of a spooled value: 32 bytes per block).
+  4 MiB (plus the hashes of a spooled value: 32 bytes per block). The bodies the PUT queue
+  holds in memory are capped as a whole (§Put queue).
 - `Store::reserve` and `Store::publish` expose the reserve and publish steps (with
   `Reservation::write` as the write step) for the model replay; `Put` runs them in a row.
+
+### Put queue
+
+(Adopted 2026-12-08.) The local daemon does not store a PUT before it answers it
+([ecd-protocol.md §PUT](ecd-protocol.md#put)). It queues the value, answers `OK`, and **worker
+threads** store it with `Put` afterwards. The central store does not use the queue: a network
+PUT is stored before it is answered ([ecd-remote.md](ecd-remote.md)).
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `queueMem` | 64 MiB | bodies held in memory, in total |
+| `queueBytes` | 1 GiB | bodies queued or being stored, in total |
+| `queuePuts` | 16 384 | PUTs queued or being stored |
+| `queueWorkers` | 8 | worker threads at most; fewer if the machine has fewer CPUs |
+
+```
+claim(size):                          # before the body is read
+    if size >= spoolMin: spool
+    if size > 0 and mem + size > queueMem: spool
+    mem += size; read the body into memory
+push(key, size, body):                # after it is read (and decoded, at version 0 or 1)
+    if closed: return error "store closed"
+    room = puts == 0 or (puts < queuePuts and bytes + size <= queueBytes)
+    if a PUT is waiting, or not room:
+        wait behind the PUTs already waiting until this one is first and room holds
+        (if closed meanwhile: return error "store closed")
+    append (key, size, body) to the queue; pending[key] += 1; puts += 1; bytes += size
+worker:
+    take the oldest queued PUT whose key no other worker is storing
+    Put(key, size, body)              # §Put, with no writer
+    if it failed: log "put <key>: <err>"; failed += 1
+    pending[key] -= 1; puts -= 1; bytes -= size; mem -= the body's bytes in memory
+```
+
+- **A queued PUT is pending until its `Put` returns.** `Get` (and so HAS) of a key with a
+  pending PUT waits until no PUT of that key is pending, then reads the index. A key with
+  nothing pending does not wait. Read-ahead's check (`contains`,
+  [ecd-remote.md §Read-ahead](ecd-remote.md#read-ahead)) does not wait: a pending key counts as
+  present. `settle` waits until every PUT queued before it has returned; STATS calls it.
+- **One key's PUTs are stored in the order they were queued.** A worker never takes a PUT while
+  another worker is storing the same key, and takes the oldest one first. PUTs of different
+  keys are stored in any order, up to `queueWorkers` at once.
+- **Memory is bounded.** A body is read into memory only if the bodies in memory stay within
+  `queueMem` (an empty body always fits). Otherwise it is spooled to an unlinked `put-*.tmp`,
+  as a body of `spoolMin` or more always is. The room is held until the PUT's `Put` returns. A
+  body decoded from a framed one (versions 0 and 1) holds the room its decoded value takes.
+- **The queue is bounded.** A PUT that would take the queue past `queuePuts` PUTs or
+  `queueBytes` bytes waits for room before it is answered, so a client that sends faster than
+  the workers store is slowed to their pace. An empty queue takes any PUT, however large.
+  PUTs that wait are taken in the order they began to wait, and none is taken without waiting
+  while one waits, so a large PUT is not passed for ever by smaller ones.
+- **A failure after the answer is logged.** The log line has the form a failed PUT always had,
+  `put <key>: <err>`, and `ekacache_store_queue_failed_total` counts it
+  ([ecd-remote.md §Metrics](ecd-remote.md#metrics)). The key keeps the value it had before.
+- **The work is outside the slots.** A build's slot is released after its PUTs are answered
+  (ec-cc-mode.md Q-CC-2), so storing them can overlap the next compile. The workers bound it.
+- The workers start with the first queued PUT, and `Close` ends them (§Close).
 
 ### Seal
 
@@ -779,7 +841,9 @@ the slower copy.
 
 ### Close
 
-`Close()` (`store.go:482-491`): set `closed` under the lock, close the `demote` channel, and
+`Close()` (`store.go:482-491`): (adopted 2026-12-08) refuse further PUTs to the queue with
+`store closed`, store every PUT the queue holds and end its workers (§Put queue). Then set
+`closed` under the lock, close the `demote` channel, and
 **wait until the demoter has finished every pending demotion and eviction** (its inner loop
 runs until no victim is left). Then wait until no reservation is outstanding (PUTs that
 reserved before Close still publish), take the lock and seal the active pack (adopted
@@ -794,6 +858,9 @@ This section describes the Go daemon. The Rust port adds fsync on seal and demot
 
 - **No fsync**, of data or of directories. A crash of the daemon alone loses nothing that
   `write(2)` accepted. A power loss can lose any suffix of recent writes and renames.
+- (Adopted 2026-12-08.) **A crash loses the PUT queue.** A PUT that was answered but not yet
+  stored (§Put queue) is lost if the daemon dies before storing it; its spooled body is an
+  unlinked file and goes with it. `Close` stores the queue, so a clean shutdown loses nothing.
 - **Checksums** (adopted Q-STORE-6). A scan indexes a record only if its CRC matches, and a
   GET checks the CRC of what it sends (§Integrity). Hint entries are not checked against the
   pack at load; the first GET of each entry is.
