@@ -117,8 +117,11 @@ While a connection is blocked in `SLOT`, the daemon reads nothing more from it (
 
 There is no ordering between connections. The only cross-connection guarantee is the store's:
 once a `PUT` has been answered `OK`, every `GET` or `HAS` that starts later, on any connection,
-sees the value, until eviction removes it ([ecd-store.md](ecd-store.md)). The index is
-updated under the store lock before `OK` is written (`store.go:317-321`).
+sees the value, until eviction removes it ([ecd-store.md](ecd-store.md)). The Go daemon
+updated the index under the store lock before writing `OK` (`store.go:317-321`). (Adopted
+2026-12-08.) ecd writes `OK` once the value is queued, and stores it afterwards
+([ecd-store.md §Put queue](ecd-store.md#put-queue)); a `GET` or `HAS` of a key whose `PUT` is
+still queued waits until it is stored, so the guarantee holds unless storing it fails (§PUT).
 
 ## Number parsing
 
@@ -251,16 +254,28 @@ Processing order (`main.go:125-130`, `main.go:61-70`, `store.go:263-328`):
    bytes, a raw length over `2<<30`, or frames that do not decode to exactly the raw length are
    the error `bad value`). The decoded value is what is stored, and `size` below is its length.
    On version 2 the body is stored as it is.
-6. Append the value under the store lock ([ecd-store.md §Put](ecd-store.md#put)).
-7. On success, write `OK\n`.
+6. (Adopted 2026-12-08.) Queue the value for the store
+   ([ecd-store.md §Put queue](ecd-store.md#put-queue)). If the queue is full, wait until it has
+   room. The Go daemon appended the value here, under the store lock
+   ([ecd-store.md §Put](ecd-store.md#put)).
+7. On success, write `OK\n`. The store appends the value afterwards.
+
+(Adopted 2026-12-08.) In step 4 the body goes to memory only if it is under 4 MiB **and** the
+queue has room for it in memory (ecd-store.md §Put queue); otherwise it goes to the temporary
+file.
 
 Any error in steps 3 to 6 is logged as `put <key>: <error>` (`main.go:65`, format
 `"put %s: %v"`), and then the daemon hangs up without replying. The body is left unread or
 partly read, because the position in the stream is no longer known. The errors include:
 `bad put`, `bad value` (B2), a short body (the peer closed early: `unexpected EOF`), a temp-file failure,
-`store closed` (shutdown in progress), and a write failure. A failed write truncates the
-active pack back to its previous size (`store.go:309-316`), so a failed PUT stores nothing
-(`TestPutSpooled`).
+and `store closed` (shutdown in progress, including while waiting for room).
+
+(Adopted 2026-12-08.) An error while appending the queued value, such as a write failure, comes
+after `OK` has been written. It is logged in the same form, `put <key>: <error>`, and counted
+(`ekacache_store_queue_failed_total`, [ecd-remote.md §Metrics](ecd-remote.md#metrics)); the
+connection is not affected, and the key stays as it was before the PUT. A failed write
+truncates the active pack back to its previous size (`store.go:309-316`), so a failed PUT
+stores nothing (`TestPutSpooled`).
 
 `<key>` is stored as raw bytes. It may hold any byte that is not a separator, including NUL,
 `/` and invalid UTF-8.
@@ -346,6 +361,11 @@ signed decimal, single spaces separate the fields, and there are no trailing spa
 The counters are process-local, start at 0, and are never reset. The line is not an atomic
 snapshot: the counters, the slot stats and the store stats are each read separately.
 
+(Adopted 2026-12-08.) Before it reads anything, STATS waits until every PUT queued before it
+was received has been stored or has failed (ecd-store.md §Put queue). So `keys`, `packs`,
+`bytes` and `live` include every PUT answered before the STATS, as they did when a PUT was
+stored before its `OK`.
+
 ## Every hang-up
 
 | # | Trigger | Bytes already sent for this request | Logged |
@@ -355,7 +375,7 @@ snapshot: the counters, the slot stats and the store stats are each read separat
 | H3 | EOF or a read error while reading a request line | none | no |
 | H4 | wrong field count or unknown verb (including an empty line) | none | no |
 | H5 | `PUT` `<len>` does not parse as int64 | none | no |
-| H6 | `Store.Put` fails: bad key or size, short body, spool error, store closed, write error | none | `put <key>: <err>` |
+| H6 | `Store.Put` fails: bad key or size, short body, spool error, store closed, write error (adopted 2026-12-08: a write error comes after `OK` and does not hang up, §PUT) | none | `put <key>: <err>` |
 | H7 | `IDS` `<n>` does not parse, or is outside 0..1048576 | none | no |
 | H8 | `IDS` path line fails (EOF, too long, read error) | earlier answers, in 4 096-byte chunks | no |
 | H9 | `GET` body copy fails or comes up short, or the record fails its CRC after the header | header and part of the body | no (a CRC failure logs `crc <key>: …`) |

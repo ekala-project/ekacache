@@ -183,7 +183,9 @@ accept iff any of:
   as `EMFILE` and `ENFILE`, end the loop.
 - `store.Close()`: refuse further Puts, wait for the demoter to finish all pending work, and
   seal the active pack ([ecd-store.md §Close](ecd-store.md#close)). An error is fatal
-  (exit 1).
+  (exit 1). (Adopted 2026-12-08.) It first stores every PUT that was answered but is still
+  queued ([ecd-store.md §Put queue](ecd-store.md#put-queue)); a PUT that arrives meanwhile is
+  refused with `store closed`.
 - With `EKACACHED_CONFIG` set, a drain runs between closing the listeners and closing the
   store ([ecd-remote.md §Drain](ecd-remote.md#drain), adopted 2026-12-02).
 - `main` returns, and the process exits 0. Connections still open are cut off without a

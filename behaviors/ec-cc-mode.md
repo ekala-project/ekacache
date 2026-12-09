@@ -620,6 +620,8 @@ them). A waiting compiler starts while the previous one is still uploading.
 the connection has died), in cc mode and in rustc mode alike (`ec-rustc-mode.md` §Compile and
 store). The slot then also covers hashing and upload, so `EKACACHED_SLOTS` bounds all heavy work.
 ecd needs no change. The cost is slightly lower compiler concurrency while uploads run.
+(Since 2026-12-08 ecd answers a PUT before storing it, [ecd-store.md §Put queue](ecd-store.md#put-queue):
+the slot covers the upload but not the daemon's storing, which its queue workers bound.)
 
 ### Q-CC-3: GCC compiles have no absent-path tracking
 
