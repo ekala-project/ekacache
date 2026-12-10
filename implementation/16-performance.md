@@ -1,8 +1,10 @@
 # 16. Performance review
 
 Status: review done 2026-12-08 against main at `4d1150d`, with the benchmark suite of
-[doc/benchmarks.md](../doc/benchmarks.md). The pipelined PUTs (§E), A1 and B4 are done (see
-"Decided on 2026-12-08" below, with their numbers); nothing else below is implemented yet. Items marked
+[doc/benchmarks.md](../doc/benchmarks.md). Done, each with its numbers: the pipelined PUTs
+(§E), A1 and B4 ("Decided on 2026-12-08" below), D6 another way, D8, part of D2 and part of B1.
+Decoding a large GET on several threads was tried and declined ("Decided on 2026-12-10"). The
+rest is not implemented. Items marked
 **needs sign-off** change something a behaviour doc specifies and wait for adoption
 (`behaviors/README.md` §Adopted changes). The rest leave every byte, key, message and on-disk
 format as it is.
@@ -94,6 +96,12 @@ through the 64 KiB staging buffer (`client.rs`). `ec/client/get/64M` runs at 2.0
   *first* allocation so a hostile length still cannot reserve 2 GiB up front.
 - **Expected:** about 2 fewer copies of each value: several ms on a large rlib hit.
 - **Benchmark:** `ec/client/get/*`.
+- **Done in part (2026-12-10):** `recv_exactly` reserves the length the reply gives (at most
+  `MAX_OBJECT_SIZE`) once, and grows from 1 MiB as before only if that cannot be reserved.
+  `ec/client/get/64M` 29.95 → 24.8 ms; 16M and smaller unchanged. The bytes still go through
+  the 64 KiB buffer, as `ec-cache-client.md` specifies for `Fill()`. A lying daemon can now make
+  ec reserve up to 2 GiB of address space, which is not touched unless the bytes arrive.
+  Reading straight into the `Vec` is still open.
 
 **B2. `unmask_out(…).into_owned()` copies the object, the depfile and stderr** even when the
 `Cow` is borrowed, which it always is in path mode (`cc/lookup.rs`). Take the `Vec` back when
@@ -286,6 +294,17 @@ Decided on 2026-12-08:
   - Each ec process saves 125–150 µs, the top of the estimate. On a trivial cc hit that is a
     third of the time.
 
+Decided on 2026-12-10:
+
+- **Declined: decoding a large GET's chunks on several threads.** In a profile of an 80 MiB
+  rlib GET, ecd was 100% busy on one core: zstd's per-block table setup about a third of it,
+  decoding about a third, CRC 4%. A version that decoded the next four 256 KiB chunks at once
+  (three pool threads, the bytes and failures those of reading in turn) passed every test, and
+  its best raw GET fell from 82 to 65 ms. Under sustained GETs it lost: ecd ran the same
+  instructions per GET, but on a Ryzen AI 9 HX 370 four busy cores clocked at about 1.7 GHz
+  against 5 GHz for one, so `ec`'s GET went from about 100 to 150 ms. On a build host the other
+  cores are compiling anyway. Worth measuring again only on a central server with idle cores.
+
 ## Already good
 
 Leave these as they are:
@@ -304,7 +323,7 @@ Leave these as they are:
 
 1. A1, measured with `store/get/*` and `e2e/rustc/*`: the largest hit-path gain, and it
    restores the pre-B2 latency for objects above 2 KiB. (Done; it gained a fifth.)
-2. B1 and B2, the cheap copies on ec's side.
+2. B1 and B2, the cheap copies on ec's side. (B1 done in part: a 64 MiB GET is 17% faster.)
 3. A3, A4, A6 and C2, small per-hit costs.
 4. B4, a build-only change worth a third of ec's own hit time. (Done; it saves 125–150 µs
    per ec process.)

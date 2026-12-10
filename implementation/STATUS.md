@@ -15,6 +15,12 @@ phase as it was done; the difftests and legacy builds they cite no longer exist.
 recipes over shared, zstd-compressed blocks, the Unix socket speaks protocol version 2 with raw
 values, and network bodies are framed values. Stores from before it are removed at start.
 
+**2026-12-08 to 2026-12-10:** the performance review
+([16-performance.md](16-performance.md)); the items done are listed in its status line. Delta
+compression ([17-delta-compression.md](17-delta-compression.md)) is parked after phase C0: its
+measurement tools are in the tree (the `families`, `delta` and `sections` examples,
+`scripts/delta-harness.sh`, the `delta/` benchmarks), and nothing in ec or ecd uses them.
+
 Each phase lists its exit criterion from [README.md §Phases](README.md#phases), and what met it
 or what is still missing.
 
