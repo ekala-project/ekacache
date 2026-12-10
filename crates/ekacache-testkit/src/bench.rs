@@ -120,6 +120,12 @@ impl Bench {
                 .any(|f| prefix.contains(f.as_str()) || f.starts_with(prefix))
     }
 
+    /// `--list`: names are printed and nothing runs.
+    #[must_use]
+    pub fn listing(&self) -> bool {
+        self.list
+    }
+
     /// Time `f`. `bytes` is the data one call processes (0 for none).
     pub fn run<R>(&mut self, name: &str, bytes: u64, mut f: impl FnMut() -> R) {
         if !self.wants(name) {

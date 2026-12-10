@@ -73,6 +73,7 @@ page-cache reads, which is the common case for a hit.
 | `ids/` | `store` | `Identities::of` for 100 files: cold, memoised, and memoised under trusted roots (Q-ID-7) | content-mode IDS |
 | `crc32c/`, `chunk/` | `store` | record checksums; content-defined block cutting | every record read; every large PUT |
 | `framing/` | `store` | `frame_value` and `decode_body` | the central server's GET and PUT |
+| `delta/` | `store` | zstd deltas ([implementation/17](../implementation/17-delta-compression.md)): encode at levels 1 and 3, decode, and decode after decoding a base stored whole, next to a whole value at zstd-1 and blocks (cut, hash, compress; read and join), on synthetic version bumps of 64 KiB to 16 MiB. `EKACACHE_BENCH_DELTA=<target>:<base>` adds a real pair as `real`. Prints each form's stored size to stderr | the delta-compression proposal; nothing in ecd uses deltas yet |
 | `daemon/` | `ekacached` `daemon` | a real `ecd` on a socket: connect and HELLO, GET by size, miss, HAS, 64 pipelined GETs, PUT by size, IDS cold and memoised, 4 and 16 concurrent connections | the round trips of a hit |
 | `ec/` | `ekacache` `ec` | `Client::get` from a fake daemon (4 KiB to 64 MiB), rustc `pack_files`/`unpack_files` of 28 MiB, cc `parse_invocation`, `request_key`, `key_environment` | ec's side of a hit |
 | `e2e/` | `ec` | whole processes against a real ecd: spawning `true` (the floor), `ec --help`, cc hits (trivial, 300 headers, content mode), a cc miss with and without ec, rustc hits (a 1.6 MiB rlib, and a crate with an `--extern`) | what a build sees |
