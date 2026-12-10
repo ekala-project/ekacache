@@ -81,6 +81,14 @@ values at those average block sizes (KiB), with and without per-block zstd, and 
 the store today ([implementation/15](../implementation/15-block-store.md)). The logic is
 `ekacached::store::survey` and `store::chunk`, tested in `tests/survey.rs`.
 
+Two harnesses measure the store on real builds, outside Nix's sandbox; each script's header
+lists its knobs. `scripts/store-harness.sh` fills a private ecd through `rustcwrap` with cargo
+builds across a version bump, with a crash and a reopen, then prints STATS and the `dups`
+report ([implementation/15](../implementation/15-block-store.md)). `scripts/delta-harness.sh`
+builds nixpkgs packages at two versions with gcc or clang and replays their objects through
+the delta store policies ([implementation/17](../implementation/17-delta-compression.md)
+§C0 results).
+
 ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 `scripts/gen-itf.sh` before the replay tests, or they pass with a "no traces" message.
 
