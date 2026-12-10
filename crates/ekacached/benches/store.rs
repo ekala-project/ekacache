@@ -1,6 +1,6 @@
 //! Micro-benchmarks of ecd's storage and identity code, in process (`doc/benchmarks.md`):
 //! store GET/HAS/PUT by value size, restart load, rotation, IDS identities, record checksums,
-//! block cutting and network framing.
+//! block cutting, network framing, and zstd deltas against what a PUT and GET do today.
 //!
 //! `cargo bench -p ekacached --bench store -- [FILTER…] [--quick] [--save F] [--baseline F]`
 
@@ -23,6 +23,7 @@ use ekacached::crc32c::{Crc, crc32c};
 use ekacached::identity::Identities;
 use ekacached::log::Logger;
 use ekacached::store::chunk::{self, Params};
+use ekacached::store::delta;
 use ekacached::store::{Body, DemoterMode, Store, StoreConfig, Tier};
 use ekacached::{framing, store};
 
@@ -81,6 +82,7 @@ fn main() {
     load_and_rotate(&mut b);
     identities(&mut b);
     primitives(&mut b);
+    deltas(&mut b);
     b.finish();
 }
 
@@ -358,5 +360,133 @@ fn primitives(b: &mut Bench) {
             });
         }
         s.close().unwrap();
+    }
+}
+
+/// `base` after a version bump, roughly: KEEP_NEW fresh bytes in every KiB (changed code,
+/// offsets and relocations), a run inserted and a run removed (a function grown and one
+/// shrunk). Tuned so a delta is about 40% of the target's zstd-1 size, within the version
+/// bumps of 17 §Measurements on nixpkgs builds.
+fn bumped(base: &[u8]) -> Vec<u8> {
+    const KEEP_NEW: usize = 320;
+    let mut t = base.to_vec();
+    let n = t.len();
+    let fresh = object_like_bytes(n / 1024 * KEEP_NEW + KEEP_NEW, 78);
+    for (i, at) in (0..n.saturating_sub(KEEP_NEW)).step_by(1024).enumerate() {
+        t[at..at + KEEP_NEW].copy_from_slice(&fresh[i * KEEP_NEW..(i + 1) * KEEP_NEW]);
+    }
+    t.splice(n / 3..n / 3, object_like_bytes(n / 64, 77));
+    t.drain(2 * n / 3..2 * n / 3 + n / 128);
+    t
+}
+
+/// zstd deltas (`implementation/17-delta-compression.md`), each next to what the store does
+/// today for the same value: a whole value at zstd-1 (`zstd1-*`, the inline path and B-D8's
+/// upload) and blocks (`blocks-*`: cut, hash and compress each block; read back and join).
+/// The target is a synthetic bump of the base, or, with `EKACACHE_BENCH_DELTA=<target>:<base>`,
+/// a real pair (`real`). Prints the stored sizes of each form once, to stderr.
+fn deltas(b: &mut Bench) {
+    if !b.wants_group("delta/") {
+        return;
+    }
+    let mut cases: Vec<(String, Vec<u8>, Vec<u8>)> =
+        [("64K", 64 << 10), ("1M", 1 << 20), ("16M", 16 << 20)]
+            .into_iter()
+            .map(|(label, n)| {
+                let base = object_like_bytes(n, 61);
+                (label.to_owned(), bumped(&base), base)
+            })
+            .collect();
+    if let Some(pair) = std::env::var_os("EKACACHE_BENCH_DELTA") {
+        let pair = pair.to_string_lossy().into_owned();
+        if let Some((t, base)) = pair.split_once(':') {
+            cases.push((
+                "real".to_owned(),
+                std::fs::read(t).unwrap(),
+                std::fs::read(base).unwrap(),
+            ));
+        }
+    }
+    let p = Params::with_average(4096);
+    for (label, target, base) in &cases {
+        let n = target.len() as u64;
+        let whole = zstd::bulk::compress(target, 1).unwrap();
+        let blocks: Vec<Vec<u8>> = chunk::blocks(target, p)
+            .map(|x| zstd::bulk::compress(x, 1).unwrap())
+            .collect();
+        let d1 = delta::encode(target, base, 1).unwrap();
+        let d3 = delta::encode(target, base, 3).unwrap();
+        if !b.listing() {
+            let kib = |x: usize| x as f64 / 1024.0;
+            eprintln!(
+                "delta/{label}: {:.0} KiB raw; zstd-1 {:.0}, blocks {:.0} (all new), delta-1 {:.0}, delta-3 {:.0} KiB",
+                kib(target.len()),
+                kib(whole.len()),
+                kib(blocks.iter().map(|x| x.len() + 32).sum()),
+                kib(d1.len()),
+                kib(d3.len()),
+            );
+        }
+        b.run(&format!("delta/zstd1-encode/{label}"), n, || {
+            zstd::bulk::compress(target, 1).unwrap().len()
+        });
+        b.run(&format!("delta/blocks-encode/{label}"), n, || {
+            chunk::blocks(target, p)
+                .map(|x| {
+                    blake3::hash(x);
+                    zstd::bulk::compress(x, 1).unwrap().len()
+                })
+                .sum::<usize>()
+        });
+        b.run(&format!("delta/encode-1/{label}"), n, || {
+            delta::encode(target, base, 1).unwrap().len()
+        });
+        b.run(&format!("delta/encode-3/{label}"), n, || {
+            delta::encode(target, base, 3).unwrap().len()
+        });
+        // Decodes stream as a GET does (server::CHUNK): into one reused buffer, handed on
+        // a piece at a time, never the whole value at once.
+        let mut buf = Vec::new();
+        b.run(&format!("delta/zstd1-decode/{label}"), n, || {
+            let mut got = 0;
+            delta::decode_with(&whole, b"", target.len(), &mut buf, |p| {
+                got += std::hint::black_box(p).len();
+                Ok::<_, delta::Error>(())
+            })
+            .unwrap();
+            got
+        });
+        let mut d = zstd::bulk::Decompressor::new().unwrap();
+        let mut out = vec![0u8; 1 << 17];
+        b.run(&format!("delta/blocks-decode/{label}"), n, || {
+            let mut got = 0;
+            for z in &blocks {
+                got += std::hint::black_box(d.decompress_to_buffer(z, &mut out[..]).unwrap());
+            }
+            got
+        });
+        b.run(&format!("delta/decode/{label}"), n, || {
+            let mut got = 0;
+            delta::decode_with(&d1, base, target.len(), &mut buf, |p| {
+                got += std::hint::black_box(p).len();
+                Ok::<_, delta::Error>(())
+            })
+            .unwrap();
+            got
+        });
+        // A GET of a delta whose base is itself stored whole: the base decoded whole (zstd needs
+        // all of it), into a buffer kept from the last GET, then the delta streamed.
+        let base_z = zstd::bulk::compress(base, 1).unwrap();
+        let mut base_buf = vec![0u8; base.len()];
+        b.run(&format!("delta/decode-with-base/{label}"), n, || {
+            let k = d.decompress_to_buffer(&base_z, &mut base_buf[..]).unwrap();
+            let mut got = 0;
+            delta::decode_with(&d1, &base_buf[..k], target.len(), &mut buf, |p| {
+                got += std::hint::black_box(p).len();
+                Ok::<_, delta::Error>(())
+            })
+            .unwrap();
+            got
+        });
     }
 }
