@@ -19,6 +19,7 @@
 
 pub mod chunk;
 mod clock;
+pub mod delta;
 mod demote;
 mod load;
 mod naming;
