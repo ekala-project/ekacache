@@ -7,9 +7,19 @@
 First release: the Rust rewrite of jig and jigd.
 
 - `ec`: caches C/C++ compiles, configure probes, links, rustc library crates and Go builds.
-- `ecd`: per-machine daemon with compiler slots and a content-addressed block store.
+- `ecd`: per-machine daemon with compiler slots.
+- Content-addressed block store: values over 2 KiB are split into zstd-compressed blocks,
+  and identical blocks are stored once. Every record is CRC32C-checked.
 - Central cache over TCP + TLS 1.3, with identities, namespaces, rate limits and metrics.
 - Upstreams: read-through and background uploads to central servers.
 - NixOS module (`services.ekacache`).
 - Linux and macOS.
+- Optimizations:
+  - Packaged `ec` is static: a third less time per cc hit.
+  - GETs read back-to-back blocks in one `pread` and reuse a zstd context per thread: about
+    20% faster.
+  - A local PUT is acknowledged once queued: 1 MiB PUT 4.35 → 0.53 ms.
+  - Result PUTs are pipelined in one batch, saving 2–3 round trips per miss.
+  - The central cache serves stored blocks without recompressing (1 MiB: 2 ms → 71 µs).
+  - `ec` allocates a GET's value once: 64 MiB GET 17% faster.
 - Not compatible with jig: new names for the environment, socket, store and messages.
