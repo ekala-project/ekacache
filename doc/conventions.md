@@ -49,3 +49,6 @@ still cite the original jig/jigd sources as `jig/src/x.cc:line`.
 - Messages use the form `area: summary`. The areas in use are `ec`, `ecd`, `core`, `tests`,
   `ci`, `implementation`, `rename` and similar.
 - Make one commit per logical change, and keep the tree green at every commit.
+- A change users would notice adds a line under `## Unreleased` in
+  [CHANGELOG.md](../CHANGELOG.md). Keep it to one short line. A release renames that heading
+  to the version and date and starts a new empty one.
