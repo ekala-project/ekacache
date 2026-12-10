@@ -1,9 +1,18 @@
 # 17. Delta compression against a similar value
 
-Status: proposal, 2026-12-09. Nothing here is adopted or implemented. Every item marked
-**needs sign-off** changes something a behaviour doc specifies (the Unix socket protocol, the
-network protocol, the pack format) and waits for adoption (`behaviors/README.md` §Adopted
-changes). Phase C0 (§Phases) is measurement only and can start without sign-off.
+Status: proposal, 2026-12-09; **parked, 2026-12-10**. Nothing here is adopted or implemented.
+Every item marked **needs sign-off** changes something a behaviour doc specifies (the Unix
+socket protocol, the network protocol, the pack format) and waits for adoption
+(`behaviors/README.md` §Adopted changes). Phase C0 (§Phases) is measurement only and is done
+for C and C++ (§C0 results).
+
+**Why it is parked.** ekacache prefers speed to storage. C0 shows that deltas save storage
+(B stores 18–33% less than the block store) but never time: a delta GET is slower than a
+whole zstd-1 value and, when its base is stored whole, than the blocks (§Time), and a delta
+PUT is slower than zstd-1. Against that stand protocol v3, a new record type, eviction that
+keeps bases alive and about 160 MiB of memory per large delta GET. The C0 tools stay in the
+tree (§C0 results) so that the numbers can be redone if storage becomes the constraint;
+Rust through `scripts/store-harness.sh` and real `e/` and `d/` values would come first.
 
 ## Goal
 
@@ -51,9 +60,9 @@ perfect family hint would find. Columns are what the new build adds to the store
 - delta: zstd with the base as a referenced prefix, long-distance matching on and a window
   covering base plus target (what `--patch-from` does).
 
-Values identical to their base count as zero in every column. The scratch tools (Python with
-the `zstandard` module and a Rust program linked against `ekacached::store::chunk`) were not
-committed; C0 brings them into `examples/`.
+Values identical to their base count as zero in every column. These numbers came from scratch
+tools (Python with the `zstandard` module and a Rust program linked against
+`ekacached::store::chunk`); their successors are in the repository (§C0 results).
 
 ### C (Lua and zlib, gcc 14 from nixpkgs, `-O2 -fPIC`; KiB)
 
@@ -135,8 +144,8 @@ a stored zstd-1 frame, which ecd has to do because it stores values compressed.
 
 "Blocks put" chunks, hashes and compresses every block; ecd compresses only the blocks it does
 not hold, so it is an upper bound. The decompressor stays small because the value is decoded
-in one call into a buffer of its full length; a streaming decoder would allocate the whole
-window. zstd references the base rather than copying it, so the memory that matters is the
+in one call into a buffer of its full length; a streaming decoder, as a GET would use,
+allocates the whole window instead (§C0 results, §Time). zstd references the base rather than copying it, so the memory that matters is the
 two buffers: the decoded base and the target (put) or the output (get), about 160 MiB for the
 iets rlib.
 
@@ -230,10 +239,98 @@ What it says:
    sources (with ec those would be hits), and zstd, yaml-cpp and fmt rebuilt 27–60% of their
    objects byte for byte.
 
-Not covered: clang; real `m/`, `e/` and `d/` values; packages with `-ffunction-sections` or
-LTO; long histories (each family here has one base); snappy, whose nixpkgs patches do not apply
-to the previous release. The harness and simulator are in the scratch directory of this run
-and come into the repository with C0.
+Not covered: real `m/`, `e/` and `d/` values; packages with `-ffunction-sections` or LTO; long
+histories (each family here has one base); snappy, whose nixpkgs patches do not apply to the
+previous release. Clang, and the tools in the repository, are in §C0 results.
+
+## C0 results (2026-12-10)
+
+The measurement tools are in the repository, and the nixpkgs measurement was repeated with
+them, with clang added:
+
+| Tool | What it is |
+|---|---|
+| `ekacache::family` | `cc_family`, `cc_family_of` and `rustc_family`, as in §Families. Nothing in ec's pipeline calls them. |
+| `ekacached::store::delta` | `encode`, `decode` and `worth_keeping`: the delta format, with the size and limit checks a store would make. Nothing in the store calls it. |
+| `ekacache` example `families` | the family of every object of a logged build, from ec's own parser (`parse_invocation`) |
+| `ekacached` example `delta` | `pairs` (sizes of chosen pairs) and `sim` (the store-policy simulator) |
+| `ekacached` example `sections` | the ELF section survey |
+| `scripts/delta-harness.sh` | the builds of §Measurements on nixpkgs builds, for gcc or clang, with optional decompressed debug sections |
+| `delta/` benchmarks (`benches/store.rs`) | delta encode and decode next to a whole value at zstd-1 and blocks |
+
+The step "family computation in ec, logged only" changed: `EKACACHE_LOG`'s format is normative,
+so instead of a new log field the harness logs each compile's argv and the `families` example
+runs ec's parser and family function on it. The result is the same digest ec would compute.
+
+### Family definition
+
+The first runs showed that the family should leave out the output path. curl compiles each
+`lib/` source twice, into `libcurl` and `libcurlu`, and libtool builds compile some sources as
+both PIC and non-PIC objects. These outputs are near-identical, and with the output in the
+family they could never be each other's base. Under clang the two curl outputs are close enough
+that blocks shared them well (66% of zstd-1 even on the cold build), and B, which cannot share
+across families, did no better than blocks over the whole store. Without the output:
+
+| Whole store, B, share of zstd-1 | Source only (proposed) | Source and output | Source as spelled |
+|---|---|---|---|
+| gcc, version bumps | **77%** | 87% | 79% |
+| clang, version bumps | **68%** | 84% | 71% |
+| gcc, toolchain change | **77%** | 88% | — |
+
+Leaving the output out never cost more than 1% on any package. §Families now uses the source
+alone.
+
+### Results
+
+What the second build of each pair adds, and the whole store (both builds), with the proposed
+family; shares of zstd-1:
+
+| Run | zstd-1, second builds (KiB) | Blocks | A | B | Whole store: blocks | A | B |
+|---|---|---|---|---|---|---|---|
+| gcc, version bumps | 19404 | 91% | 64% | 64% | 100% | 83% | 77% |
+| gcc, toolchain change | 12476 | 94% | 75% | 75% | 94% | 77% | 77% |
+| clang, version bumps | 16206 | 76% | 54% | 54% | 84% | 72% | 68% |
+| gcc, version bumps, debug decompressed | 20587 | 84% | 45% | 45% | 95% | 70% | 64% |
+| clang, version bumps, debug decompressed | 17494 | 70% | 45% | 45% | 80% | 66% | 62% |
+
+1. **A and B store the same on second builds; B stores less over the whole store.** Cold
+   builds favour B: blocks stored more than zstd-1 on every cold build but curl's, while B's
+   cold builds still gain from deltas between a source's two outputs.
+2. **Clang's `-g` leaves debug sections uncompressed**, so its libpng bump stores 15% of
+   zstd-1 against gcc's 54%, and decompressing changes nothing for clang. With gcc,
+   decompressed debug sections take second builds from 64% to 45% (C4).
+3. **The family found a base for every object a build compiled again** with both compilers.
+   The family as spelled loses 2–3 points, all from sqlite.
+
+### Time
+
+The `delta/` benchmarks (`taskset -c 0-3`, idle machine, Ryzen AI 9 HX 370), for the iets
+0.4.0 → 0.4.1 rlib (80 MiB, `EKACACHE_BENCH_DELTA`) and a synthetic 16 MiB bump whose delta is
+39% of zstd-1. Every GET streams as ecd's does (`server::CHUNK`): the value is decoded into
+one reused 256 KiB buffer (`delta::decode_with`), blocks into one reused block buffer, and a
+base stored whole is decoded into a buffer kept from the last GET.
+
+| | zstd-1 | Blocks | Delta, level 1 |
+|---|---|---|---|
+| rlib: stored size | 25.4 MiB | 36.8 MiB | 15.6 MiB |
+| rlib: PUT (compress) | 122 ms | 346 ms | 229 ms |
+| rlib: GET, base in memory | 35 ms | 75 ms | 49 ms |
+| rlib: GET, base stored whole (decode both) | | | 84 ms |
+| 16 MiB: PUT | 27.3 ms | 60.4 ms | 34.7 ms |
+| 16 MiB: GET, base stored whole | 8.4 ms | 8.5 ms | 16.9 ms |
+
+A delta PUT costs 1.3–1.9× a zstd-1 PUT and less than blocks. A delta GET with its base stored
+whole costs about two zstd-1 decodes, a little more than blocks. A streamed delta decode is
+slower per byte than a plain zstd-1 one (49 against 35 ms on the rlib) because zstd allocates
+a window buffer as large as the value for each frame (§Time and memory): a store that keeps
+one decoder per thread, as `store/read.rs` does for blocks, would save that, but the decoder
+borrows its base. The memory a delta GET holds is the base and that window, about 160 MiB for
+the rlib, so C1 should limit how many run at once.
+
+The first version of this table decoded each value into a newly allocated buffer of its full
+length, which ecd never does; on the rlib the page faults alone cost about 13 ms per GET.
+
+Still open in C0: Rust through `scripts/store-harness.sh`, and real `e/` and `d/` values.
 
 ## Proposed design
 
@@ -245,7 +342,7 @@ the parts that change.
 
 | Key class | Family digest over |
 |---|---|
-| cc `o/`, `e/`, `d/` | `"cc"`, the key class, the source and the `-o` output, each made absolute against the working directory, normalised lexically, and, when under `$NIX_BUILD_TOP`, with that prefix and the next component (the source root, versioned for tarballs) removed; and `$pname` from the environment (empty when unset) |
+| cc `o/`, `e/`, `d/` | `"cc"`, the key class, the source made absolute against the working directory, normalised lexically, and, when under `$NIX_BUILD_TOP`, with that prefix and the next component (the source root, versioned for tarballs) removed; and `$pname` from the environment (empty when unset). Not the output: two outputs of one source are near-identical (§C0 results) |
 | rustc `o/`, `e/` | `"rs"`, the key class, `--crate-name`, the `--crate-type`s, `--target` (empty when unset) |
 | `m/` | none: manifests are rarely over `inlineMax` |
 | everything else (`go/`, `b/`, verbatim keys) | none |
@@ -256,8 +353,8 @@ Rules that make a bad family harmless:
   bad family costs space and never correctness.
 - Two unrelated outputs in one family (two projects with a `main.c` at the root and no
   `$pname`) take turns being each other's base, which gains nothing. On the nixpkgs builds
-  above, this digest found the right base for every object; the paths as spelled missed
-  sqlite's.
+  above, this digest found a base for every object a build compiled again, with gcc and
+  clang; the source as spelled missed sqlite's.
 - The family deliberately leaves out the compiler identity, the flags, the working directory
   and the include paths. Those are what change across the rebuilds the measurements cover
   (another path, a version bump of a dependency, a flag change).
@@ -310,9 +407,9 @@ value is then one zstd frame, with or without a reference to a base.
 
 - **It stores the same or less.** Blocks stored more than plain zstd-1 on cold C++ builds, on
   `-O3` builds and on large rlibs, and won clearly only where a delta wins by far more
-  (another path). On the nixpkgs builds B stored 73% of zstd-1 on version bumps and 76% on
-  the toolchain change, against 69% and 75% for A, and the gap is one package (point 4 of
-  §Measurements on nixpkgs builds); with debug sections decompressed the two are within 1%.
+  (another path). On the nixpkgs builds of §C0 results, with gcc and clang, B and A stored the
+  same on second builds (45–75% of zstd-1) and B stored less over the whole store (62–77%
+  against 66–83%), because blocks lose to zstd-1 on cold builds.
 - **It gives up little.** What only blocks share is identical runs between unrelated values:
   identical sections across translation units were 3–8% of raw bytes without `-g` and under
   1% with it (§Would blocks aware of ELF sections help?).
@@ -323,8 +420,9 @@ value is then one zstd frame, with or without a reference to a base.
 
 **Fallback: A, deltas beside blocks.** A value with a base is a delta; a value without one is a
 recipe, as today. Least change to B2, and it keeps sharing between unrelated values. Choose it
-if C0 shows blocks earning their keep where these measurements did not look: clang, Rust
-through the harness, or builds that compile one source into several outputs as curl does.
+if blocks earn their keep where these measurements did not look, such as Rust through the
+harness. (A family that included the output path made A win on clang's curl build; the
+proposed family removed that case.)
 
 ## Bloom filters
 
@@ -344,7 +442,7 @@ B-D3. A filter would help in two cases, neither part of this proposal:
 
 | Phase | Content | Status |
 |---|---|---|
-| C0 | Commit the measurement tools as `ekacached` examples (blocks, deltas, timing, section survey). Add a family computation to ec behind no flag, logged only, and run `scripts/cc-harness.sh` and `scripts/store-harness.sh` to measure how often the family finds the right base, and the delta store size against B2 on those builds. Add clang. | offline part done (§Measurements on nixpkgs builds); tools, ec logging and clang not started |
+| C0 | Commit the measurement tools (examples, the family function in ec, the delta format in ecd, a harness, benchmarks); measure how often the family finds the right base, and the delta store size against B2, on real builds with gcc and clang; the same for Rust through `scripts/store-harness.sh` | done for C and C++ (§C0 results); Rust and real `e/`/`d/` values open |
 | C1 | Normative text: protocol version 3 and the network field, the family index, delta records, limits, eviction; a Quint model of depth-1 deltas with eviction next to `spec/blocks.qnt`; confirming B (or A, if C0 shows blocks earn their keep) | needs sign-off |
 | C2 | Implementation and tests: ec families, the wire, the store, the central server | not started |
 | C3 | Real-build measurement through the harnesses, as for B2 | not started |
@@ -352,13 +450,11 @@ B-D3. A filter would help in two cases, neither part of this proposal:
 
 ## Open questions
 
-1. **The family digest.** Is `$pname` set in the builds that matter, and do the source and
-   output as spelled stay the same across version bumps (out-of-tree builds, generated
-   sources)? On seven nixpkgs packages `$pname` was always set, and paths normalised to the
-   source root found the base every time where spelled paths missed one (sqlite). Still open:
-   clang, CMake builds outside the source tree, generated sources, Rust.
-2. **B or A** (§Deltas and blocks). B is recommended; C0's clang and Rust runs can still
-   overturn it.
+1. **The family digest.** On seven nixpkgs packages, with gcc and clang, `$pname` was always
+   set and the source normalised to the source root found a base for every object compiled
+   again; leaving the output out of the family was worth 10–16 points on the whole store.
+   Still open: CMake builds outside the source tree, generated sources, Rust.
+2. **B or A** (§Deltas and blocks). B is recommended; C0's Rust run can still overturn it.
 3. **`deltaMax` and the budget.** 128 MiB and 512 MiB are guesses for builders; the central
    server may want different numbers, and both may belong in the config.
 4. **Compressed debug sections.** Storing `.debug_*` decompressed needs a transform back to the
