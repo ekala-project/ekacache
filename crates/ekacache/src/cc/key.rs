@@ -67,11 +67,18 @@ pub fn request_key(
         &top(store.mask_for_replay(&store.mask_out(&environment))),
     ));
     // never Key()ed: dependency paths a link embeds verbatim (PT_INTERP, RUNPATH)
+    let mut after_define = false;
     for arg in &inv.key_args {
         let embedded = links && (contains(arg, b"dynamic-linker") || contains(arg, b"rpath"));
+        // ADOPTED 2026-12-14 (§Relocatable keys, item 2): a macro's value is compiled in as a
+        // literal the program may read at run time, so its build directory stays
+        let define = after_define || is_define(arg);
+        after_define = arg == b"-D" || arg == b"-U";
         let masked = store.mask_out(arg);
         if embedded {
             h.field(&masked);
+        } else if define {
+            h.field(&store.key_keeping_build_top(&masked));
         } else {
             h.field(&store.key(&masked));
         }
@@ -83,6 +90,11 @@ pub fn request_key(
         h.field(&store.mask_out(primary));
     }
     RequestKey::new(Tool::Cc, &h.finish())
+}
+
+/// `-D<macro>` or `-U<macro>`, glued. The separate form is `-D` followed by the macro.
+fn is_define(arg: &[u8]) -> bool {
+    arg.starts_with(b"-D") || arg.starts_with(b"-U")
 }
 
 #[cfg(test)]
@@ -226,5 +238,43 @@ mod tests {
         );
         assert_eq!(in_top.0, other.0);
         assert_ne!(in_top.1, other.1);
+    }
+
+    /// ADOPTED 2026-12-14 (§Relocatable keys, item 2): a define that names the build directory
+    /// keeps it, glued or separate; one that does not is relocatable.
+    #[test]
+    fn defines_keep_the_build_directory() {
+        use ekacache_core::build_top::BuildTop;
+
+        let k1_in = |top: &str, args: &[String]| {
+            let env = Env::from_pairs(&[("NIX_BUILD_TOP", top)]);
+            let mut store = Store::from_env(&env);
+            store.set_build_top(BuildTop::from_env(&env));
+            let env = ProcEnv::new(env);
+            let mut key_args = vec![b"-c".to_vec()];
+            key_args.extend(args.iter().map(|a| a.clone().into_bytes()));
+            let compile = Invocation {
+                source: format!("{top}/source/a.c").into_bytes(),
+                key_args,
+                compile_only: true,
+                ..Invocation::default()
+            };
+            let cwd = format!("{top}/source");
+            request_key(&store, b"cc", &compile, b"int x;", &env, cwd.as_bytes())
+        };
+        let (a, b) = ("/nix/var/nix/builds/nix-1-2", "/nix/var/nix/builds/nix-3-4");
+        let glued = |t: &str| vec![format!("-DDATA=\"{t}/source/tests/data\"")];
+        let separate = |t: &str| vec!["-D".to_string(), format!("DATA=\"{t}/data\"")];
+        let undef = |t: &str| vec![format!("-U{t}")];
+        let include = |t: &str| vec![format!("-I{t}/inc"), "-DX=1".to_string()];
+        assert_ne!(k1_in(a, &glued(a)), k1_in(b, &glued(b)));
+        assert_ne!(k1_in(a, &separate(a)), k1_in(b, &separate(b)));
+        assert_ne!(k1_in(a, &undef(a)), k1_in(b, &undef(b)));
+        // only the argument after a lone -D/-U is a define
+        assert_eq!(k1_in(a, &include(a)), k1_in(b, &include(b)));
+        assert_eq!(
+            k1_in(a, &glued("/nix/store/x")),
+            k1_in(b, &glued("/nix/store/x"))
+        );
     }
 }
