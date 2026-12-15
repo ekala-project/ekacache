@@ -449,6 +449,62 @@ worker:
   (ec-cc-mode.md Q-CC-2), so storing them can overlap the next compile. The workers bound it.
 - The workers start with the first queued PUT, and `Close` ends them (§Close).
 
+### Write-once results
+
+(Adopted 2026-12-14.) In the local daemon's store, a result is never replaced. Any build that can
+reach the socket can PUT (ecd-daemon.md §Peer authentication), and nothing in a value shows that
+it is what the compiler would have produced. Before this change, a PUT could overwrite an entry
+that every later build of the same inputs would replay. With it, a planted value can only take a
+key that is not stored yet.
+
+A key is **write-once** when it starts with one of:
+
+| Prefix | Why it need not be replaced |
+|---|---|
+| `o/`, `e/`, `d/`, `r/` | a result: `k2` names one exact set of inputs (ec-keys.md §Key types and prefixes) |
+| `b/`, `go/o/` | content-addressed: a rewrite has the same bytes |
+
+Every other key may be replaced as before. That includes `m/` manifests, whose `k1` must move to
+a new manifest when an input changes, and which cannot cause a wrong hit (a manifest only
+names `k2` keys whose inputs are checked). It also includes `go/a/` action entries, which Go
+rewrites when their output is gone, and keys chosen by `ec cache put`.
+
+The local daemon opens its store with write-once results on. The central store does not:
+namespaces are its trust boundary, and Q-REMOTE-2 is unchanged. `Put` (§Put) starts with:
+
+```
+if write_once and key is write-once:
+    under claims_mu:
+        if key in claims or key in index:      # index under mu (shared), either tier
+            puts_dropped += 1
+            return nil                          # nothing written; the PUT still succeeds
+        claims += key
+    defer: under claims_mu: claims -= key       # after publish, or after a failure
+```
+
+- **The PUT still succeeds.** The client gets `OK` as before, so a writer cannot tell that its
+  value was dropped, and ec is unchanged.
+- **Nothing is written.** A dropped PUT reserves no range, so no record of it is in any pack and
+  no restart can index it. Its body has already been read (and spooled, at `spoolMin` or more)
+  when the check runs.
+- **Concurrent PUTs keep one value.** A key is claimed from the check until its `Put` returns.
+  The claim is released after publish, so a later PUT finds either the claim or the index
+  entry. Queued PUTs of one key are stored in order (§Put queue), so the first one queued wins.
+  If the claiming PUT fails, the key stays absent and the next PUT is stored.
+- **Repair still works.** A record that fails its CRC, and a recipe whose block is gone, are
+  unindexed by the GET that finds them (§Integrity, §Get), so the next PUT of the key is stored.
+  An indexed recipe whose block was evicted keeps its key until a GET or HAS finds it dangling;
+  a PUT of that key before then is dropped, and the build after it recompiles and stores again.
+- **One `k2` can mix runs.** If some of a result's keys were evicted and others were not, a new
+  store writes the evicted ones and keeps the rest, for example a new `o/` with the old `e/`.
+  Both came from the same inputs.
+- **`puts_dropped`** counts dropped PUTs since the store opened
+  (`ekacache_store_puts_dropped_total`, [ecd-remote.md §Metrics](ecd-remote.md#metrics)).
+
+This narrows poisoning; it does not end it. A key that is not stored yet can still be taken
+first: a compile no build on the host has run, or one whose entry was evicted, which a writer
+can force by filling the budget.
+
 ### Seal
 
 `seal(p)` (`store.go:199-225`) writes `%06d.hint.tmp`: the `EKH2` header, then one entry for
@@ -1127,6 +1183,10 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
   (`files.put(...)`). The code keeps an existing destination (Q-STORE-10). This only matters
   with foreign files. The model now carries a comment explaining why the two are equivalent for
   the states it explores.
+- **Write-once results.** The model's `Put` always replaces the key's value. The code drops a
+  PUT of a write-once key that is indexed or claimed (§Write-once results, adopted 2026-12-14),
+  so for those keys the first stored value stays where the model would keep the last. The
+  replay in `tests/store_itf.rs` opens its store without write-once, as the central store does.
 - **Not modeled.** The model has no I/O failures (Q-STORE-4, Q-STORE-11) other than a PUT
   body that ends early with nothing written, no name parsing (Q-STORE-3, Q-STORE-9), no hint
   read errors (Q-STORE-15), no writers (every record has the local, empty writer), no purges,
