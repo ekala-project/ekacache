@@ -247,6 +247,32 @@ directory. The Rust port MUST make these keys independent of where the build ran
    `MaskBuildTop` applied to its body. On a hit, `UnmaskBuildTop` is applied before unpacking,
    so cargo reads paths in its own build directory. Other outputs are stored and restored
    byte for byte.
+7. **Proc-macro dylibs.** For an `externs` path that ends in `.dylib` and is readable, the
+   `extern:` field holds `MachoDylibId(bytes)` instead of `InputId` when that is defined. This
+   applies with or without a build top. On macOS rustc links a proc-macro with its absolute
+   output path as its install name. ld64 derives `LC_UUID` from the contents, and the ad-hoc
+   signature covers the header, so the same proc-macro relinked in another directory differs
+   in those three places only.
+
+   `MachoDylibId(bytes)` is defined when `bytes` starts with the little-endian `MH_MAGIC_64`
+   (`cf fa ed fe`) and its `ncmds` load commands fit, each of them at least 8 bytes, within
+   `sizeofcmds`. Its value is `"M:" + hex(HashOf(normal))`, where `normal` is the
+   concatenation of:
+   1. `macho\n`;
+   2. the header without `sizeofcmds` (bytes 0–19 and 24–31);
+   3. each load command in order, whole, except:
+      - `LC_ID_DYLIB`: its `cmd` and bytes 12–23 (timestamp and versions), not `cmdsize` or
+        the name;
+      - `LC_UUID`: its `cmd` only;
+      - `LC_CODE_SIGNATURE`: its `cmd` only;
+   4. the file from the lowest non-zero file offset of an `LC_SEGMENT_64` (with a non-zero
+      `filesize`) or of one of its sections, to the end, without the `dataoff`/`datasize` range
+      of `LC_CODE_SIGNATURE`.
+
+   If that lowest offset lies inside the load commands, the value is undefined. A dylib whose
+   other bytes depend on the directory (for example a crate hash over an `include!`d
+   `OUT_DIR` file) still gets a new field. rustc's dep-info does not list `--extern` files, so
+   manifests are unchanged.
 
 Because the key fields changed meaning, field 1 is `rs-schema=9`; entries written under
 `rs-schema=8` are not found. cc mode masks the same directory (`ec-cc-mode.md` §Relocatable
@@ -254,7 +280,8 @@ keys).
 
 Test vectors: `crates/ekacache-core/src/build_top.rs`,
 `crates/ekacache/src/rustc/key.rs` `relocatable_across_build_directories`,
-`crates/ekacache/src/rustc/pack.rs` `rewrite_dep_info_touches_only_dep_info`.
+`crates/ekacache/src/rustc/pack.rs` `rewrite_dep_info_touches_only_dep_info`,
+`crates/ekacache/src/rustc/dylib_id.rs`, `key.rs` `proc_macro_dylibs_by_normalised_contents`.
 
 ## Quirks
 
