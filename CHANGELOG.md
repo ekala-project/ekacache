@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The local `ecd` never replaces a stored result: a PUT of an `o/`, `e/`, `d/`, `r/`, `b/` or
+  `go/o/` key that is already stored is dropped (and still answered `OK`), so a build that can
+  reach the socket can no longer overwrite an entry other builds replay. Manifests and Go action
+  entries are replaced as before, and the central store is unchanged. Dropped PUTs are counted
+  in `ekacache_store_puts_dropped_total`.
 - rustc and cc keys no longer depend on the build directory: `--extern` is keyed by crate name
   and content, and a `NIX_BUILD_TOP` other than `/build` is keyed as `/build`. Crates and C
   compiles in different Nix build directories (macOS, unsandboxed builds) now share entries.
