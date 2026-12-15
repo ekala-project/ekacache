@@ -7,7 +7,10 @@
   compiles in different Nix build directories (macOS, unsandboxed builds) now share entries.
   On macOS a proc-macro dylib is identified without its install name, UUID and signature, so
   crates that use derive macros hit too. rustc entries from 0.2.0 miss once (`rs-schema=9`), as
-  do cc entries written outside `/build`.
+  do cc entries written outside `/build`. A cc `-D`/`-U` define keeps the build directory in the
+  key, because the program may read it at run time. A Rust crate that keeps a build path from
+  `env!` as a run-time value is not detected: outside a Linux sandbox, a hit from another build
+  directory gives it that other directory.
 
 ## 0.2.0 (2026-12-10)
 
