@@ -5,6 +5,9 @@
 //! uncacheable rules A–D (`uncacheable`), compute the primary identity and k1 (`primary`,
 //! `key`), then replay a hit (`lookup`), compile and store a miss (`store`) or run the compiler
 //! unchanged (`uncached`).
+//!
+//! In a build directory other than `/build`, keys and stored depfiles spell it `/build`
+//! (`behaviors/ec-cc-mode.md §Relocatable keys`, adopted 2026-12-14).
 
 mod key;
 mod lookup;
@@ -15,6 +18,8 @@ mod uncacheable;
 mod uncached;
 
 use std::io::Write;
+
+use ekacache_core::build_top::BuildTop;
 
 use crate::Ctx;
 use crate::client::Client;
@@ -138,6 +143,8 @@ pub fn run(name: &[u8], args: &[Vec<u8>], launched: Option<&[u8]>, ctx: &mut Ctx
 
     // step 3: classify on what the build system said
     let mut inv = parse_invocation(&user_args, &ctx.env);
+    // ADOPTED 2026-12-14 (§Relocatable keys): before any `Key`, including `ToolId`
+    ctx.store.set_build_top(BuildTop::from_env(ctx.env.env()));
     // step 4: a cached link learns its inputs from ld.lld's --dependency-file
     if (inv.links() && conf.binfmt != BinFmt::Elf) || lang == Language::Fortran {
         inv.cacheable = false;

@@ -18,6 +18,25 @@ pub const PLACEHOLDER: &[u8] = b"/build";
 /// What may come before a path in key text, a dep-info file or an env value.
 const BEFORE: &[u8] = b" \t\n=:\"',;(";
 
+/// A path starts a word at the start of the text, after a byte of `BEFORE`, or glued to an
+/// option: after `-` and ASCII letters (`-I`, `-isystem`, `-L`) that themselves start the text
+/// or follow a byte of `BEFORE`.
+fn starts_word(text: &[u8], at: usize) -> bool {
+    if at == 0 || BEFORE.contains(&text[at - 1]) {
+        return true;
+    }
+    let letters = text[..at]
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .count();
+    let dash = at - letters;
+    letters > 0
+        && dash > 0
+        && text[dash - 1] == b'-'
+        && (dash == 1 || BEFORE.contains(&text[dash - 2]))
+}
+
 /// What may follow a whole directory in such text (`=`: `--remap-path-prefix=<dir>=<to>`).
 const AFTER: &[u8] = b"/ \t\n\\:\"';,)]}>=";
 
@@ -67,13 +86,12 @@ impl BuildTop {
     }
 }
 
-/// Replace `from` by `to` where it starts the text or follows a byte of `BEFORE`, and ends the
-/// text or is followed by a byte of `AFTER`. Scanning resumes after the replacement.
+/// Replace `from` by `to` where it starts at a word boundary and ends the text or is followed by
+/// a byte of `AFTER`. Scanning resumes after the replacement.
 fn swap<'a>(text: &'a [u8], from: &[u8], to: &[u8]) -> Cow<'a, [u8]> {
     let whole = |at: usize| {
         let end = at + from.len();
-        (at == 0 || BEFORE.contains(&text[at - 1]))
-            && (end == text.len() || AFTER.contains(&text[end]))
+        starts_word(text, at) && (end == text.len() || AFTER.contains(&text[end]))
     };
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
@@ -158,6 +176,42 @@ mod tests {
             assert_eq!(s(&bt.mask(text.as_bytes())), masked, "{text}");
         }
         assert!(matches!(bt.mask(b"/nix/store/x/build/y"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn glued_options() {
+        let bt = BuildTop::new(TOP).unwrap();
+        let cases: [(&str, &str); 6] = [
+            ("-I/nix/var/nix/builds/nix-123-456/inc", "-I/build/inc"),
+            ("-isystem/nix/var/nix/builds/nix-123-456", "-isystem/build"),
+            ("-L/nix/var/nix/builds/nix-123-456/lib", "-L/build/lib"),
+            // a glued option's value must start with the directory itself
+            (
+                "-I/x/nix/var/nix/builds/nix-123-456",
+                "-I/x/nix/var/nix/builds/nix-123-456",
+            ),
+            (
+                "a/nix/var/nix/builds/nix-123-456",
+                "a/nix/var/nix/builds/nix-123-456",
+            ),
+            (
+                "-I/nix/var/nix/builds/nix-123-4567",
+                "-I/nix/var/nix/builds/nix-123-4567",
+            ),
+        ];
+        for (arg, masked) in cases {
+            assert_eq!(s(&bt.mask(arg.as_bytes())), masked, "{arg}");
+        }
+        // in an env value, and back
+        let flags = b"NIX_LDFLAGS=-L/nix/var/nix/builds/nix-123-456/lib -lfoo";
+        let masked = bt.mask(flags).into_owned();
+        assert_eq!(s(&masked), "NIX_LDFLAGS=-L/build/lib -lfoo");
+        assert_eq!(bt.unmask(&masked), &flags[..]);
+        // a word that is not an option, or a dash inside a word, is no boundary
+        assert_eq!(
+            s(&bt.mask(b"x-I/nix/var/nix/builds/nix-123-456 foo/nix/var/nix/builds/nix-123-456")),
+            "x-I/nix/var/nix/builds/nix-123-456 foo/nix/var/nix/builds/nix-123-456"
+        );
     }
 
     #[test]

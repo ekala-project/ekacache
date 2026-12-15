@@ -230,8 +230,9 @@ impl Store {
         &self.out
     }
 
-    /// ADOPTED 2026-12-14 (`ec-rustc-mode.md §Relocatable keys`): from now on `key` masks the
-    /// build directory and `resolve` puts it back. Only rustc mode calls this.
+    /// ADOPTED 2026-12-14 (`ec-rustc-mode.md` and `ec-cc-mode.md §Relocatable keys`): from now
+    /// on `key` masks the build directory and `resolve` puts it back. rustc and cc modes call
+    /// this; go and the other modes do not.
     pub fn set_build_top(&mut self, build_top: Option<BuildTop>) {
         self.build_top = build_top;
     }

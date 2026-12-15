@@ -1,5 +1,7 @@
-//! The cc request key k1 (`behaviors/ec-cc-mode.md §Request key (k1)`,
+//! The cc request key k1 (`behaviors/ec-cc-mode.md §Request key (k1)`, §Relocatable keys,
 //! `behaviors/ec-keys.md §k1 field sequences`, `cc_mode.cc:98-128`).
+
+use std::borrow::Cow;
 
 use ekacache_core::bytes::contains;
 use ekacache_core::hasher::Hasher;
@@ -31,6 +33,12 @@ pub fn request_key(
 ) -> RequestKey {
     let links = inv.links();
     let field = |name: &[u8], value: &[u8]| [name, value].concat();
+    // ADOPTED 2026-12-14 (§Relocatable keys): `Key` masks the build directory itself; these
+    // fields are not `Key`ed
+    let top = |text: Cow<'_, [u8]>| match store.build_top() {
+        Some(bt) => bt.mask(&text).into_owned(),
+        None => text.into_owned(),
+    };
     let mut h = Hasher::new();
     h.field(&field(b"cc=", &store.tool_id(compiler)));
     // relative -I/-include and __FILE__ depend on it
@@ -50,13 +58,13 @@ pub fn request_key(
         let library_path = env.get_or("LIBRARY_PATH", b"");
         h.field(&field(
             b"LIBRARY_PATH=",
-            &store.mask_for_replay(library_path),
+            &top(store.mask_for_replay(library_path)),
         ));
     }
     let environment = key_environment(env.env().raw_entries(), links);
     h.field(&field(
         b"env=",
-        &store.mask_for_replay(&store.mask_out(&environment)),
+        &top(store.mask_for_replay(&store.mask_out(&environment))),
     ));
     // never Key()ed: dependency paths a link embeds verbatim (PT_INTERP, RUNPATH)
     for arg in &inv.key_args {
@@ -68,7 +76,12 @@ pub fn request_key(
             h.field(&store.key(&masked));
         }
     }
-    h.field(&store.mask_out(primary));
+    // a link's primary is `<input>=<InputId>` lines; a compile's is source bytes, never masked
+    if inv.link {
+        h.field(&top(store.mask_out(primary)));
+    } else {
+        h.field(&store.mask_out(primary));
+    }
     RequestKey::new(Tool::Cc, &h.finish())
 }
 
@@ -149,5 +162,69 @@ mod tests {
             ..link.clone()
         };
         assert_ne!(request_key(&store, b"cc", &one, b"", &env, b"/w"), want);
+    }
+
+    /// ADOPTED 2026-12-14 (§Relocatable keys): the same compile and link in two build
+    /// directories, and in `/build`, have one k1; an embedded rpath still names its directory.
+    #[test]
+    fn relocatable_across_build_directories() {
+        use ekacache_core::build_top::BuildTop;
+
+        let k1_in = |top: &str, rpath: &str| {
+            let env = Env::from_pairs(&[
+                ("NIX_BUILD_TOP", top),
+                ("CPATH", &format!("{top}/inc")),
+                ("LIBRARY_PATH", &format!("{top}/lib")),
+                ("NIX_LDFLAGS", &format!("-L{top}/lib")),
+            ]);
+            let mut store = Store::from_env(&env);
+            store.set_build_top(BuildTop::from_env(&env));
+            let env = ProcEnv::new(env);
+            let cwd = format!("{top}/source");
+            let compile = Invocation {
+                source: format!("{top}/source/a.c").into_bytes(),
+                key_args: vec![
+                    b"-c".to_vec(),
+                    format!("-I{top}/source/include").into_bytes(),
+                ],
+                compile_only: true,
+                ..Invocation::default()
+            };
+            let link = Invocation {
+                link: true,
+                source: b"prog".to_vec(),
+                key_args: vec![
+                    format!("{top}/source/a.o").into_bytes(),
+                    format!("-Wl,-rpath,{rpath}").into_bytes(),
+                ],
+                ..Invocation::default()
+            };
+            let primary = format!("{top}/source/a.o=C:x\n");
+            (
+                request_key(&store, b"cc", &compile, b"int x;", &env, cwd.as_bytes()),
+                request_key(
+                    &store,
+                    b"cc",
+                    &link,
+                    primary.as_bytes(),
+                    &env,
+                    cwd.as_bytes(),
+                ),
+            )
+        };
+        let a = k1_in("/nix/var/nix/builds/nix-1-2", "/r");
+        assert_eq!(a, k1_in("/nix/var/nix/builds/nix-3-4", "/r"));
+        assert_eq!(a, k1_in("/build", "/r"));
+        // a path a link embeds verbatim is not masked
+        let in_top = k1_in(
+            "/nix/var/nix/builds/nix-1-2",
+            "/nix/var/nix/builds/nix-1-2/lib",
+        );
+        let other = k1_in(
+            "/nix/var/nix/builds/nix-3-4",
+            "/nix/var/nix/builds/nix-3-4/lib",
+        );
+        assert_eq!(in_top.0, other.0);
+        assert_ne!(in_top.1, other.1);
     }
 }
