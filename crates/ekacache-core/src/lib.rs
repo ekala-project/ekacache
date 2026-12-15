@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod build_top;
 pub mod bytes;
 pub mod env;
 #[cfg(feature = "frame")]

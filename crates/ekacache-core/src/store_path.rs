@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 
+use crate::build_top::{self, BuildTop};
 use crate::bytes::{find_byte_from, find_from, os_path, replace_all, split};
 use crate::env::Env;
 use crate::fspath;
@@ -162,6 +163,8 @@ pub struct Store {
     roots: Vec<(Vec<u8>, Vec<u8>)>,
     /// Identities the daemon answered for (`RememberIdentity`).
     known_ids: RefCell<HashMap<Vec<u8>, Vec<u8>>>,
+    /// ADOPTED 2026-12-14 (`ec-rustc-mode.md §Relocatable keys`): set by rustc mode only.
+    build_top: Option<BuildTop>,
 }
 
 impl Store {
@@ -180,6 +183,7 @@ impl Store {
             out_hash: Vec::new(),
             roots: Vec::new(),
             known_ids: RefCell::new(HashMap::new()),
+            build_top: None,
         };
         if mode == IdentityMode::Path {
             return s;
@@ -226,14 +230,31 @@ impl Store {
         &self.out
     }
 
-    /// `Key(arg)` = `MaskForReplay(MaskRandomNames(NormalizePathArg(arg)))`.
+    /// ADOPTED 2026-12-14 (`ec-rustc-mode.md §Relocatable keys`): from now on `key` masks the
+    /// build directory and `resolve` puts it back. Only rustc mode calls this.
+    pub fn set_build_top(&mut self, build_top: Option<BuildTop>) {
+        self.build_top = build_top;
+    }
+
+    /// The build directory `key` masks, if any.
+    #[must_use]
+    pub fn build_top(&self) -> Option<&BuildTop> {
+        self.build_top.as_ref()
+    }
+
+    /// `Key(arg)` = `MaskForReplay(MaskRandomNames(NormalizePathArg(arg)))`, then, with a build
+    /// directory set, `MaskBuildTop` (ADOPTED 2026-12-14).
     #[must_use]
     pub fn key(&self, arg: &[u8]) -> Vec<u8> {
         let k = mask_random_names(&normalize_path_arg(arg));
-        if self.by_content() {
+        let k = if self.by_content() {
             mask_hashes(&k)
         } else {
             k
+        };
+        match &self.build_top {
+            Some(bt) => bt.mask(&k).into_owned(),
+            None => k,
         }
     }
 
@@ -286,6 +307,15 @@ impl Store {
         let mut masked_prefix = STORE_DIR.to_vec();
         masked_prefix.extend_from_slice(b"/*-");
         if !p.starts_with(&masked_prefix) {
+            // ADOPTED 2026-12-14: a path `key` gave `/build` is back in this build's directory
+            if let Some(bt) = &self.build_top
+                && p.starts_with(build_top::PLACEHOLDER)
+                && matches!(p.get(build_top::PLACEHOLDER.len()), None | Some(b'/'))
+            {
+                let mut out = bt.top().to_vec();
+                out.extend_from_slice(&p[build_top::PLACEHOLDER.len()..]);
+                return Some(Cow::Owned(out));
+            }
             return Some(Cow::Borrowed(p));
         }
         let slash = find_byte_from(p, b'/', STORE_DIR.len() + 3);
@@ -503,6 +533,30 @@ mod tests {
             assert_eq!(st.mode(), IdentityMode::Path, "{v:?}");
         }
         assert_eq!(content_store(&[]).mode(), IdentityMode::Content);
+    }
+
+    #[test]
+    fn build_top_masked_in_keys_and_resolved_back() {
+        let mut st = Store::from_env(&Env::default());
+        let top = b"/nix/var/nix/builds/nix-9-9";
+        assert_eq!(
+            st.key(b"/nix/var/nix/builds/nix-9-9/src"),
+            b"/nix/var/nix/builds/nix-9-9/src"
+        );
+        assert_eq!(st.resolve(b"/build/src").unwrap(), &b"/build/src"[..]);
+        st.set_build_top(BuildTop::new(top));
+        assert_eq!(st.key(b"/nix/var/nix/builds/nix-9-9/./src/"), b"/build/src");
+        assert_eq!(
+            st.key(b"--extern=a=/nix/var/nix/builds/nix-9-9/t/liba.rlib"),
+            b"--extern=a=/build/t/liba.rlib"
+        );
+        assert_eq!(
+            st.resolve(b"/build/src").unwrap(),
+            &b"/nix/var/nix/builds/nix-9-9/src"[..]
+        );
+        assert_eq!(st.resolve(b"/build").unwrap(), &top[..]);
+        assert_eq!(st.resolve(b"/buildx/y").unwrap(), &b"/buildx/y"[..]);
+        assert_eq!(st.resolve(b"rel/x").unwrap(), &b"rel/x"[..]);
     }
 
     #[test]

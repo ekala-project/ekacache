@@ -12,7 +12,9 @@
 //! Q-RS-5 (`--crate-type` values split on `,`, `parse`), Q-CC-2 / Q-CLIENT-2 (the slot is
 //! released after the PUTs, and every PUT reply is checked), Q-KEY-3 (an input without an
 //! identity makes the result unstorable), Q-RS-11 (restore is confined to the out-dir, `pack`),
-//! and the hit's `GET o/` and `GET e/` pipelined in one round trip (§Lookup).
+//! the hit's `GET o/` and `GET e/` pipelined in one round trip (§Lookup), and relocatable keys
+//! (§Relocatable keys, 2026-12-14: `--extern` keyed by name, and inside a Nix build the build
+//! directory spelled `/build` in the key, the manifest, env-dep values and the stored dep-info).
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
@@ -24,6 +26,7 @@ pub mod parse;
 
 use std::io::Write;
 
+use ekacache_core::build_top::BuildTop;
 use ekacache_core::env::Env;
 use ekacache_core::fspath;
 use ekacache_core::keys::{RequestKey, slot};
@@ -51,6 +54,8 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         return 1;
     };
     let inv = parse_rust_invocation(rest);
+    // ADOPTED 2026-12-14 (§Relocatable keys)
+    ctx.store.set_build_top(BuildTop::from_env(ctx.env.env()));
     let label = if inv.crate_name.is_empty() {
         inv.source.clone()
     } else {
@@ -91,8 +96,9 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
 
     // the log's subject says how far a miss got
     let env = ctx.env.env();
+    let build_top = ctx.store.build_top();
     let result = twokey::find_result_with_env(&mut client, &ctx.store, &k1, &|name: &[u8]| {
-        getenv(env, name)
+        masked_env(build_top, getenv(env, name))
     });
     let mut missed = label.clone();
     missed.push(b' ');
@@ -108,6 +114,11 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
             .into_iter();
         let blob = got.next().flatten()?;
         let stderr = got.next().flatten().unwrap_or_default();
+        let blob = match build_top {
+            // ADOPTED 2026-12-14: the dep-info names this build's directory
+            Some(bt) => pack::rewrite_dep_info(&blob, &|t| bt.unmask(t).into_owned()),
+            None => blob,
+        };
         pack::unpack_files(&blob, &inv.out_dir, &inv.extra_filename).then_some(stderr)
     });
     if let Some(stderr) = hit {
@@ -212,7 +223,10 @@ fn compile_and_store(
         let env_lines: Vec<Vec<u8>> = info
             .env_deps
             .iter()
-            .map(|name| env_line(name, getenv(env.env(), name).as_deref()))
+            .map(|name| {
+                let value = masked_env(store.build_top(), getenv(env.env(), name));
+                env_line(name, value.as_deref())
+            })
             .collect();
         let manifest = match twokey::build_manifest_with_env(
             client,
@@ -232,7 +246,11 @@ fn compile_and_store(
             }
         };
         let k2 = &manifest.result_key;
-        let blob = pack::pack_files(&info.outputs, &inv.extra_filename);
+        let mut blob = pack::pack_files(&info.outputs, &inv.extra_filename);
+        if let Some(bt) = store.build_top() {
+            // ADOPTED 2026-12-14: stored as `/build`, put back by the hit
+            blob = pack::rewrite_dep_info(&blob, &|t| bt.mask(t).into_owned());
+        }
         // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw
         let stored = twokey::store(
             client,
@@ -257,6 +275,15 @@ fn getenv(env: &Env, name: &[u8]) -> Option<Vec<u8>> {
         .iter()
         .find(|(k, _)| k.as_slice() == name)
         .map(|(_, v)| v.clone())
+}
+
+/// ADOPTED 2026-12-14 (§Relocatable keys): an env-dep value (`OUT_DIR`) with the build
+/// directory spelled `/build`, at store and at lookup alike.
+fn masked_env(build_top: Option<&BuildTop>, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match (build_top, value) {
+        (Some(bt), Some(v)) => Some(bt.mask(&v).into_owned()),
+        (_, v) => v,
+    }
 }
 
 fn concat(a: &[u8], b: &[u8]) -> Vec<u8> {
