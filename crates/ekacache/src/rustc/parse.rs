@@ -148,10 +148,14 @@ fn take_named_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) ->
         inv.key_args.push(concat(b"--crate-name=", &value));
         inv.crate_name = value;
     } else if let Some(value) = take(b"--extern") {
+        // ADOPTED 2026-12-14 (§Relocatable keys): `name=path` is keyed as `name`; the rlib is
+        // in the key by its content, as `extern:<InputId>`
         if let Some(eq) = value.iter().position(|&c| c == b'=') {
             inv.externs.push(value[eq + 1..].to_vec());
+            inv.key_args.push(concat(b"--extern=", &value[..eq]));
+        } else {
+            inv.key_args.push(concat(b"--extern=", &value));
         }
-        inv.key_args.push(concat(b"--extern=", &value));
     } else if let Some(value) = take(b"--emit") {
         inv.has_dep_info = inv.has_dep_info || contains(&value, b"dep-info");
         inv.key_args.push(concat(b"--emit=", &value));
@@ -246,7 +250,7 @@ mod tests {
             "--edition=2021",
             "--crate-type=lib",
             "--emit=dep-info,metadata,link",
-            "--extern=bar=/b/deps/libbar-1.rmeta",
+            "--extern=bar",
             "--cap-lints=allow",
         ]
         .iter()
@@ -361,7 +365,8 @@ mod tests {
         assert_eq!(inv.sysroot, b"/sys");
         assert!(has(&inv.key_args, "--sysroot=/sys"));
         assert!(has(&inv.key_args, "--extern=noeq"));
-        assert!(has(&inv.key_args, "--extern=a=b=c"));
+        assert!(has(&inv.key_args, "--extern=a"));
+        assert!(!has(&inv.key_args, "--extern=a=b=c"));
         assert_eq!(inv.externs, vec![b"b=c".to_vec()]);
         assert_eq!(inv.out_dir, b"/c");
         assert!(

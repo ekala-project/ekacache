@@ -14,8 +14,9 @@ use crate::client::Client;
 use crate::twokey;
 
 /// Field 1. ADOPTED Q-RS-3: the C++ jig writes `rs-schema=7`; entries made under it lack the
-/// env-dep lines, so neither ec reads the other's.
-pub const SCHEMA: &[u8] = b"rs-schema=8";
+/// env-dep lines, so neither ec reads the other's. ADOPTED 2026-12-14 (§Relocatable keys):
+/// `rs-schema=9`, for `--extern` keyed by name and the masked build directory.
+pub const SCHEMA: &[u8] = b"rs-schema=9";
 
 /// The variables hashed into k1 as `NAME=value` (empty when unset), in this order.
 pub const KEY_ENV: [&str; 5] = [
@@ -68,7 +69,12 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
     for var in KEY_ENV {
         let mut f = var.as_bytes().to_vec();
         f.push(b'=');
-        f.extend_from_slice(k.env.get(var).unwrap_or_default());
+        let value = k.env.get(var).unwrap_or_default();
+        // ADOPTED 2026-12-14: RUSTFLAGS can name the build directory too
+        match store.build_top() {
+            Some(bt) => f.extend_from_slice(&bt.mask(value)),
+            None => f.extend_from_slice(value),
+        }
         fields.push(f);
     }
     fields.push(k.source.to_vec());
@@ -155,6 +161,7 @@ pub fn stdlib_ids(client: &mut Client, store: &Store, tool_path: &[u8], sysroot:
 mod tests {
     use super::*;
     use crate::rustc::parse::parse_rust_invocation;
+    use ekacache_core::build_top::BuildTop;
     use ekacache_core::hasher::Digest;
     use std::os::unix::fs::symlink;
     use std::path::Path;
@@ -173,6 +180,7 @@ mod tests {
         let rlib = dir.path().join("libbar-1.rlib");
         std::fs::write(&rlib, "bar").unwrap();
         let ext = format!("--extern=bar={}", rlib.display());
+        // ADOPTED 2026-12-14: the path is not in the key, the rlib's content is
         let inv = parse_rust_invocation(&[
             "--crate-name",
             "foo",
@@ -205,7 +213,7 @@ mod tests {
         let f: Vec<String> = f.iter().map(|x| s(x)).collect();
         let rid = s(&store.input_id(&b(&rlib)).unwrap());
         let want = vec![
-            "rs-schema=8".to_owned(),
+            "rs-schema=9".to_owned(),
             "rustc=/no/such/rustc".to_owned(),
             "stdlib=?".to_owned(),
             "cwd=/w/x".to_owned(),
@@ -213,8 +221,8 @@ mod tests {
             "--crate-name=foo".to_owned(),
             "--crate-type=lib".to_owned(),
             "--emit=dep-info,link".to_owned(),
-            ext.clone(),
-            "--extern=gone=/nonexistent/libgone.rlib".to_owned(),
+            "--extern=bar".to_owned(),
+            "--extern=gone".to_owned(),
             "-C=opt-level=3".to_owned(),
             format!("extern:{rid}"),
             "extern:?".to_owned(),
@@ -235,6 +243,53 @@ mod tests {
         let mut text = b"rs/".to_vec();
         text.extend_from_slice(&digest.to_hex());
         assert_eq!(request_key(&want).text(), &text[..]);
+    }
+
+    /// ADOPTED 2026-12-14 (§Relocatable keys): the same compile in two build directories, with
+    /// the same rlib contents, has one key; outside a build the directory stays.
+    #[test]
+    fn relocatable_across_build_directories() {
+        let fields_in = |top: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let rlib = dir.path().join("libbar-1.rlib");
+            std::fs::write(&rlib, "bar").unwrap();
+            let args: Vec<String> = [
+                "--crate-name=foo".to_owned(),
+                format!("{top}/src/lib.rs"),
+                "--crate-type=lib".to_owned(),
+                "--emit=dep-info,link".to_owned(),
+                format!("--out-dir={top}/target/deps"),
+                format!("--extern=bar={}", rlib.display()),
+                format!("-Lnative={top}/target/build/foo/out"),
+            ]
+            .into();
+            let inv = parse_rust_invocation(&args.iter().map(String::as_str).collect::<Vec<_>>());
+            let env = Env::from_pairs(&[("NIX_BUILD_TOP", top)]);
+            let mut store = Store::from_env(&env);
+            store.set_build_top(BuildTop::from_env(&env));
+            let rustflags = format!("--remap-path-prefix={top}=/x");
+            let kenv = Env::from_pairs(&[("RUSTFLAGS", rustflags.as_str())]);
+            let cwd = format!("{top}/source");
+            key_fields(
+                &store,
+                &inv,
+                &KeyInputs {
+                    tool_path: b"rustc",
+                    stdlib: b"?",
+                    cwd: cwd.as_bytes(),
+                    env: &kenv,
+                    source: b"pub fn f() {}\n",
+                },
+            )
+        };
+        let a = fields_in("/nix/var/nix/builds/nix-1-2");
+        assert_eq!(a, fields_in("/nix/var/nix/builds/nix-3-4"));
+        assert_eq!(a, fields_in("/build"));
+        let a: Vec<String> = a.iter().map(|x| s(x)).collect();
+        assert!(a.contains(&"cwd=/build/source".to_owned()));
+        assert!(a.contains(&"src=/build/src/lib.rs".to_owned()));
+        assert!(a.contains(&"-Lnative=/build/target/build/foo/out".to_owned()));
+        assert!(a.contains(&"RUSTFLAGS=--remap-path-prefix=/build=/x".to_owned()));
     }
 
     /// Q-RS-2: no MaskOut anywhere in the key, even with `$out` set in content mode.

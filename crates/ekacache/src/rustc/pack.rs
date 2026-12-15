@@ -34,6 +34,43 @@ pub fn pack_files<P: AsRef<[u8]>>(paths: &[P], stem: &[u8]) -> Vec<u8> {
     blob
 }
 
+/// ADOPTED 2026-12-14 (§Relocatable keys): the blob with the body of every `.d` record (the
+/// dep-info rustc wrote) passed through `rewrite`, and its size field updated; other records
+/// are copied as they are. A malformed blob is returned unchanged, for `unpack_files` to refuse.
+#[must_use]
+pub fn rewrite_dep_info(blob: &[u8], rewrite: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(blob.len());
+    let mut rest = blob;
+    while !rest.is_empty() {
+        let Some(newline) = rest.iter().position(|&c| c == b'\n') else {
+            return blob.to_vec();
+        };
+        let head = split(&rest[..newline], b' ', false);
+        let [name, mode, size] = head[..] else {
+            return blob.to_vec();
+        };
+        let body = &rest[newline + 1..];
+        let Some(size) = parse_uint(size)
+            .and_then(|s| usize::try_from(s).ok())
+            .filter(|&s| s <= body.len())
+        else {
+            return blob.to_vec();
+        };
+        if name.ends_with(b".d") {
+            let text = rewrite(&body[..size]);
+            out.extend_from_slice(name);
+            out.push(b' ');
+            out.extend_from_slice(mode);
+            out.extend_from_slice(format!(" {}\n", text.len()).as_bytes());
+            out.extend_from_slice(&text);
+        } else {
+            out.extend_from_slice(&rest[..newline + 1 + size]);
+        }
+        rest = &body[size..];
+    }
+    out
+}
+
 /// `UnpackFiles(blob, dir, stem)`: write each record to `dir / ReplaceAll(name, "@", stem)`
 /// (`WriteFile`: temp file and rename), then set its mode, ignoring errors. `false` at the
 /// first malformed record or failed write; files written before it stay. An empty blob is
@@ -274,5 +311,22 @@ mod tests {
             .collect();
         above.sort();
         assert_eq!(above, ["out"]);
+    }
+
+    #[test]
+    fn rewrite_dep_info_touches_only_dep_info() {
+        let blob = b"lib@.rlib 644 3\nabc@.d 644 9\nx: /t/a\n\n".to_vec();
+        let up = |t: &[u8]| ekacache_core::bytes::replace_all(t, b"/t/", b"/longer/");
+        let got = rewrite_dep_info(&blob, &up);
+        assert_eq!(
+            got,
+            b"lib@.rlib 644 3\nabc@.d 644 14\nx: /longer/a\n\n".to_vec()
+        );
+        // a malformed blob is left for unpack_files to refuse
+        assert_eq!(
+            rewrite_dep_info(b"a.d 644 99\nx", &up),
+            b"a.d 644 99\nx".to_vec()
+        );
+        assert!(rewrite_dep_info(b"", &up).is_empty());
     }
 }
