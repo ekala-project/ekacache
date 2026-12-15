@@ -23,6 +23,18 @@ Other consequences of the same trust:
 In short, treat the socket as granting write access to the outputs of every future build
 on the machine.
 
+### Results are write-once
+
+The local `ecd` never replaces a result it has stored. A PUT of a key that is already there
+(an object, its stderr, depfile or exit status, or a content-addressed blob) is dropped, and
+the client is still told it succeeded. A build cannot overwrite an entry that other builds
+already replay. `ekacache_store_puts_dropped_total` counts the dropped writes.
+
+This narrows the attack; it does not remove it. A build can still store a crafted entry under
+a key that is not in the cache yet: a compile no build on the machine has run, or one whose
+entry was evicted. Filling the budget is enough to evict entries. The central server does not
+do this; there, [namespaces](central-cache.md) keep writers apart.
+
 ## Who may connect (Linux)
 
 When a connection arrives, `ecd` checks the peer's credentials (`SO_PEERCRED`) once, before

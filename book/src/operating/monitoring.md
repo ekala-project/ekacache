@@ -72,7 +72,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | Family | What |
 |---|---|
 | `ekacache_build_info`, `ekacache_start_time_seconds`, `ekacache_draining` | the process |
-| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums, compressed blocks that did not decode back when written (`verify_errors`); blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`); writes answered but not yet stored, their bytes and the part of them in memory (`queue_puts`, `queue_bytes`, `queue_memory_bytes`), and writes that failed after they were answered (`queue_failed_total`) |
+| `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums, compressed blocks that did not decode back when written (`verify_errors`); writes of a result already stored, dropped (`puts_dropped_total`, local store only); blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`); writes answered but not yet stored, their bytes and the part of them in memory (`queue_puts`, `queue_bytes`, `queue_memory_bytes`), and writes that failed after they were answered (`queue_failed_total`) |
 | `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
