@@ -247,15 +247,22 @@ impl Store {
     /// directory set, `MaskBuildTop` (ADOPTED 2026-12-14).
     #[must_use]
     pub fn key(&self, arg: &[u8]) -> Vec<u8> {
-        let k = mask_random_names(&normalize_path_arg(arg));
-        let k = if self.by_content() {
-            mask_hashes(&k)
-        } else {
-            k
-        };
+        let k = self.key_keeping_build_top(arg);
         match &self.build_top {
             Some(bt) => bt.mask(&k).into_owned(),
             None => k,
+        }
+    }
+
+    /// `Key(arg)` without `MaskBuildTop`: for a value the output carries verbatim and the build
+    /// reads back, such as a cc `-D` define (`ec-cc-mode.md §Relocatable keys`, item 2).
+    #[must_use]
+    pub fn key_keeping_build_top(&self, arg: &[u8]) -> Vec<u8> {
+        let k = mask_random_names(&normalize_path_arg(arg));
+        if self.by_content() {
+            mask_hashes(&k)
+        } else {
+            k
         }
     }
 
