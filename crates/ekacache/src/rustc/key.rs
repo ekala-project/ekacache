@@ -9,9 +9,11 @@ use ekacache_core::hasher::Hasher;
 use ekacache_core::keys::{RequestKey, Tool};
 use ekacache_core::store_path::Store;
 
+use super::dylib_id::macho_dylib_id;
 use super::parse::RustInvocation;
 use crate::client::Client;
 use crate::twokey;
+use crate::util::read_file;
 
 /// Field 1. ADOPTED Q-RS-3: the C++ jig writes `rs-schema=7`; entries made under it lack the
 /// env-dep lines, so neither ec reads the other's. ADOPTED 2026-12-14 (§Relocatable keys):
@@ -48,6 +50,17 @@ fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
     f
 }
 
+/// `InputId(path) or "?"`, except that a `.dylib` (a proc-macro on macOS) that parses as
+/// Mach-O is `MachoDylibId` (ADOPTED 2026-12-14, §Relocatable keys item 7).
+fn extern_id(store: &Store, path: &[u8]) -> Vec<u8> {
+    if path.ends_with(b".dylib")
+        && let Some(id) = read_file(path).and_then(|b| macho_dylib_id(&b))
+    {
+        return id;
+    }
+    store.input_id(path).unwrap_or_else(|| b"?".to_vec())
+}
+
 /// The k1 fields, in order (`rustc_mode.cc:297-318`), each one `Field`-framed by
 /// `request_key`.
 #[must_use]
@@ -63,8 +76,7 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
     ];
     fields.extend(inv.key_args.iter().map(|a| store.key(a)));
     for rlib in &inv.externs {
-        let id = store.input_id(rlib).unwrap_or_else(|| b"?".to_vec());
-        fields.push(field(b"extern:", &id));
+        fields.push(field(b"extern:", &extern_id(store, rlib)));
     }
     for var in KEY_ENV {
         let mut f = var.as_bytes().to_vec();
@@ -389,5 +401,80 @@ mod tests {
         assert!(ids.starts_with(b"?,?,") && !ids[4..].contains(&b'?'));
         // a toolchain without lib/rustlib has an empty id list
         assert_eq!(stdlib_ids(&mut c, &store, &b(&sys.join("lib")), b""), b"");
+    }
+
+    /// ADOPTED 2026-12-14 (§Relocatable keys item 7): a proc-macro dylib relinked in another
+    /// build directory keeps its `extern:` field; an rlib is still `InputId`.
+    #[test]
+    fn proc_macro_dylibs_by_normalised_contents() {
+        use super::super::dylib_id::tests::dylib;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fields_with = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let ext = format!("--extern=m={}", path.display());
+            let inv = parse_rust_invocation(&[
+                "--crate-name=foo",
+                "src/lib.rs",
+                "--crate-type=lib",
+                "--emit=dep-info,link",
+                "--out-dir=o",
+                ext.as_str(),
+            ]);
+            let store = Store::from_env(&Env::default());
+            let env = Env::default();
+            let fields = key_fields(
+                &store,
+                &inv,
+                &KeyInputs {
+                    tool_path: b"rustc",
+                    stdlib: b"?",
+                    cwd: b"/w",
+                    env: &env,
+                    source: b"",
+                },
+            );
+            let ext = fields
+                .into_iter()
+                .find(|f| f.starts_with(b"extern:"))
+                .unwrap();
+            String::from_utf8(ext).unwrap()
+        };
+        let a = fields_with(
+            "libm-1.dylib",
+            &dylib(
+                "/nix/var/nix/builds/nix-1-2/libm-1.dylib",
+                1,
+                b"code",
+                b"s1",
+            ),
+        );
+        let b = fields_with(
+            "libm-1.dylib",
+            &dylib(
+                "/nix/var/nix/builds/nix-3-4/libm-1.dylib",
+                2,
+                b"code",
+                b"s2",
+            ),
+        );
+        assert!(a.starts_with("extern:M:"), "{a}");
+        assert_eq!(a, b);
+        // other code is another proc-macro
+        let c = fields_with(
+            "libm-1.dylib",
+            &dylib(
+                "/nix/var/nix/builds/nix-1-2/libm-1.dylib",
+                1,
+                b"cods",
+                b"s1",
+            ),
+        );
+        assert_ne!(a, c);
+        // not Mach-O, or not a .dylib: InputId as before
+        assert!(fields_with("libm-1.dylib", b"text").starts_with("extern:C:"));
+        let macho = dylib("/x", 1, b"code", b"s");
+        assert!(fields_with("libm-1.rlib", &macho).starts_with("extern:C:"));
     }
 }
