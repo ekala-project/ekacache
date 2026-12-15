@@ -51,6 +51,12 @@ crate built twice in different build directories hits, as it does in a Linux san
 On macOS a proc-macro is a `.dylib` that records its own path, so `ec` identifies it by its
 contents without that path, its UUID and its signature.
 
+One case can go wrong outside a Linux sandbox: a crate that stores a build path as a
+value, such as `env!("CARGO_MANIFEST_DIR")` kept in a string, and reads it at run time
+later in the same build (from a test or a build script). A hit from another build
+directory gives it that other, deleted, directory. Crates from `/nix/store`, such as
+vendored dependencies, are not affected.
+
 ## On a hit
 
 `ec` restores every output named in the dep-info into `--out-dir`, renamed to the current
