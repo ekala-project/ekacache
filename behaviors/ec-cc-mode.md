@@ -593,6 +593,39 @@ corresponds to Q-CC-4. The model does not cover links, `build_time` or `Determin
 
 ---
 
+## Relocatable keys
+
+**Adopted change (2026-12-14).** As in rustc mode (`ec-rustc-mode.md` §Relocatable keys, which
+defines `BuildTop`, `MaskBuildTop` and `UnmaskBuildTop`), a compile or link in a build directory
+other than `/build` is keyed as if it ran in `/build`. When there is a build top, the Rust port
+MUST:
+
+1. **Keys.** Apply `MaskBuildTop` at the end of `Store::Key`, so it covers `cwd=`, `src=`,
+   `ToolId`, every `Key`ed key arg, and the path column of manifest inputs and `!` absent
+   lines. Also apply it to the `LIBRARY_PATH=` and `env=` fields, after their other masks,
+   and to the primary of a `link` (`<input>=<InputId>` lines). The primary of a compile is
+   source bytes and is not masked.
+2. **Embedded paths stay.** The key args of a link that contain `dynamic-linker` or `rpath`
+   are not `Key`ed and not masked: the link writes them into its output verbatim.
+3. **Resolve.** Validating a manifest maps a stored `/build` or `/build/…` back to the build top
+   before reading it, as in rustc mode.
+4. **Depfiles.** `d/<k2>` = `MaskBuildTop(MaskOut(MaskForReplay(dep_text)))`. On a hit the
+   depfile is `UnmaskBuildTop(UnmaskOut(d))` before `RetargetDepfile(ResolveAll(…))`.
+5. **Other values are unchanged.** `o/` and `e/` are stored and replayed byte for byte. An
+   object cannot be rewritten in place, and preprocessed text, assembly and diagnostics quote
+   source, so unmasking them could rewrite a literal `/build` the source itself spells. A hit
+   from another build directory therefore replays that directory in debug info, `__FILE__`
+   and diagnostics.
+
+Without a build top nothing changes. A Linux sandbox has none (`/build`), so its keys and
+values are the same as before. cc k1 has no schema field. A masked key cannot match an entry
+written before this change unless that entry was written in `/build`, whose stored depfile
+already names `/build`.
+
+Test vectors: `crates/ekacache/src/cc/key.rs` `relocatable_across_build_directories`,
+`crates/ekacache/src/cc/lookup.rs` `depfiles_move_between_build_directories`,
+`crates/ekacache-core/src/build_top.rs` `glued_options`.
+
 ## Quirks
 
 ### Q-CC-1: A cached exit status that does not parse becomes 1

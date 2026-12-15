@@ -132,7 +132,8 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 
 | Change | Specified in | Compatibility |
 |---|---|---|
-| rustc keys are relocatable: `--extern name=path` is keyed as `--extern=<name>` (the rlib's InputId is already a field), and when `NIX_BUILD_TOP` is a directory other than `/build` it is masked to `/build` in keys, manifest paths and env values, resolved back at validation, and swapped in and out of stored dep-info files | ec-rustc-mode.md §Relocatable keys, §Argument classification, §Request key | `rs-schema=9`: every rustc entry of `rs-schema=8` misses once. cc and go modes unchanged |
+| rustc keys are relocatable: `--extern name=path` is keyed as `--extern=<name>` (the rlib's InputId is already a field), and when `NIX_BUILD_TOP` is a directory other than `/build` it is masked to `/build` in keys, manifest paths and env values, resolved back at validation, and swapped in and out of stored dep-info files | ec-rustc-mode.md §Relocatable keys, §Argument classification, §Request key | `rs-schema=9`: every rustc entry of `rs-schema=8` misses once. go mode unchanged |
+| cc keys are relocatable the same way: with a build directory other than `/build`, it is masked to `/build` in `Key` (cwd, src, key args, manifest paths), in the `LIBRARY_PATH=` and `env=` fields and a link's primary, and in stored depfiles (unmasked on replay). Embedded rpath and dynamic-linker args, objects, text outputs and stderr are unchanged. `MaskBuildTop` also counts a directory glued to an option (`-I<dir>`) as whole | ec-cc-mode.md §Relocatable keys; ec-rustc-mode.md §Relocatable keys | no change in `/build` (Linux sandboxes). Elsewhere cc keys change, so earlier entries miss once |
 
 ## Proposed changes awaiting sign-off
 
