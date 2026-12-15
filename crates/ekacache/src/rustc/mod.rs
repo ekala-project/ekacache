@@ -20,6 +20,7 @@
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
 
 pub mod depinfo;
+mod dylib_id;
 pub mod key;
 pub mod pack;
 pub mod parse;
