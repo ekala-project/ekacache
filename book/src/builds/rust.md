@@ -37,14 +37,21 @@ compilation passes `-C incremental=…`, which makes every crate uncacheable.
 - the rustc binary and the standard library rlibs;
 - the working directory, source path and arguments, minus `--out-dir`, `-L`,
   `-C metadata` and `-C extra-filename`;
-- the identities of every `--extern` file;
+- the contents of every `--extern` file, by crate name: the path it was found at is not
+  in the key;
 - `CARGO_PKG_NAME`, `CARGO_PKG_VERSION`, `CARGO_CFG_TARGET_FEATURE`, `RUSTFLAGS` and
   `CARGO_ENCODED_RUSTFLAGS`;
 - environment variables the crate reads with `env!` or `option_env!`, as recorded in
   rustc's dep-info. A change shows as the miss reason `env-changed:NAME`.
 
+Inside a Nix build whose directory is not `/build` (Nix on macOS, or an unsandboxed
+build in `/nix/var/nix/builds/nix-<pid>-<n>`), `ec` writes that directory as `/build` in
+the key and in the stored `.d` file, and puts the real directory back on a hit. So the same
+crate built twice in different build directories hits, as it does in a Linux sandbox.
+
 ## On a hit
 
 `ec` restores every output named in the dep-info into `--out-dir`, renamed to the current
-`-C extra-filename`, prints the stored stderr, and exits 0. The restored `.d` file and the
-rlib's embedded metadata are those of the run that stored the entry.
+`-C extra-filename`, prints the stored stderr, and exits 0. The rlib's embedded metadata is
+that of the run that stored the entry. So is the restored `.d` file, apart from the build
+directory, which is the current one.
