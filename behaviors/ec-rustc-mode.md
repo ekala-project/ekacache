@@ -229,10 +229,14 @@ directory. The Rust port MUST make these keys independent of where the build ran
    `NIX_BUILD_TOP` is set, absolute, and `top` is neither `/` nor `/build`. Otherwise there is
    no build top and nothing below applies; in a Linux sandbox (`/build`) keys are unchanged
    apart from item 1.
-3. **`MaskBuildTop(text)`** replaces each *whole* occurrence of `top` with `/build`: one that
-   starts the text or follows one of `` ␠\t\n=:"',;( `` and ends the text or is followed by one
-   of `` /␠\t\n\\:"';,)]}>= ``. `UnmaskBuildTop` is the reverse, replacing whole occurrences
-   of `/build` with `top` under the same boundaries.
+3. **`MaskBuildTop(text)`** replaces each *whole* occurrence of `top` with `/build`. An
+   occurrence is whole when it starts a word and ends the text or is followed by one of
+   `` /␠\t\n\\:"';,)]}>= ``. It starts a word when it starts the text, follows one of
+   `` ␠\t\n=:"',;( ``, or is glued to an option: it follows `-` and one or more ASCII
+   letters, and that `-` starts the text or follows one of those bytes (`-I<top>/inc`,
+   `-isystem<top>`, `NIX_LDFLAGS=-L<top>/lib`). Scanning resumes after each replacement.
+   `UnmaskBuildTop` is the reverse, replacing whole occurrences of `/build` with `top` under
+   the same boundaries.
 4. **Keys.** In rustc mode `Store::Key(arg)` = `MaskBuildTop(` the `ec-keys.md` `Key(arg)` `)`.
    This covers `cwd=`, `src=`, every `key_args` entry, and the path column of manifest inputs.
    The five env fields use `MaskBuildTop(Env(var))`, and so do the values of tracked
@@ -245,8 +249,8 @@ directory. The Rust port MUST make these keys independent of where the build ran
    byte for byte.
 
 Because the key fields changed meaning, field 1 is `rs-schema=9`; entries written under
-`rs-schema=8` are not found. cc mode is unchanged: its replayed depfiles feed make directly,
-and masking them is not specified.
+`rs-schema=8` are not found. cc mode masks the same directory (`ec-cc-mode.md` §Relocatable
+keys).
 
 Test vectors: `crates/ekacache-core/src/build_top.rs`,
 `crates/ekacache/src/rustc/key.rs` `relocatable_across_build_directories`,
