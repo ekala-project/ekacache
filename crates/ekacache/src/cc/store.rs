@@ -223,6 +223,18 @@ fn scan_inputs(store: &Store, inv: &Invocation, inputs: &[Vec<u8>], miss: &Miss)
     scan
 }
 
+/// The `d/<k2>` value: `MaskOut(MaskForReplay(dep_text))`, then `MaskBuildTop` (ADOPTED
+/// 2026-12-14, §Relocatable keys).
+pub(super) fn stored_depfile(store: &Store, dep_text: &[u8]) -> Vec<u8> {
+    let d = store
+        .mask_out(&store.mask_for_replay(dep_text))
+        .into_owned();
+    match store.build_top() {
+        Some(bt) => bt.mask(&d).into_owned(),
+        None => d,
+    }
+}
+
 /// `CompileAndStore(cache, compiler, k1, inv, why)`: the compiler's status, the outcome and the
 /// `$EKACACHE_LOG` subject (`<source> <why>`, or the adopted not-stored subjects:
 /// `<source> not-cached:unreadable:<Key(path)>` (Q-KEY-3) and `<source> incbin` (Q-CC-12)).
@@ -301,11 +313,7 @@ pub fn compile_and_store(
     let object = store.mask_out(object);
     let stderr = store.mask_out(&obs.run.captured);
     // content mode: the depfile names this build's store paths; the next build must see its own
-    let depfile = inv.wants_depfile.then(|| {
-        store
-            .mask_out(&store.mask_for_replay(dep_text))
-            .into_owned()
-    });
+    let depfile = inv.wants_depfile.then(|| stored_depfile(store, dep_text));
     let mut puts = vec![
         (slot::manifest(k1), &manifest.text[..]),
         (slot::object(k2), &object[..]),

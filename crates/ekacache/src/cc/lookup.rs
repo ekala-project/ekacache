@@ -1,4 +1,5 @@
-//! Lookup and replay (`behaviors/ec-cc-mode.md §Lookup and replay`, `cc_mode.cc:192-283`).
+//! Lookup and replay (`behaviors/ec-cc-mode.md §Lookup and replay`, §Relocatable keys,
+//! `cc_mode.cc:192-283`).
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -21,6 +22,16 @@ pub struct CachedResult {
     pub object: Option<Vec<u8>>,
     pub depfile: Option<Vec<u8>>,
     pub stderr_text: Vec<u8>,
+}
+
+/// A `d/<k2>` value as written to the depfile: `UnmaskOut`, then `UnmaskBuildTop` (ADOPTED
+/// 2026-12-14, §Relocatable keys). `Replay` still retargets and resolves it.
+pub(super) fn replayed_depfile(store: &Store, d: &[u8]) -> Vec<u8> {
+    let d = store.unmask_out(d);
+    match store.build_top() {
+        Some(bt) => bt.unmask(&d).into_owned(),
+        None => d.into_owned(),
+    }
 }
 
 /// Why there is nothing to replay.
@@ -141,7 +152,7 @@ pub fn lookup(
         }
         result.object = Some(store.unmask_out(&object).into_owned());
         if inv.wants_depfile {
-            result.depfile = depfile.map(|d| store.unmask_out(&d).into_owned());
+            result.depfile = depfile.map(|d| replayed_depfile(store, &d));
         }
     }
     result.stderr_text = store
@@ -248,5 +259,36 @@ mod tests {
         assert_eq!(retarget_depfile(b"a.o: b\nb:\n", &mt), b"$(OBJ): b\nb:\n");
         // C:\ paths: the first ": " counts, not the first ':'
         assert_eq!(retarget_depfile(b"c:x.o: y", &mt), b"$(OBJ): y");
+    }
+
+    /// ADOPTED 2026-12-14 (§Relocatable keys): a depfile stored in one build directory replays
+    /// with another's, and without a build directory both are the identity.
+    #[test]
+    fn depfiles_move_between_build_directories() {
+        use super::super::store::stored_depfile;
+        use ekacache_core::build_top::BuildTop;
+        use ekacache_core::env::Env;
+
+        let in_dir = |top: &str| {
+            let mut store = Store::from_env(&Env::default());
+            store.set_build_top(BuildTop::new(top.as_bytes()));
+            store
+        };
+        let a = in_dir("/nix/var/nix/builds/nix-1-2");
+        let b = in_dir("/nix/var/nix/builds/nix-3-4");
+        let dep = b"o.o: /nix/var/nix/builds/nix-1-2/src/a.c \\\n /nix/store/h-zlib/include/zlib.h \\\n  /nix/var/nix/builds/nix-1-2/gen/c.h\n";
+        let stored = stored_depfile(&a, dep);
+        assert_eq!(
+            std::str::from_utf8(&stored).unwrap(),
+            "o.o: /build/src/a.c \\\n /nix/store/h-zlib/include/zlib.h \\\n  /build/gen/c.h\n"
+        );
+        assert_eq!(replayed_depfile(&a, &stored), &dep[..]);
+        assert_eq!(
+            std::str::from_utf8(&replayed_depfile(&b, &stored)).unwrap(),
+            "o.o: /nix/var/nix/builds/nix-3-4/src/a.c \\\n /nix/store/h-zlib/include/zlib.h \\\n  /nix/var/nix/builds/nix-3-4/gen/c.h\n"
+        );
+        let none = Store::from_env(&Env::default());
+        assert_eq!(stored_depfile(&none, dep), &dep[..]);
+        assert_eq!(replayed_depfile(&none, &stored), stored);
     }
 }
