@@ -274,6 +274,20 @@ directory. The Rust port MUST make these keys independent of where the build ran
    `OUT_DIR` file) still gets a new field. rustc's dep-info does not list `--extern` files, so
    manifests are unchanged.
 
+**Known risk: build paths compiled in as values.** Masking assumes a path into the build
+directory only reaches the output as debug info, panic locations or dep-info. A crate that
+compiles such a path in as a value it reads at run time does not fit that assumption, for
+example a library that stores `env!("CARGO_MANIFEST_DIR")` or `env!("OUT_DIR")` as a string
+and is used by a test or build script later in the same build. Its `$env:` manifest line is
+masked (item 4), so a hit from another build directory replays the other directory and the
+program looks for files that no longer exist. Linux sandboxes are not affected, because their
+build directory is always `/build`, and neither are crates under `/nix/store`, such as
+vendored dependencies. The port does not detect this case. Refusing to mask `$env:` values
+that name the build directory would avoid it, but it would also stop crates that
+`include!(concat!(env!("OUT_DIR"), …))` from hitting, which is the common build-script
+pattern. cc mode keeps the build directory in defines for the same reason
+(`ec-cc-mode.md` §Relocatable keys, item 2).
+
 Because the key fields changed meaning, field 1 is `rs-schema=9`; entries written under
 `rs-schema=8` are not found. cc mode masks the same directory (`ec-cc-mode.md` §Relocatable
 keys).

@@ -606,7 +606,14 @@ MUST:
    and to the primary of a `link` (`<input>=<InputId>` lines). The primary of a compile is
    source bytes and is not masked.
 2. **Embedded paths stay.** The key args of a link that contain `dynamic-linker` or `rpath`
-   are not `Key`ed and not masked: the link writes them into its output verbatim.
+   are not `Key`ed and not masked: the link writes them into its output verbatim. A define
+   (a key arg starting with `-D` or `-U`, or the key arg right after a lone `-D` or `-U`) is
+   `Key`ed without `MaskBuildTop`. Its value is compiled in as a literal the program may read
+   at run time, for example CMake's `-DTEST_DATA_DIR="<top>/source/tests/data"`, so an object
+   compiled in another build directory would point a test of this build at a directory that
+   no longer exists. A define that names the build directory therefore misses in every other
+   one. Defines that reach the compiler through the `env=` field are masked like the rest of
+   it.
 3. **Resolve.** Validating a manifest maps a stored `/build` or `/build/…` back to the build top
    before reading it, as in rustc mode.
 4. **Depfiles.** `d/<k2>` = `MaskBuildTop(MaskOut(MaskForReplay(dep_text)))`. On a hit the
@@ -622,7 +629,8 @@ values are the same as before. cc k1 has no schema field. A masked key cannot ma
 written before this change unless that entry was written in `/build`, whose stored depfile
 already names `/build`.
 
-Test vectors: `crates/ekacache/src/cc/key.rs` `relocatable_across_build_directories`,
+Test vectors: `crates/ekacache/src/cc/key.rs` `relocatable_across_build_directories` and
+`defines_keep_the_build_directory`,
 `crates/ekacache/src/cc/lookup.rs` `depfiles_move_between_build_directories`,
 `crates/ekacache-core/src/build_top.rs` `glued_options`.
 
