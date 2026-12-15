@@ -88,7 +88,9 @@ filesystem with an error message not in the list above.
   directory as `/build` in keys and stored depfiles, so builds share entries whether they run
   in a Linux sandbox's `/build` or in a fresh `/nix/var/nix/builds/nix-<pid>-<n>` (macOS).
   A hit from another build directory keeps that directory in the object's debug info and in
-  replayed warnings. Outside Nix, the same compile in two checkouts at different paths does
+  replayed warnings. A `-D`/`-U` define that names the build directory is keyed as it
+  is, because the program may read that path at run time, so such compiles only hit in
+  the same directory. Outside Nix, the same compile in two checkouts at different paths does
   not share entries.
 - **Environment variables.** Only `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`,
   `OBJC_INCLUDE_PATH`, `GCC_EXEC_PREFIX` and `COMPILER_PATH` are part of a compile's key.
