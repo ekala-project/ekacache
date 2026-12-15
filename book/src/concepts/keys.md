@@ -58,6 +58,10 @@ For C and C++:
 - the arguments, normalised: `-o`, depfile options and the source path are taken out,
   paths are cleaned up lexically, and CMake's random `TryCompile-…`/`cmTC_…` names are
   masked;
+- inside a Nix build whose directory is not `/build`, that directory is written as `/build`
+  in the working directory, arguments and environment, so builds in different directories
+  share entries. `-D`/`-U` defines keep the real directory, because the program may read it
+  at run time ([C and C++](../builds/c-cpp.md#notes));
 - any flags `ec` itself injects (see [ekacache.json](../builds/driver-policy.md));
 - `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`, `OBJC_INCLUDE_PATH`, `GCC_EXEC_PREFIX`
   and `COMPILER_PATH`;
