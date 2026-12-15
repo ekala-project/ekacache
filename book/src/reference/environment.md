@@ -22,7 +22,9 @@ A variable set to the empty string is used as the empty string. For example,
 Other variables `ec` reads:
 
 - `NIX_BUILD_TOP` identifies the build for slot fairness. It must not be set to an empty or
-  whitespace value.
+  whitespace value. In cc and rustc modes an absolute value other than `/` or `/build` is
+  also written as `/build` in keys and stored depfiles, so builds in different directories
+  share entries ([Rust](../builds/rust.md), [C and C++](../builds/c-cpp.md#notes)).
 - `TMPDIR` is used for temporary files.
 - `GOCACHEPROG` is set by launcher-mode `go` if empty.
 - `NIX_REMOTE` is read by `ec nix-store`.
