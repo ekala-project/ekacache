@@ -396,3 +396,29 @@ fn admin_endpoint_and_drain_with_a_config() {
         "{lines:?}"
     );
 }
+
+/// ecd-store.md §Write-once results (adopted 2026-12-14): the local daemon keeps a result's
+/// first value, answers the PUT that would replace it `OK`, and still replaces a manifest.
+#[test]
+fn local_daemon_results_are_write_once() {
+    let bin = rust_ecd();
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let d = Daemon::start(
+        &bin,
+        root.path(),
+        &[("XDG_CACHE_HOME", cache.to_str().unwrap())],
+    );
+    let mut c = d.connect();
+    for (k, v) in [
+        (&b"o/k"[..], &b"good"[..]),
+        (b"o/k", b"evil"),
+        (b"m/k", b"one"),
+        (b"m/k", b"two"),
+    ] {
+        c.put(k, v);
+    }
+    assert_eq!(c.get(b"o/k").unwrap(), b"good");
+    assert_eq!(c.get(b"m/k").unwrap(), b"two");
+    assert!(d.stop().0.success());
+}

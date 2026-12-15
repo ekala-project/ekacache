@@ -238,7 +238,7 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
         }
     }
     // B2 (ecd-store.md §In-memory state)
-    let blocks: [(&str, &str, &str, Get); 5] = [
+    let blocks: [(&str, &str, &str, Get); 6] = [
         ("ekacache_store_blocks", "gauge", "block entries", |f| {
             f.blocks
         }),
@@ -265,6 +265,12 @@ fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
             "counter",
             "blocks whose zstd frame did not decode back to the block at PUT and were stored raw",
             |f| f.verify_errors,
+        ),
+        (
+            "ekacache_store_puts_dropped_total",
+            "counter",
+            "PUTs of a write-once key already stored, dropped",
+            |f| f.puts_dropped,
         ),
     ];
     // ecd-store.md §Put queue (adopted 2026-12-08)

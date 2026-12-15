@@ -4,6 +4,8 @@
 //! `spec/store.qnt` actions `doReserve`, `doWrite`, `doPublish`, `doFail`). This module writes
 //! value records (`putValue`) and holds the steps a span shares with them (`reserveRange`,
 //! `publish`'s failure path, `indexKey`); `spans` writes values longer than `INLINE_MAX` (B2).
+//! It also drops a PUT of a result that is already stored (§Write-once results, adopted
+//! 2026-12-14).
 //!
 //! The pack's size moves at reserve time, so later reservations go after this one while its
 //! value is still being written. The record's head (magic, lengths, time, writer, key) is
@@ -13,7 +15,8 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
 use super::pack::{Loc, Pack};
 use super::record::{
@@ -357,11 +360,64 @@ pub(crate) fn put(
     if writer.len() > usize::from(u8::MAX) {
         return Err(GoErr::msg("bad put"));
     }
+    let Some(_claim) = Claim::take(s, key) else {
+        return Ok(());
+    };
     if size > INLINE_MAX {
         return spans::put_blocks(s, key, size, &body, writer);
     }
     let r = reserve(s, key, size, writer)?;
     publish(s, r.write(body))
+}
+
+/// The keys that are write-once in a store that has them (`ecd-store.md` §Write-once results):
+/// results, whose key names one exact set of inputs, and content-addressed values. Manifests
+/// (`m/`), Go action entries (`go/a/`) and other keys may be replaced.
+#[must_use]
+pub fn is_write_once(key: &[u8]) -> bool {
+    [&b"o/"[..], b"e/", b"d/", b"r/", b"b/", b"go/o/"]
+        .iter()
+        .any(|p| key.starts_with(p))
+}
+
+/// A write-once key being stored by one PUT. Dropping it lets the next PUT of the key look
+/// again; by then a stored value is indexed, so that PUT is dropped.
+pub(crate) struct Claim<'a> {
+    s: &'a Shared,
+    key: Option<Box<[u8]>>,
+}
+
+impl<'a> Claim<'a> {
+    /// `None` when the PUT is to be dropped: the key is write-once and indexed, or another PUT
+    /// of it is being stored. Otherwise a claim on the key, if it is write-once.
+    pub(crate) fn take(s: &'a Shared, key: &[u8]) -> Option<Claim<'a>> {
+        if !s.write_once || !is_write_once(key) {
+            return Some(Claim { s, key: None });
+        }
+        let mut claims = s.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        if claims.contains(key) || s.read().index.contains_key(key) {
+            drop(claims);
+            s.puts_dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        claims.insert(key.into());
+        Some(Claim {
+            s,
+            key: Some(key.into()),
+        })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.s
+                .claims
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        }
+    }
 }
 
 /// A range reserved in the active pack by [`reserve_range`], its head written.

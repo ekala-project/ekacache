@@ -53,7 +53,7 @@ pub use record::{
     BLOCK_HEADER, HINT_BLOCK, HINT_HEADER, HINT_MAGIC, Hash, MAGIC, MAGIC_BLOCK, MAGIC_DEAD,
     MAGIC_RECIPE, MAGIC_SPAN, MAGIC_SPAN_DEAD, REC_HEADER, SPAN_HEADER,
 };
-pub use write::{Body, Reservation, Written, validate_put};
+pub use write::{Body, Reservation, Written, is_write_once, validate_put};
 
 use crate::goerr::GoErr;
 use crate::log::Logger;
@@ -112,6 +112,9 @@ pub struct StoreConfig {
     pub filter: Option<Filter>,
     /// the PUT queue's workers and limits (§Put queue)
     pub queue: QueueLimits,
+    /// result keys are write-once: a PUT of one already indexed is dropped (§Write-once
+    /// results, adopted 2026-12-14). The local role sets it; the central store does not.
+    pub write_once: bool,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -139,6 +142,7 @@ impl StoreConfig {
             force_copy: false,
             filter: None,
             queue: QueueLimits::default(),
+            write_once: false,
         }
     }
 }
@@ -171,6 +175,8 @@ pub struct StoreFigures {
     pub dangling: i64,
     /// blocks whose frame did not decode back at PUT and were stored raw (adopted 2026-12-08)
     pub verify_errors: i64,
+    /// PUTs of a write-once key already stored, dropped (adopted 2026-12-14)
+    pub puts_dropped: i64,
     /// the PUT queue now (§Put queue, adopted 2026-12-08)
     pub queue: QueueFigures,
 }
@@ -189,6 +195,7 @@ impl StoreFigures {
         self.block_raw_bytes += o.block_raw_bytes;
         self.dangling += o.dangling;
         self.verify_errors += o.verify_errors;
+        self.puts_dropped += o.puts_dropped;
         self.queue.puts += o.queue.puts;
         self.queue.bytes += o.queue.bytes;
         self.queue.mem += o.queue.mem;
@@ -401,6 +408,11 @@ pub(crate) struct Shared {
     pub dangling: std::sync::atomic::AtomicI64,
     /// blocks whose frame did not decode back at PUT, stored raw (§Put step 2, 2026-12-08)
     pub verify_errors: std::sync::atomic::AtomicI64,
+    /// §Write-once results (adopted 2026-12-14): whether they are, the PUTs dropped, and the
+    /// write-once keys a PUT is storing now
+    pub write_once: bool,
+    pub puts_dropped: std::sync::atomic::AtomicI64,
+    pub claims: Mutex<std::collections::HashSet<Box<[u8]>>>,
     /// zstd compression contexts for block records, made at open
     pub zpool: zpool::Pool,
     /// PUTs answered but not yet stored (§Put queue)
@@ -578,6 +590,9 @@ impl Store {
             crc_errors: std::sync::atomic::AtomicI64::new(0),
             dangling: std::sync::atomic::AtomicI64::new(0),
             verify_errors: std::sync::atomic::AtomicI64::new(0),
+            write_once: cfg.write_once,
+            puts_dropped: std::sync::atomic::AtomicI64::new(0),
+            claims: Mutex::new(std::collections::HashSet::new()),
             zpool: zpool::Pool::new(),
             queue: queue::Queue::new(cfg.queue),
             inner: RwLock::new(Inner {
@@ -824,6 +839,12 @@ impl Store {
         self.shared.verify_errors.load(Ordering::Relaxed)
     }
 
+    /// PUTs of a write-once key already stored, dropped since the store opened
+    /// (`ecd-store.md` §Write-once results).
+    pub fn puts_dropped(&self) -> i64 {
+        self.shared.puts_dropped.load(Ordering::Relaxed)
+    }
+
     /// Everything `ecd-remote.md` §Metrics shows of a store.
     pub fn figures(&self) -> StoreFigures {
         let (blocks, block_bytes, block_raw_bytes) = {
@@ -845,6 +866,7 @@ impl Store {
             block_raw_bytes,
             dangling: self.dangling(),
             verify_errors: self.verify_errors(),
+            puts_dropped: self.puts_dropped(),
             queue: self.shared.queue.figures(),
         }
     }
