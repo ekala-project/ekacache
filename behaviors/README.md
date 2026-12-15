@@ -128,6 +128,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | A compressed block is checked when it is written: `putBlocks` decodes each new frame and compares it with the block, storing the block raw if it does not match (logged, `verify_errors`), and the record is built from bytes with the checked CRC. Framed GETs send stored frames without decoding them; raw GETs still decode and check the length | ecd-store.md §Put, §In-memory state, §Integrity; ecd-remote.md §Metrics | pack format unchanged. Blocks written before it were not checked at PUT: a framed GET sends them unchecked, and a receiver that cannot decode one treats it as a miss (`bad value`, ec-cache-client.md §GET) |
 | The local daemon answers a PUT once its body is read and queued, and worker threads store it afterwards (one key's PUTs in order). GET and HAS of a queued key wait for it, STATS waits for the PUTs queued before it, bodies past 64 MiB in memory are spooled, and a PUT that finds the queue full (1 GiB or 16 384 PUTs) waits, in turn, before its answer. A store that fails after the answer is logged as before but does not hang up; `Close` drains the queue; queue metrics | ecd-store.md §Put queue, §Close, §Durability; ecd-protocol.md §Pipelining and ordering, §PUT, §STATS, H6; ecd-daemon.md §Signals and shutdown; ecd-remote.md §Metrics | wire unchanged; a PUT's `OK` no longer means its value is in a pack: a crash of ecd loses the PUTs still queued. The central store is unchanged |
 
+## Adopted changes (signed off 2026-12-14)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| rustc keys are relocatable: `--extern name=path` is keyed as `--extern=<name>` (the rlib's InputId is already a field), and when `NIX_BUILD_TOP` is a directory other than `/build` it is masked to `/build` in keys, manifest paths and env values, resolved back at validation, and swapped in and out of stored dep-info files | ec-rustc-mode.md §Relocatable keys, §Argument classification, §Request key | `rs-schema=9`: every rustc entry of `rs-schema=8` misses once. cc and go modes unchanged |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps

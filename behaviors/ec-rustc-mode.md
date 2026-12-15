@@ -43,7 +43,7 @@ the first matching rule applies:
    | `--out-dir` | `out_dir = value` | none |
    | `--sysroot` | `sysroot = value` | `--sysroot=<value>` |
    | `--crate-name` | `crate_name = value` | `--crate-name=<value>` |
-   | `--extern` | if `value` contains `=`: append the text after the first `=` to `externs` | `--extern=<value>` |
+   | `--extern` | if `value` contains `=`: append the text after the first `=` to `externs` | `--extern=<value>`. Rust port: `--extern=<name>`, the text before the first `=`, when `value` contains `=` (§Relocatable keys) |
    | `--emit` | `has_dep_info \|= value contains "dep-info"` | `--emit=<value>` |
    | `-L` (only `-L x` or `-L=x`) | dropped | none |
 
@@ -93,14 +93,14 @@ Fields, in order (framing in `ec-keys.md`):
 
 | # | Field |
 |---|---|
-| 1 | `rs-schema=7` (C++). The Rust port MUST use `rs-schema=8` (adopted Q-RS-3) |
+| 1 | `rs-schema=7` (C++). The Rust port MUST use `rs-schema=9` (adopted Q-RS-3, then §Relocatable keys) |
 | 2 | `"rustc=" + ToolId(OnPath(rustc))` |
 | 3 | `"stdlib=" + StdlibIds(cache, rustc, sysroot)` |
 | 4 | `"cwd=" + Key(current_path())` |
 | 5 | `"src=" + Key(source)` (as spelled on the command line) |
 | 6… | `Key(a)` for each `a` in `key_args`, in argv order |
 | … | `"extern:" + (InputId(path) or "?")` for each path in `externs`, in order |
-| … | `CARGO_PKG_NAME=<v>`, `CARGO_PKG_VERSION=<v>`, `CARGO_CFG_TARGET_FEATURE=<v>`, `RUSTFLAGS=<v>`, `CARGO_ENCODED_RUSTFLAGS=<v>`: five fields, `<v>` = `Env(var)`, empty when unset |
+| … | `CARGO_PKG_NAME=<v>`, `CARGO_PKG_VERSION=<v>`, `CARGO_CFG_TARGET_FEATURE=<v>`, `RUSTFLAGS=<v>`, `CARGO_ENCODED_RUSTFLAGS=<v>`: five fields, `<v>` = `Env(var)`, empty when unset. Rust port: `MaskBuildTop(Env(var))` (§Relocatable keys) |
 | last | the source file's raw bytes |
 
 k1 text = `"rs/" + hex` (`keys.h`, `TestManifest`). The manifest key is `m/rs/<hex>`. Unlike cc
@@ -214,6 +214,43 @@ The restored `.d` file is byte-identical to the stored one. It is not rewritten 
 current `out_dir` or stem.
 
 ---
+
+## Relocatable keys
+
+**Adopted change (2026-12-14).** The C++ jig keyed `--extern` by its full `name=path` and spelt
+the build directory out, so a crate compiled in `/nix/var/nix/builds/nix-<pid>-<n>` (Nix on
+macOS, or any unsandboxed build) never matched the same crate compiled in another such
+directory. The Rust port MUST make these keys independent of where the build ran:
+
+1. **`--extern` by name.** For `--extern name=path` the key arg is `--extern=<name>`. The
+   rlib's contents are already in the key as its `extern:<InputId>` field, so the path adds
+   nothing but the directory. `--extern name` (no `=`) is keyed as before.
+2. **`BuildTop`.** `top = lexically_normal($NIX_BUILD_TOP)` with trailing `/` removed, when
+   `NIX_BUILD_TOP` is set, absolute, and `top` is neither `/` nor `/build`. Otherwise there is
+   no build top and nothing below applies; in a Linux sandbox (`/build`) keys are unchanged
+   apart from item 1.
+3. **`MaskBuildTop(text)`** replaces each *whole* occurrence of `top` with `/build`: one that
+   starts the text or follows one of `` ␠\t\n=:"',;( `` and ends the text or is followed by one
+   of `` /␠\t\n\\:"';,)]}>= ``. `UnmaskBuildTop` is the reverse, replacing whole occurrences
+   of `/build` with `top` under the same boundaries.
+4. **Keys.** In rustc mode `Store::Key(arg)` = `MaskBuildTop(` the `ec-keys.md` `Key(arg)` `)`.
+   This covers `cwd=`, `src=`, every `key_args` entry, and the path column of manifest inputs.
+   The five env fields use `MaskBuildTop(Env(var))`, and so do the values of tracked
+   `$env:NAME` manifest lines (Q-RS-3), both when stored and when compared at lookup.
+5. **Resolve.** Validating a manifest maps a stored path `/build` or `/build/…` back to
+   `top` or `top/…` before reading it.
+6. **Dep-info.** When storing, every packed file whose name ends in `.d` has
+   `MaskBuildTop` applied to its body. On a hit, `UnmaskBuildTop` is applied before unpacking,
+   so cargo reads paths in its own build directory. Other outputs are stored and restored
+   byte for byte.
+
+Because the key fields changed meaning, field 1 is `rs-schema=9`; entries written under
+`rs-schema=8` are not found. cc mode is unchanged: its replayed depfiles feed make directly,
+and masking them is not specified.
+
+Test vectors: `crates/ekacache-core/src/build_top.rs`,
+`crates/ekacache/src/rustc/key.rs` `relocatable_across_build_directories`,
+`crates/ekacache/src/rustc/pack.rs` `rewrite_dep_info_touches_only_dep_info`.
 
 ## Quirks
 
