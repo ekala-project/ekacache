@@ -499,6 +499,8 @@ fn open_local(sock: &[u8], log: &Logger, upstream: Option<Arc<Upstream>>) -> Loc
     let idents = Identities::new(&store_dir);
     let mut cfg = StoreConfig::new(tiers);
     cfg.logger = log.clone();
+    // ecd-store.md §Write-once results (adopted 2026-12-14)
+    cfg.write_once = true;
     let store = match Store::open(cfg) {
         Ok(s) => s,
         Err(e) => fatal(log, &e.text()),
