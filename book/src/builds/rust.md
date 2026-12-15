@@ -48,6 +48,8 @@ Inside a Nix build whose directory is not `/build` (Nix on macOS, or an unsandbo
 build in `/nix/var/nix/builds/nix-<pid>-<n>`), `ec` writes that directory as `/build` in
 the key and in the stored `.d` file, and puts the real directory back on a hit. So the same
 crate built twice in different build directories hits, as it does in a Linux sandbox.
+On macOS a proc-macro is a `.dylib` that records its own path, so `ec` identifies it by its
+contents without that path, its UUID and its signature.
 
 ## On a hit
 
