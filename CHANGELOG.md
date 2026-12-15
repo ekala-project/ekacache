@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- rustc keys no longer depend on the build directory: `--extern` is keyed by crate name and
-  content, and a `NIX_BUILD_TOP` other than `/build` is keyed as `/build`. Crates built in
-  different Nix build directories (macOS, unsandboxed builds) now share entries. rustc entries
-  from 0.2.0 miss once (`rs-schema=9`).
+- rustc and cc keys no longer depend on the build directory: `--extern` is keyed by crate name
+  and content, and a `NIX_BUILD_TOP` other than `/build` is keyed as `/build`. Crates and C
+  compiles in different Nix build directories (macOS, unsandboxed builds) now share entries.
+  rustc entries from 0.2.0 miss once (`rs-schema=9`), as do cc entries written outside `/build`.
 
 ## 0.2.0 (2026-12-10)
 

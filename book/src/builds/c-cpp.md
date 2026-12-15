@@ -84,9 +84,12 @@ filesystem with an error message not in the list above.
 
 ## Notes
 
-- **The working directory is part of the key.** In a Nix sandbox, `/build` keeps it stable.
-  Outside a sandbox, the same compile in two checkouts at different paths does not share
-  entries.
+- **The working directory is part of the key.** Inside a Nix build, `ec` writes the build
+  directory as `/build` in keys and stored depfiles, so builds share entries whether they run
+  in a Linux sandbox's `/build` or in a fresh `/nix/var/nix/builds/nix-<pid>-<n>` (macOS).
+  A hit from another build directory keeps that directory in the object's debug info and in
+  replayed warnings. Outside Nix, the same compile in two checkouts at different paths does
+  not share entries.
 - **Environment variables.** Only `CPATH`, `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH`,
   `OBJC_INCLUDE_PATH`, `GCC_EXEC_PREFIX` and `COMPILER_PATH` are part of a compile's key.
   Links also include `LIBRARY_PATH` and nearly all `NIX_*` variables, because the
