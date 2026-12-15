@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- rustc keys no longer depend on the build directory: `--extern` is keyed by crate name and
+  content, and a `NIX_BUILD_TOP` other than `/build` is keyed as `/build`. Crates built in
+  different Nix build directories (macOS, unsandboxed builds) now share entries. rustc entries
+  from 0.2.0 miss once (`rs-schema=9`).
+
 ## 0.2.0 (2026-12-10)
 
 First release: the Rust rewrite of jig and jigd.
