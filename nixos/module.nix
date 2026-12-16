@@ -9,7 +9,10 @@
 # whose documented fields (ecd-remote.md §The config file, §Upstream §Config) are typed options.
 # An option left at null is not written, so ecd applies its own default.
 #
-#   imports = [ (import /path/to/ekacache { inherit pkgs; }).nixosModules.ekacache ];
+# The module applies ../overlay.nix, so `pkgs.ekacache` (ec) and `pkgs.ekacached` (ecd) exist in
+# the system's package set and nobody has to pass the packages in.
+#
+#   imports = [ /path/to/ekacache/nixos/module.nix ];
 #   services.ekacache.enable = true;
 {
   config,
@@ -31,9 +34,6 @@ let
   cfg = config.services.ekacache;
   format = pkgs.formats.json { };
   defaultSocket = "/nix/var/nix/ekacache/socket";
-
-  # the ekacache package and its ecd output, built with this system's pkgs
-  ekacachePkgs = import ../default.nix { inherit pkgs; };
 
   # --- types for the config file's values (ecd-remote.md §The config file) ---
 
@@ -300,15 +300,15 @@ in
 
     package = mkOption {
       type = types.package;
-      default = ekacachePkgs.ekacached;
-      defaultText = lib.literalExpression "(import <ekacache> { inherit pkgs; }).ekacached";
+      default = pkgs.ekacached;
+      defaultText = lib.literalExpression "pkgs.ekacached";
       description = "The package holding `bin/ecd`.";
     };
 
     clientPackage = mkOption {
       type = types.nullOr types.package;
       default = null;
-      example = lib.literalExpression "(import <ekacache> { inherit pkgs; }).ekacache";
+      example = lib.literalExpression "pkgs.ekacache";
       description = "If set, this package (holding `bin/ec`) is added to `environment.systemPackages`.";
     };
 
@@ -413,141 +413,145 @@ in
     };
   };
 
-  config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = cfg.local.enable || hasListen;
-        message = "services.ekacache: with local.enable = false, settings.listen needs at least one listener";
-      }
-      {
-        assertion = cfg.local.enable || !(settings ? upstream);
-        message = "services.ekacache: settings.upstream needs the local role (local.enable = true)";
-      }
-      {
-        assertion = !hasListen || settings ? store;
-        message = "services.ekacache: settings.listen needs settings.store";
-      }
-      {
-        assertion =
-          !(settings ? upstream)
-          || (
-            builtins.length settings.upstream.servers >= 1 && builtins.length settings.upstream.servers <= 16
+  # unconditional, so pkgs.ekacache is there even with the service off (e.g. for clientPackage)
+  config = lib.mkMerge [
+    { nixpkgs.overlays = [ (import ../overlay.nix) ]; }
+    (mkIf cfg.enable {
+      assertions = [
+        {
+          assertion = cfg.local.enable || hasListen;
+          message = "services.ekacache: with local.enable = false, settings.listen needs at least one listener";
+        }
+        {
+          assertion = cfg.local.enable || !(settings ? upstream);
+          message = "services.ekacache: settings.upstream needs the local role (local.enable = true)";
+        }
+        {
+          assertion = !hasListen || settings ? store;
+          message = "services.ekacache: settings.listen needs settings.store";
+        }
+        {
+          assertion =
+            !(settings ? upstream)
+            || (
+              builtins.length settings.upstream.servers >= 1 && builtins.length settings.upstream.servers <= 16
+            );
+          message = "services.ekacache: settings.upstream.servers needs 1 to 16 entries";
+        }
+        {
+          assertion = (upstreamTls ? cert) == (upstreamTls ? key);
+          message = "services.ekacache: settings.upstream.tls.cert and .key go together";
+        }
+        {
+          assertion = lib.all (i: i ? token_sha256 || i ? cert_dns || i ? cert_sha256) (
+            settings.identities or [ ]
           );
-        message = "services.ekacache: settings.upstream.servers needs 1 to 16 entries";
-      }
-      {
-        assertion = (upstreamTls ? cert) == (upstreamTls ? key);
-        message = "services.ekacache: settings.upstream.tls.cert and .key go together";
-      }
-      {
-        assertion = lib.all (i: i ? token_sha256 || i ? cert_dns || i ? cert_sha256) (
-          settings.identities or [ ]
-        );
-        message = "services.ekacache: every identity in settings.identities needs token_sha256, cert_dns or cert_sha256";
-      }
-      {
-        assertion =
-          let
-            names = map (i: i.name) (settings.identities or [ ]);
-          in
-          lib.length names == lib.length (lib.unique names);
-        message = "services.ekacache: the names in settings.identities must be unique";
-      }
-    ];
+          message = "services.ekacache: every identity in settings.identities needs token_sha256, cert_dns or cert_sha256";
+        }
+        {
+          assertion =
+            let
+              names = map (i: i.name) (settings.identities or [ ]);
+            in
+            lib.length names == lib.length (lib.unique names);
+          message = "services.ekacache: the names in settings.identities must be unique";
+        }
+      ];
 
-    # ecd serves a build only if its primary group is nixbld (ecd-daemon.md §Peer
-    # authentication), or its uid is in nix's auto-allocated range
-    warnings = optional (cfg.local.enable && buildUsersGroup != "nixbld") ''
-      services.ekacache: nix.settings.build-users-group is "${buildUsersGroup}", but ecd only
-      serves build users whose primary group is "nixbld" (or auto-allocated uids). Builds will
-      get no cache.
-    '';
+      # ecd serves a build only if its primary group is nixbld (ecd-daemon.md §Peer
+      # authentication), or its uid is in nix's auto-allocated range
+      warnings = optional (cfg.local.enable && buildUsersGroup != "nixbld") ''
+        services.ekacache: nix.settings.build-users-group is "${buildUsersGroup}", but ecd only
+        serves build users whose primary group is "nixbld" (or auto-allocated uids). Builds will
+        get no cache.
+      '';
 
-    users.users.ekacache = {
-      isSystemUser = true;
-      group = "ekacache";
-      description = "ekacache daemon";
-    };
-    users.groups.ekacache = { };
-
-    systemd.tmpfiles.settings.ekacache = lib.genAttrs writableDirs (dir: {
-      d = {
-        user = "ekacache";
+      users.users.ekacache = {
+        isSystemUser = true;
         group = "ekacache";
-        # build users traverse the socket's directory
-        mode = if dir == socketDir then "0755" else "0750";
+        description = "ekacache daemon";
       };
-    });
+      users.groups.ekacache = { };
 
-    nix.settings.extra-sandbox-paths = mkIf cfg.local.enable [ sandboxPath ];
+      systemd.tmpfiles.settings.ekacache = lib.genAttrs writableDirs (dir: {
+        d = {
+          user = "ekacache";
+          group = "ekacache";
+          # build users traverse the socket's directory
+          mode = if dir == socketDir then "0755" else "0750";
+        };
+      });
 
-    environment.systemPackages = optional (cfg.clientPackage != null) cfg.clientPackage;
+      nix.settings.extra-sandbox-paths = mkIf cfg.local.enable [ sandboxPath ];
 
-    networking.firewall.allowedTCPPorts =
-      optionals cfg.openFirewall listenPorts ++ optionals cfg.openAdminFirewall adminPorts;
+      environment.systemPackages = optional (cfg.clientPackage != null) cfg.clientPackage;
 
-    environment.etc."ekacache/ecd.json" = mkIf (settings != { }) { source = configFile; };
+      networking.firewall.allowedTCPPorts =
+        optionals cfg.openFirewall listenPorts ++ optionals cfg.openAdminFirewall adminPorts;
 
-    systemd.services.ekacache = {
-      description = "ekacache daemon (compile cache and job slots)";
-      wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
-      before = optional cfg.local.enable "nix-daemon.service";
-      # with a listener, a rebuild that changes only identities or limits reloads;
-      # anything else restarts (without a listener SIGHUP would terminate ecd)
-      restartTriggers =
-        if hasListen then [ (builtins.toJSON restartSettings) ] else optional (settings != { }) configFile;
-      reloadTriggers = optional hasListen configFile;
-      environment = env;
+      environment.etc."ekacache/ecd.json" = mkIf (settings != { }) { source = configFile; };
 
-      serviceConfig = {
-        ExecStart =
-          "${cfg.package}/bin/ecd" + lib.optionalString cfg.local.enable " ${lib.escapeShellArg cfg.socket}";
-        # SIGHUP reloads only with at least one listener; otherwise it terminates ecd
-        # (ecd-remote.md §Signals), so there is no reload then
-        ExecReload = mkIf hasListen "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
-        KillSignal = "SIGTERM";
-        # a second SIGTERM is ignored (Q-DAEMON-6); SIGKILL after the timeout is safe
-        TimeoutStopSec = lib.mkDefault stopTimeout;
-        # whatever the exit status (running-ecd.md §Example: a systemd unit)
-        Restart = "always";
-        RestartSec = "1s";
+      systemd.services.ekacache = {
+        description = "ekacache daemon (compile cache and job slots)";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        before = optional cfg.local.enable "nix-daemon.service";
+        # with a listener, a rebuild that changes only identities or limits reloads;
+        # anything else restarts (without a listener SIGHUP would terminate ecd)
+        restartTriggers =
+          if hasListen then [ (builtins.toJSON restartSettings) ] else optional (settings != { }) configFile;
+        reloadTriggers = optional hasListen configFile;
+        environment = env;
 
-        User = "ekacache";
-        Group = "ekacache";
-        UMask = "0027";
-        LimitNOFILE = 1048576;
+        serviceConfig = {
+          ExecStart =
+            "${cfg.package}/bin/ecd" + lib.optionalString cfg.local.enable " ${lib.escapeShellArg cfg.socket}";
+          # SIGHUP reloads only with at least one listener; otherwise it terminates ecd
+          # (ecd-remote.md §Signals), so there is no reload then
+          ExecReload = mkIf hasListen "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+          KillSignal = "SIGTERM";
+          # a second SIGTERM is ignored (Q-DAEMON-6); SIGKILL after the timeout is safe
+          TimeoutStopSec = lib.mkDefault stopTimeout;
+          # whatever the exit status (running-ecd.md §Example: a systemd unit)
+          Restart = "always";
+          RestartSec = "1s";
 
-        ReadWritePaths = writableDirs;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        CapabilityBoundingSet = "";
-        AmbientCapabilities = "";
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-          "AF_INET6"
-        ];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [
-          "@system-service"
-          "~@privileged"
-        ];
+          User = "ekacache";
+          Group = "ekacache";
+          UMask = "0027";
+          LimitNOFILE = 1048576;
+
+          ReadWritePaths = writableDirs;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          NoNewPrivileges = true;
+          CapabilityBoundingSet = "";
+          AmbientCapabilities = "";
+          RestrictAddressFamilies = [
+            "AF_UNIX"
+            "AF_INET"
+            "AF_INET6"
+          ];
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          SystemCallArchitectures = "native";
+          SystemCallFilter = [
+            "@system-service"
+            "~@privileged"
+          ];
+        };
       };
-    };
-  };
+    })
+  ];
 }

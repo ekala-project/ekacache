@@ -59,7 +59,8 @@ $ nix-build -A tests.nixos   # NixOS VM test of the module (Linux with KVM)
 ```
 
 `nixosModules.ekacache` in `default.nix` is a NixOS module (`services.ekacache`) for the local
-and central roles.
+and central roles. It applies `overlay.nix` (also `overlays.default`), which adds
+`pkgs.ekacache` and `pkgs.ekacached`.
 
 Or with cargo, inside `nix-shell`:
 

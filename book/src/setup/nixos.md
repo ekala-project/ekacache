@@ -4,20 +4,22 @@ The repository ships a NixOS module, `nixos/module.nix`, also available as
 `nixosModules.ekacache` from `default.nix`. It runs `ecd` as a systemd service, maps its socket
 into the build sandbox and writes the `EKACACHED_CONFIG` file for you.
 
+The module adds the repository's overlay, `overlay.nix`, to `nixpkgs.overlays`, so the
+system's package set has `pkgs.ekacache` (`ec`) and `pkgs.ekacached` (`ecd`), built with the
+system's nixpkgs. Importing the module is all it takes; there are no packages to pass in.
+Elsewhere, `overlays.default` from `default.nix` adds the same two packages.
+
 ## A build host
 
 ```nix
 { pkgs, ... }:
-let
-  ekacache = import /path/to/ekacache { inherit pkgs; };
-in
 {
-  imports = [ ekacache.nixosModules.ekacache ];
+  imports = [ /path/to/ekacache/nixos/module.nix ];
 
   services.ekacache = {
     enable = true;
     size = "100G";
-    clientPackage = ekacache.ekacache; # puts ec on PATH
+    clientPackage = pkgs.ekacache; # puts ec on PATH
   };
 }
 ```
@@ -114,8 +116,8 @@ All under `services.ekacache`:
 | Option | Default | Meaning |
 |---|---|---|
 | `enable` | `false` | run `ecd` |
-| `package` | this repository's `ekacached` | the package holding `bin/ecd` |
-| `clientPackage` | `null` | if set, added to `environment.systemPackages` (use the `ekacache` package for `ec`) |
+| `package` | `pkgs.ekacached` | the package holding `bin/ecd` |
+| `clientPackage` | `null` | if set, added to `environment.systemPackages` (`pkgs.ekacache` for `ec`) |
 | `local.enable` | `true` | serve the Unix socket and map it into the sandbox; `false` needs `settings.listen` |
 | `socket` | `/nix/var/nix/ekacache/socket` | the socket path on the host; builds always see the default path |
 | `cacheDir` | `/var/cache/ekacache` | `XDG_CACHE_HOME` |
