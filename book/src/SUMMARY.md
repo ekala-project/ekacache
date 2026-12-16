@@ -24,6 +24,7 @@
 - [Go](builds/go.md)
 - [Other toolchains](builds/other-toolchains.md)
 - [Toolchain packages and ekacache.json](builds/driver-policy.md)
+- [Getting the most from the cache](builds/best-practices.md)
 
 # Operating
 
