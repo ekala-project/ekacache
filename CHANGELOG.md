@@ -16,6 +16,8 @@
   key, because the program may read it at run time. A Rust crate that keeps a build path from
   `env!` as a run-time value is not detected: outside a Linux sandbox, a hit from another build
   directory gives it that other directory.
+- NixOS module: applies the new `overlay.nix`, so `pkgs.ekacache` and `pkgs.ekacached` exist
+  wherever the module is imported; `package` defaults to `pkgs.ekacached`.
 
 ## 0.2.0 (2026-12-10)
 
