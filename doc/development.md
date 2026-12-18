@@ -81,8 +81,10 @@ values at those average block sizes (KiB), with and without per-block zstd, and 
 the store today ([implementation/15](../implementation/15-block-store.md)). The logic is
 `ekacached::store::survey` and `store::chunk`, tested in `tests/survey.rs`.
 
-Two harnesses measure the store on real builds, outside Nix's sandbox; each script's header
-lists its knobs. `scripts/store-harness.sh` fills a private ecd through `rustcwrap` with cargo
+Three harnesses measure on real builds, outside Nix's sandbox; each script's header lists its
+knobs. `scripts/cc-harness.sh` measures ec's C/C++ hit rate on nixpkgs packages, with ec under
+the cc-wrapper and a private ecd: a warm rebuild, a dependency rebuilt with a new hash or
+renamed, a variant in between, and the local compilers compared. `scripts/store-harness.sh` fills a private ecd through `rustcwrap` with cargo
 builds across a version bump, with a crash and a reopen, then prints STATS and the `dups`
 report ([implementation/15](../implementation/15-block-store.md)). `scripts/delta-harness.sh`
 builds nixpkgs packages at two versions with gcc or clang and replays their objects through
