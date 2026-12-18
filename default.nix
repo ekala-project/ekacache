@@ -2,7 +2,8 @@
 #
 #   nix-build -A ekacache     # bin/ec and the mode symlink farm in libexec/ekacache; ecd in .ekacached
 #   nix-build -A ekacached    # bin/ecd
-#   nixosModules.ekacache     # the NixOS module (nixos/module.nix); it builds ecd with the system's pkgs
+#   nixosModules.ekacache     # the NixOS module (nixos/module.nix); it applies the overlay
+#   overlays.default          # adds pkgs.ekacache and pkgs.ekacached (overlay.nix)
 #   nix-build -A tests.nixos  # VM test of the module (nixos/test.nix; Linux with KVM)
 #
 # EKACACHE_STORE_DIR is a build-time constant of ec (keys and the default socket derive from it), so
@@ -137,6 +138,10 @@ in
   ekacached = ekacache.ekacached;
   default = ekacache;
   # not derivations, so nix-build without -A skips them
+  overlays = {
+    ekacache = import ./overlay.nix;
+    default = import ./overlay.nix;
+  };
   nixosModules = {
     ekacache = ./nixos/module.nix;
     default = ./nixos/module.nix;

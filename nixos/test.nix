@@ -8,7 +8,8 @@
 #   §Make the socket visible to builds; ecd-daemon.md §Peer authentication);
 # - `systemctl reload` reloads (ecd-remote.md §Reload);
 # - `systemctl stop` drains and exits 0 before TimeoutStopSec (§Drain);
-# - a host whose central server is gone answers MISS (§Breaker).
+# - a host whose central server is gone answers MISS (§Breaker);
+# - the module's overlay provides pkgs.ekacache, so clientPackage puts ec on PATH.
 #
 #   nix-build -A tests.nixos
 {
@@ -49,13 +50,15 @@ let
   '';
 
   builder =
-    { nodes, ... }:
+    { nodes, pkgs, ... }:
     {
       imports = [ ./module.nix ];
       services.ekacache = {
         enable = true;
         # an integer budget is GiB (the module writes EKACACHED_SIZE=2)
         size = 2;
+        # from the module's overlay
+        clientPackage = pkgs.ekacache;
         settings = {
           upstream = {
             servers = [ "${nodes.central.networking.primaryIPAddress}:7643" ];
@@ -83,6 +86,8 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "ekacache";
+  # the module adds its overlay to nixpkgs.overlays
+  node.pkgsReadOnly = false;
 
   nodes = {
     central = {
@@ -146,6 +151,7 @@ pkgs.testers.runNixOSTest {
             b.wait_for_unit("ekacache.service")
             b.wait_for_file(sock)
             b.succeed(f"test \"$(stat -c %a {sock})\" = 666")
+            b.succeed("ec --help >/dev/null")
 
     with subtest("admin endpoint over the network"):
         assert builder1.succeed("curl -fsS http://central:9643/healthz") == "ok\n"
