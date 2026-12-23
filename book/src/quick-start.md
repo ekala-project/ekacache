@@ -47,8 +47,16 @@ The last column of the log is the time in milliseconds.
 ## 4. Ask the daemon for statistics
 
 ```console
-$ printf 'STATS\n' | nc -U -w1 /tmp/ec-demo/socket
-gets=6 hits=3 puts=3 ids=0 slots=0 waiting=0 keys=3 packs=1 bytes=654 live=528
+$ result/bin/ec stats
+ecd at /tmp/ec-demo/socket
+
+Lookups:  6 gets, 3 hits (50.0%), 3 puts
+Slots:    0 in use, 0 waiting
+
+Store:
+  Entries:      3 in 1 pack
+  On disk:      654 B
+  Live:         528 B of 654 B (80.7%)
 ```
 
 Each compile stores and looks up several entries (its manifest, the object file and the
