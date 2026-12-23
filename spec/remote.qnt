@@ -1,14 +1,20 @@
 // -*- mode: Bluespec; -*-
 /**
- * The local ecd's upstream (behaviors/ecd-remote.md §Upstream and §Read-ahead): several hosts,
- * each a local ecd with its own store and identity, share one central server that keeps each
- * writer's entries in a namespace. What the model pins:
+ * The local ecd's upstream (behaviors/ecd-remote.md §Upstream and §Read-ahead) and its local
+ * sockets (§Local sockets and namespaces): several hosts, each a local ecd with its own store
+ * and identity, share one central server that keeps each writer's entries in a namespace. On a
+ * host, the command line's socket reads and writes `main`; extra sockets read `main` (and a
+ * scratch namespace) and write scratch or nothing. What the model pins:
  *
  *  - no cross-namespace poisoning: a value a host holds came from its own builds or from a
  *    namespace in its read list, and the central store holds a value under a namespace only
  *    if an identity with that write namespace uploaded it. An upload is the uploader's word,
  *    not the builder's: a dev host that backfilled a CI value and had the key queued uploads
  *    that value under `dev` (the uploader reads values back from its local store);
+ *  - no local poisoning: whatever builds on an untrusted socket do, `main` on every host, the
+ *    central store and every answer on a socket that does not read scratch hold only values
+ *    built on a trusted (command line) socket; scratch holds only this host's untrusted builds.
+ *    A read-only socket's miss still reads through and fills `main` (N-D4);
  *  - the upload queue stays within its bound and holds each key once;
  *  - read-ahead and coalescing: within one process a key is fetched by at most one batch at a
  *    time, every key marked "being fetched" belongs to a batch in flight, and every request
@@ -22,8 +28,12 @@
  *    independent, so several servers are several copies of this model.
  *  - Time is abstract: a deadline passing is the action `batchFail`/`uploadFail`, allowed at
  *    any moment, and the breaker's period ending is `breakerTimer`.
- *  - Local PUTs are a host action (`ecPut`), not requests on a connection; `Other` stands for
- *    every request that is not a GET (it clears the read-ahead memory).
+ *  - Local PUTs are an action of a connection's socket (`ecPut`), not pipelined requests;
+ *    `Other` stands for every request that is not a GET (it clears the read-ahead memory).
+ *  - Values are opaque: a manifest is a value like any other, so the manifest redirect
+ *    (implementation/18) is one more untrusted value reaching `main`, which `mainTrusted`
+ *    rules out. Which socket a build gets is Nix's choice (the sandbox mapping), outside the
+ *    model: a connection's socket is fixed.
  *  - HAS read-ahead has the same shape without the backfill and is not modelled. Identity
  *    reloads and the central store's crash recovery belong to R2.
  *
@@ -34,10 +44,22 @@
 module remote {
   // ---- constants --------------------------------------------------------------------------
 
+  // Flip parameter: false is ecd before local namespaces, where every socket wrote `main`
+  // (as if an untrusted build reached the command line's socket); `mainTrusted` then fails
+  pure val SEPARATE_NAMESPACES = true
+
   pure val HOSTS = Set("h1", "h2", "h3")
-  // connections to each local ecd: h2 has two, so two GETs of one key can coalesce
-  pure val CONN_HOST = Map("h1a" -> "h1", "h2a" -> "h2", "h2b" -> "h2", "h3a" -> "h3")
+  // connections to each local ecd: h2 has two on one socket, so two GETs of one key can
+  // coalesce; h1p is an untrusted build with scratch on CI host h1, h2r a read-only one on h2
+  pure val CONN_HOST = Map(
+    "h1a" -> "h1", "h1p" -> "h1", "h2a" -> "h2", "h2b" -> "h2", "h2r" -> "h2", "h3a" -> "h3")
   pure val CONNS = CONN_HOST.keys()
+  // §Local sockets and namespaces: "cmd" is the command line's socket, "pr" a `local` socket
+  // with read ["main", "scratch"] and write "scratch", "ro" one with the defaults
+  pure val CONN_SOCK = Map(
+    "h1a" -> "cmd", "h1p" -> "pr", "h2a" -> "cmd", "h2b" -> "cmd", "h2r" -> "ro", "h3a" -> "cmd")
+  pure val SOCK_READ = Map("cmd" -> ["main"], "pr" -> ["main", "scratch"], "ro" -> ["main"])
+  pure val SOCK_WRITE = Map("cmd" -> "main", "pr" -> "scratch", "ro" -> "")
   // identities: h1 is trusted CI; h2 a developer reading CI first; h3 read-only
   pure val READ = Map("h1" -> ["ci"], "h2" -> ["ci", "dev"], "h3" -> ["ci"])
   pure val WRITE = Map("h1" -> "ci", "h2" -> "dev", "h3" -> "")
@@ -51,9 +73,9 @@ module remote {
 
   // ---- types ------------------------------------------------------------------------------
 
-  // a value, the host whose build produced it, and the namespace it was fetched from ("" for
-  // the host's own build)
-  type Val = { v: int, origin: str, via: str }
+  // a value, the host whose build produced it, the namespace it was fetched from ("" for the
+  // host's own build), and the socket that build used
+  type Val = { v: int, origin: str, via: str, built: str }
   // a central entry and the host that uploaded it
   type Entry = { value: Val, by: str }
   type MaybeVal = Some(Val) | None
@@ -68,7 +90,9 @@ module remote {
   var memo: str -> Set[str]              // per connection: keys already asked (§Read-ahead)
   var inflight: str -> List[str]         // per connection: its batch's keys not yet answered
   var fetching: str -> Set[str]          // per host: keys "being fetched by this process"
-  var local: str -> (str -> Val)         // per host: the local store
+  var local: str -> (str -> Val)         // per host: the local store (`main`)
+  var scratch: str -> (str -> Val)       // per host: the scratch namespace's store
+  var ldenied: str -> int                // per host: local_puts_denied
   var central: str -> (str -> Entry)     // per namespace: the central store
   var queue: str -> List[str]            // per host: the write-behind queue
   var dropped: str -> int                // per host: up_dropped
@@ -83,6 +107,10 @@ module remote {
   pure def keyOf(r: Req): str = match r { | Get(k) => k | Other => "" }
   pure def toSet(l: List[str]): Set[str] = l.foldl(Set(), (s, x) => s.union(Set(x)))
   pure def has(m: str -> Val, k: str): bool = m.keys().contains(k)
+  pure def readsScratch(c: str): bool = {
+    val r = SOCK_READ.get(CONN_SOCK.get(c))
+    r.indices().exists(i => r[i] == "scratch")
+  }
   pure def without(m: str -> Val, k: str): str -> Val =
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
 
@@ -148,22 +176,38 @@ module remote {
     answered' = answered, memo' = memo, inflight' = inflight, fetching' = fetching,
     local' = local, central' = central, queue' = queue, dropped' = dropped, denied' = denied,
     breaker' = breaker, up' = up, nextV' = nextV,
+    scratch' = scratch, ldenied' = ldenied,
   }
 
-  // §Write-behind: a local PUT that replied OK is queued unless queued already, denied, or full
-  action ecPut(h: str, k: str): bool = all {
-    nextV < MAXV,
-    local' = local.set(h, local.get(h).put(k, { v: nextV, origin: h, via: "" })),
-    nextV' = nextV + 1,
-    if (denied.get(h) or queue.get(h).indices().exists(i => queue.get(h)[i] == k)) all {
-      queue' = queue, dropped' = dropped,
-    } else if (queue.get(h).length() >= QMAX) all {
-      queue' = queue, dropped' = dropped.set(h, dropped.get(h) + 1),
-    } else all {
-      queue' = queue.set(h, queue.get(h).append(k)), dropped' = dropped,
-    },
-    pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
-    fetching' = fetching, central' = central, denied' = denied, breaker' = breaker, up' = up,
+  // a PUT on c's socket: stored in its write namespace, or read and dropped (N-D3). Only a PUT
+  // into `main` is queued (§Write-behind: queued unless queued already, denied, or full)
+  action ecPut(c: str, k: str): bool = {
+    val h = CONN_HOST.get(c)
+    val w = if (SEPARATE_NAMESPACES) SOCK_WRITE.get(CONN_SOCK.get(c)) else "main"
+    val v = { v: nextV, origin: h, via: "", built: CONN_SOCK.get(c) }
+    all {
+      nextV < MAXV,
+      nextV' = nextV + 1,
+      pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
+      fetching' = fetching, central' = central, denied' = denied, breaker' = breaker, up' = up,
+      if (w == "main") all {
+        local' = local.set(h, local.get(h).put(k, v)),
+        scratch' = scratch, ldenied' = ldenied,
+        if (denied.get(h) or queue.get(h).indices().exists(i => queue.get(h)[i] == k)) all {
+          queue' = queue, dropped' = dropped,
+        } else if (queue.get(h).length() >= QMAX) all {
+          queue' = queue, dropped' = dropped.set(h, dropped.get(h) + 1),
+        } else all {
+          queue' = queue.set(h, queue.get(h).append(k)), dropped' = dropped,
+        },
+      } else if (w == "scratch") all {
+        local' = local, scratch' = scratch.set(h, scratch.get(h).put(k, v)), ldenied' = ldenied,
+        queue' = queue, dropped' = dropped,
+      } else all {
+        local' = local, scratch' = scratch, ldenied' = ldenied.set(h, ldenied.get(h) + 1),
+        queue' = queue, dropped' = dropped,
+      },
+    }
   }
 
   action evict(h: str, k: str): bool = all {
@@ -172,6 +216,16 @@ module remote {
     pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
     fetching' = fetching, central' = central, queue' = queue, dropped' = dropped,
     denied' = denied, breaker' = breaker, up' = up, nextV' = nextV,
+    scratch' = scratch, ldenied' = ldenied,
+  }
+
+  action evictScratch(h: str, k: str): bool = all {
+    scratch.get(h).has(k),
+    scratch' = scratch.set(h, without(scratch.get(h), k)),
+    pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
+    fetching' = fetching, local' = local, central' = central, queue' = queue,
+    dropped' = dropped, denied' = denied, breaker' = breaker, up' = up, nextV' = nextV,
+    ldenied' = ldenied,
   }
 
   // ---- actions: the local ecd's connections -----------------------------------------------
@@ -192,6 +246,7 @@ module remote {
       breaker' = breaker.set(h, admitted(breaker.get(h))),
       pending' = pending, answered' = answered, local' = local, central' = central,
       queue' = queue, dropped' = dropped, denied' = denied, up' = up, nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
     }
   }
 
@@ -204,6 +259,7 @@ module remote {
       pending' = pending, answered' = answered, inflight' = inflight, fetching' = fetching,
       local' = local, central' = central, queue' = queue, dropped' = dropped,
       denied' = denied, breaker' = breaker, up' = up, nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
     }
   }
 
@@ -223,6 +279,7 @@ module remote {
       breaker' = if (rest == List()) breaker.set(h, onSuccess(breaker.get(h))) else breaker,
       pending' = pending, answered' = answered, memo' = memo, central' = central,
       queue' = queue, dropped' = dropped, denied' = denied, up' = up, nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
     }
   }
 
@@ -237,22 +294,28 @@ module remote {
       pending' = pending, answered' = answered, memo' = memo, local' = local,
       central' = central, queue' = queue, dropped' = dropped, denied' = denied, up' = up,
       nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
     }
   }
 
-  // a GET answered locally: a hit, or MISS when upstream was asked already or is skipped
+  // a GET answered locally: a hit, or MISS when upstream was asked already or is skipped.
+  // The read list is walked in order: `main` (with read-through) first, then scratch
   action answerGet(c: str, k: str): bool = {
     val h = CONN_HOST.get(c)
     val hit = local.get(h).has(k)
+    val scratchHit = readsScratch(c) and scratch.get(h).has(k)
     all {
       canAnswerGet(c, k),
       answered' = answered.set(c, answered.get(c).append(
-        if (hit) RVal(local.get(h).get(k)) else RMiss)),
+        if (hit) RVal(local.get(h).get(k))
+        else if (scratchHit) RVal(scratch.get(h).get(k))
+        else RMiss)),
       pending' = pending.set(c, pending.get(c).tail()),
       memo' = memo.set(c, memo.get(c).exclude(Set(k))),
       inflight' = inflight, fetching' = fetching, local' = local, central' = central,
       queue' = queue, dropped' = dropped, denied' = denied, breaker' = breaker, up' = up,
       nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
     }
   }
 
@@ -265,6 +328,7 @@ module remote {
     inflight' = inflight, fetching' = fetching, local' = local, central' = central,
     queue' = queue, dropped' = dropped, denied' = denied, breaker' = breaker, up' = up,
     nextV' = nextV,
+    scratch' = scratch, ldenied' = ldenied,
   }
 
   // ---- actions: the uploader --------------------------------------------------------------
@@ -277,6 +341,7 @@ module remote {
       queue' = queue.set(h, queue.get(h).tail()),
       pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
       fetching' = fetching, local' = local, up' = up, nextV' = nextV,
+      scratch' = scratch, ldenied' = ldenied,
       if (denied.get(h)) all {
         central' = central, dropped' = dropped, denied' = denied, breaker' = breaker,
       } else if (not(local.get(h).has(k)) or blocked(h)) all {
@@ -307,6 +372,7 @@ module remote {
     pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
     fetching' = fetching, local' = local, central' = central, queue' = queue,
     dropped' = dropped, denied' = denied, up' = up, nextV' = nextV,
+    scratch' = scratch, ldenied' = ldenied,
   }
 
   action setUp(u: bool): bool = all {
@@ -314,6 +380,7 @@ module remote {
     pending' = pending, answered' = answered, memo' = memo, inflight' = inflight,
     fetching' = fetching, local' = local, central' = central, queue' = queue,
     dropped' = dropped, denied' = denied, breaker' = breaker, nextV' = nextV,
+    scratch' = scratch, ldenied' = ldenied,
   }
 
   action init = all {
@@ -323,6 +390,8 @@ module remote {
     inflight' = CONNS.mapBy(_c => List()),
     fetching' = HOSTS.mapBy(_h => Set()),
     local' = HOSTS.mapBy(_h => Map()),
+    scratch' = HOSTS.mapBy(_h => Map()),
+    ldenied' = HOSTS.mapBy(_h => 0),
     central' = NAMESPACES.mapBy(_ns => Map()),
     queue' = HOSTS.mapBy(_h => List()),
     dropped' = HOSTS.mapBy(_h => 0),
@@ -339,8 +408,9 @@ module remote {
     any {
       ecSend(c, Get(k)),
       ecSend(c, Other),
-      ecPut(h, k),
+      ecPut(c, k),
       evict(h, k),
+      evictScratch(h, k),
       startBatch(c, k),
       coalesce(c, k),
       batchReply(c),
@@ -362,7 +432,28 @@ module remote {
   pure def soundFor(h: str, v: Val): bool = if (v.via == "") v.origin == h else reads(h, v.via)
 
   val noCrossNamespacePoisoning = HOSTS.forall(h =>
-    local.get(h).keys().forall(k => soundFor(h, local.get(h).get(k))))
+    local.get(h).keys().forall(k => soundFor(h, local.get(h).get(k)))
+      and scratch.get(h).keys().forall(k => soundFor(h, scratch.get(h).get(k))))
+
+  // §Local sockets and namespaces: only builds on a trusted socket reach `main`, so only they
+  // reach the central store and the answers of sockets that do not read scratch
+  pure def trusted(v: Val): bool = SOCK_WRITE.get(v.built) == "main"
+
+  val mainTrusted = HOSTS.forall(h =>
+    local.get(h).keys().forall(k => trusted(local.get(h).get(k))))
+
+  val centralTrusted = NAMESPACES.forall(ns =>
+    central.get(ns).keys().forall(k => trusted(central.get(ns).get(k).value)))
+
+  val trustedAnswersTrusted = CONNS.forall(c => not(readsScratch(c)) implies
+    answered.get(c).indices().forall(i =>
+      match answered.get(c)[i] { | RVal(v) => trusted(v) | _ => true }))
+
+  // scratch is host-local: never uploaded, never filled from upstream
+  val scratchLocal = HOSTS.forall(h => scratch.get(h).keys().forall(k => {
+    val v = scratch.get(h).get(k)
+    v.origin == h and v.via == "" and SOCK_WRITE.get(v.built) == "scratch"
+  }))
 
   val answersSound = CONNS.forall(c => answered.get(c).indices().forall(i =>
     match answered.get(c)[i] { | RVal(v) => soundFor(CONN_HOST.get(c), v) | _ => true }))
@@ -411,6 +502,7 @@ module remote {
   })
 
   val safety = noCrossNamespacePoisoning and answersSound and centralSound and trustedOrigin
+    and mainTrusted and centralTrusted and trustedAnswersTrusted and scratchLocal
     and queueBounded
     and fetchingOwned and oneFetchPerKey and progress
 
@@ -428,20 +520,27 @@ module remote {
   val witnessBreakerOpen = not(HOSTS.exists(h => breaker.get(h) == Open))
   val witnessDropped = not(HOSTS.exists(h => dropped.get(h) > 0))
   val witnessDenied = not(denied.get("h3"))
+  // an untrusted build is served its own earlier scratch value
+  val witnessScratchHit = not(answered.get("h1p").indices().exists(i =>
+    match answered.get("h1p")[i] { | RVal(v) => v.built == "pr" | _ => false }))
+  // a read-only socket is served a value read through from the central server
+  val witnessReadOnlyReadThrough = not(answered.get("h2r").indices().exists(i =>
+    match answered.get("h2r")[i] { | RVal(v) => v.via != "" | _ => false }))
+  val witnessLocalDenied = not(HOSTS.exists(h => ldenied.get(h) > 0))
 
   // ---- scenario tests ---------------------------------------------------------------------
 
   // h1 builds k1 and uploads it; h2's GET reads it through and keeps it
   run crossHostHitTest =
     init
-      .then(ecPut("h1", "k1"))
+      .then(ecPut("h1a", "k1"))
       .then(upload("h1"))
       .then(ecSend("h2a", Get("k1")))
       .then(startBatch("h2a", "k1"))
       .then(batchReply("h2a"))
       .then(answerGet("h2a", "k1"))
       .then(all {
-        assert(answered.get("h2a") == [RVal({ v: 0, origin: "h1", via: "ci" })]),
+        assert(answered.get("h2a") == [RVal({ v: 0, origin: "h1", via: "ci", built: "cmd" })]),
         assert(local.get("h2").get("k1").origin == "h1"),
         assert(safety),
         ecSend("h2a", Get("k1")),
@@ -457,25 +556,25 @@ module remote {
   // the dev host reads ci first: ci's value wins over its own namespace's
   run readOrderTest =
     init
-      .then(ecPut("h2", "k1"))
+      .then(ecPut("h2a", "k1"))
       .then(upload("h2"))
       .then(evict("h2", "k1"))
-      .then(ecPut("h1", "k1"))
+      .then(ecPut("h1a", "k1"))
       .then(upload("h1"))
       .then(ecSend("h2a", Get("k1")))
       .then(startBatch("h2a", "k1"))
       .then(batchReply("h2a"))
       .then(answerGet("h2a", "k1"))
       .then(all {
-        assert(answered.get("h2a") == [RVal({ v: 1, origin: "h1", via: "ci" })]),
+        assert(answered.get("h2a") == [RVal({ v: 1, origin: "h1", via: "ci", built: "cmd" })]),
         ecSend("h2a", Other),
       })
 
   // three pipelined GETs go up as one batch; the missing one is not asked again
   run readAheadTest =
     init
-      .then(ecPut("h1", "k1"))
-      .then(ecPut("h1", "k2"))
+      .then(ecPut("h1a", "k1"))
+      .then(ecPut("h1a", "k2"))
       .then(upload("h1"))
       .then(upload("h1"))
       .then(ecSend("h2a", Get("k1")))
@@ -502,7 +601,7 @@ module remote {
   // a second connection's GET of a key in flight waits, then is answered from the backfill
   run coalesceTest =
     init
-      .then(ecPut("h1", "k1"))
+      .then(ecPut("h1a", "k1"))
       .then(upload("h1"))
       .then(ecSend("h2a", Get("k1")))
       .then(ecSend("h2b", Get("k1")))
@@ -511,7 +610,7 @@ module remote {
       .then(all { assert(not(canAnswerGet("h2b", "k1"))), batchReply("h2a") })
       .then(answerGet("h2b", "k1"))
       .then(all {
-        assert(answered.get("h2b") == [RVal({ v: 0, origin: "h1", via: "ci" })]),
+        assert(answered.get("h2b") == [RVal({ v: 0, origin: "h1", via: "ci", built: "cmd" })]),
         answerGet("h2a", "k1"),
       })
 
@@ -540,16 +639,16 @@ module remote {
   // dev with ci's value; dev vouches for it, and readers of dev trust dev
   run reuploadTest =
     init
-      .then(ecPut("h1", "k1"))
+      .then(ecPut("h1a", "k1"))
       .then(upload("h1"))
-      .then(ecPut("h2", "k1"))
+      .then(ecPut("h2a", "k1"))
       .then(evict("h2", "k1"))
       .then(ecSend("h2a", Get("k1")))
       .then(startBatch("h2a", "k1"))
       .then(batchReply("h2a"))
       .then(upload("h2"))
       .then(all {
-        assert(central.get("dev").get("k1") == { value: { v: 0, origin: "h1", via: "ci" }, by: "h2" }),
+        assert(central.get("dev").get("k1") == { value: { v: 0, origin: "h1", via: "ci", built: "cmd" }, by: "h2" }),
         assert(safety),
         answerGet("h2a", "k1"),
       })
@@ -557,12 +656,72 @@ module remote {
   // a read-only host stops uploading after the first ERR denied
   run deniedTest =
     init
-      .then(ecPut("h3", "k1"))
+      .then(ecPut("h3a", "k1"))
       .then(upload("h3"))
-      .then(all { assert(denied.get("h3")), ecPut("h3", "k2") })
+      .then(all { assert(denied.get("h3")), ecPut("h3a", "k2") })
       .then(all {
         assert(queue.get("h3") == List()),
         assert(NAMESPACES.forall(ns => central.get(ns) == Map())),
         ecSend("h3a", Other),
+      })
+
+  // §Local sockets and namespaces: an untrusted build on h1's scratch socket stores into scratch
+  // and hits on it; the trusted socket never sees it, and it is never uploaded
+  run scratchTest =
+    init
+      .then(ecPut("h1p", "k1"))
+      .then(all {
+        assert(local.get("h1") == Map() and queue.get("h1") == List()),
+        ecSend("h1a", Get("k1")),
+      })
+      .then(startBatch("h1a", "k1"))
+      .then(batchReply("h1a"))
+      .then(answerGet("h1a", "k1"))
+      .then(all { assert(answered.get("h1a") == [RMiss]), ecSend("h1p", Get("k1")) })
+      .then(startBatch("h1p", "k1"))
+      .then(batchReply("h1p"))
+      .then(answerGet("h1p", "k1"))
+      .then(all {
+        assert(answered.get("h1p") == [RVal({ v: 0, origin: "h1", via: "", built: "pr" })]),
+        // the trusted build compiles k1 itself; main comes first in the scratch socket's order
+        ecPut("h1a", "k1"),
+      })
+      .then(ecSend("h1p", Get("k1")))
+      .then(answerGet("h1p", "k1"))
+      .then(all {
+        assert(answered.get("h1p")[1] == RVal({ v: 1, origin: "h1", via: "", built: "cmd" })),
+        assert(safety),
+        upload("h1"),
+      })
+      .then(all {
+        assert(central.get("ci").get("k1").value.built == "cmd"),
+        ecSend("h1a", Other),
+      })
+
+  // a read-only socket's PUTs are dropped; its misses read through and fill main (N-D4)
+  run readOnlyTest =
+    init
+      .then(ecPut("h1a", "k1"))
+      .then(upload("h1"))
+      .then(ecPut("h2r", "k1"))
+      .then(all {
+        assert(ldenied.get("h2") == 1),
+        assert(local.get("h2") == Map() and scratch.get("h2") == Map()),
+        assert(queue.get("h2") == List()),
+        ecSend("h2r", Get("k1")),
+      })
+      .then(startBatch("h2r", "k1"))
+      .then(batchReply("h2r"))
+      .then(answerGet("h2r", "k1"))
+      .then(all {
+        assert(answered.get("h2r") == [RVal({ v: 0, origin: "h1", via: "ci", built: "cmd" })]),
+        ecSend("h2a", Get("k1")),
+      })
+      // the trusted socket hits on the fill
+      .then(answerGet("h2a", "k1"))
+      .then(all {
+        assert(answered.get("h2a") == answered.get("h2r")),
+        assert(safety),
+        ecSend("h2a", Other),
       })
 }
