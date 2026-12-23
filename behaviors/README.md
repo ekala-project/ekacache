@@ -137,6 +137,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | cc keys are relocatable the same way: with a build directory other than `/build`, it is masked to `/build` in `Key` (cwd, src, key args, manifest paths), in the `LIBRARY_PATH=` and `env=` fields and a link's primary, and in stored depfiles (unmasked on replay). Embedded rpath and dynamic-linker args, `-D`/`-U` defines, objects, text outputs and stderr are unchanged. `MaskBuildTop` also counts a directory glued to an option (`-I<dir>`) as whole | ec-cc-mode.md §Relocatable keys; ec-rustc-mode.md §Relocatable keys | no change in `/build` (Linux sandboxes). Elsewhere cc keys change, so earlier entries miss once |
 | The local store keeps the first value of a result (`o/ e/ d/ r/`) or content-addressed key (`b/ go/o/`): a PUT of one already stored, or being stored, is dropped and still answered `OK`. Manifests, `go/a/` and other keys are replaced as before | ecd-store.md §Write-once results; ecd-remote.md §Metrics | wire, keys and on-disk format unchanged; ec unchanged. A changed value for a stored result no longer replaces it. The central store is unchanged (Q-REMOTE-2) |
 
+## Adopted changes (signed off 2026-12-23)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| `ec stats [--admin <ip:port>]` prints ecd's figures for a person: lookups and hit rate, slots, and per store the entries, tier bytes against budgets, live bytes as a share of pack bytes, the write queue, dropped duplicates and errors. They are read from the admin endpoint's `/metrics`, found through `--admin` or `admin_listen` in `EKACACHED_CONFIG` or (with `EKACACHE_SOCK` unset) `/etc/ekacache/ecd.json`, or else from the socket's `STATS`, with fewer figures. `stats` becomes an `ec` mode, and the usage text gains a line | ec-cache-commands.md §ec stats; ec-dispatch.md §Mode selection, §Usage text, §stats subcommand; environment.md §ec | ecd, the wire and keys unchanged. `ec stats`, or a symlink named `stats`, no longer reaches cc mode with a compiler named `stats` |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps
