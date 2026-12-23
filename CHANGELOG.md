@@ -4,6 +4,16 @@
 
 - `ec stats` shows `ecd`'s lookups and hit rate, slots and store use, from the admin endpoint
   when `admin_listen` is set, and otherwise from the socket.
+- Trusted and untrusted builds on one machine: the config's `local` section gives the local
+  `ecd` more Unix sockets, each with namespaces it reads and at most one it writes, and local
+  namespaces with their own budgets. A socket with no write namespace answers PUTs `OK` and
+  drops them. Only `main`, the usual store, is uploaded upstream. The NixOS module's `trust`
+  options map an untrusted socket into every build and install a `pre-build-hook` that gives
+  a trusted user's command the trusted socket. See the book's "Trusted and untrusted builds".
+  Without `local`, nothing changes.
+- Documented that write-once results do not stop a build from redirecting a cached compile:
+  a replaced manifest that lists nothing validates and points at a result key the build can
+  fill. The fix is to keep untrusted writers off the socket trusted builds read.
 - The local `ecd` never replaces a stored result: a PUT of an `o/`, `e/`, `d/`, `r/`, `b/` or
   `go/o/` key that is already stored is dropped (and still answered `OK`), so a build that can
   reach the socket can no longer overwrite an entry other builds replay. Manifests and Go action
