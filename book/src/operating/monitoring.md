@@ -2,7 +2,28 @@
 
 ## Daemon statistics
 
-Send `STATS` on the socket:
+[`ec stats`](../reference/ec-stats.md) gives a readable summary:
+
+```console
+$ ec stats
+ecd 0.2.0 at 127.0.0.1:9643, up 3d 4h
+
+Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts
+Slots:    6 of 16 in use, 0 waiting
+
+Store:
+  Entries:      41877 in 37 packs
+  Main tier:    8.2 GiB of 50.0 GiB (16.4%)
+  Live:         7.8 GiB of 8.2 GiB (95.4%)
+  Write queue:  empty
+  Duplicates:   120 dropped
+  Errors:       none
+```
+
+It reads the [admin endpoint](#metrics-and-health-checks) when `admin_listen` is set, and
+otherwise the socket's `STATS` line, which has fewer figures and, on Linux, needs `sudo`.
+
+The raw `STATS` line is one request on the socket:
 
 ```console
 $ printf 'STATS\n' | nc -U -w1 /nix/var/nix/ekacache/socket

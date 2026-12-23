@@ -43,6 +43,7 @@
 - [ecd](reference/ecd.md)
 - [ec cache](reference/ec-cache.md)
 - [ec slot](reference/ec-slot.md)
+- [ec stats](reference/ec-stats.md)
 - [ec nix-store](reference/ec-nix-store.md)
 - [ec reloc-fixup](reference/ec-reloc-fixup.md)
 - [Environment variables](reference/environment.md)
