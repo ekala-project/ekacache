@@ -9,7 +9,11 @@
 # - `systemctl reload` reloads (ecd-remote.md §Reload);
 # - `systemctl stop` drains and exits 0 before TimeoutStopSec (§Drain);
 # - a host whose central server is gone answers MISS (§Breaker);
-# - the module's overlay provides pkgs.ekacache, so clientPackage puts ec on PATH.
+# - the module's overlay provides pkgs.ekacache, so clientPackage puts ec on PATH;
+# - with `trust`, a build gets the untrusted socket and writes only its scratch namespace, the
+#   trusted pre-build-hook gives a trusted user's build the trusted socket, and the daemon ignores
+#   that hook from a user who is not trusted (book/src/setup/trusted-builds.md; ecd-remote.md
+#   §Local sockets and namespaces).
 #
 #   nix-build -A tests.nixos
 {
@@ -48,6 +52,28 @@ let
       args = [ "-c" "printf 'HELLO 2\\nGET o/vmtest\\n' | ''${socat}/bin/socat -t5 - UNIX-CONNECT:/nix/var/nix/ekacache/socket > $out" ];
     }
   '';
+
+  # a build that sends `requests` to the socket from inside the sandbox and keeps the replies;
+  # each name is a different derivation, so it is built again. A PUT body is followed directly
+  # by the next request: an empty line would be a malformed request, and ecd would hang up.
+  socketProbe =
+    name: requests:
+    pkgs.writeText "${name}.nix" ''
+      let
+        bash = builtins.storePath ${pkgs.bash};
+        socat = builtins.storePath ${pkgs.socat};
+      in
+      derivation {
+        name = "${name}";
+        system = "${pkgs.stdenv.hostPlatform.system}";
+        requests = ${builtins.toJSON requests};
+        builder = "''${bash}/bin/bash";
+        args = [ "-c" "printf %s \"$requests\" | ''${socat}/bin/socat -t5 - UNIX-CONNECT:/nix/var/nix/ekacache/socket > $out" ];
+      }
+    '';
+  untrustedProbe = socketProbe "ekacache-untrusted-probe" "HELLO 2\nGET o/trusted\nPUT o/untrusted 1\nuGET o/untrusted\n";
+  trustedProbe = socketProbe "ekacache-trusted-probe" "HELLO 2\nPUT o/fromtrusted 1\nt";
+  userProbe = socketProbe "ekacache-user-probe" "HELLO 2\nPUT o/fromuser 1\nx";
 
   builder =
     { nodes, pkgs, ... }:
@@ -127,14 +153,34 @@ pkgs.testers.runNixOSTest {
     };
     builder1 = builder;
     builder2 = builder;
+    # one host running trusted and untrusted builds (book/src/setup/trusted-builds.md)
+    shared = {
+      imports = [ ./module.nix ];
+      services.ekacache = {
+        enable = true;
+        size = 1;
+        trust = {
+          enable = true;
+          scratch = "untrusted";
+          scratchSize = "1G";
+        };
+      };
+      users.users.alice.isNormalUser = true;
+      environment.systemPackages = [ pkgs.socat ];
+      system.extraDependencies = [
+        pkgs.bash
+        pkgs.socat
+      ];
+      nix.settings.substituters = pkgs.lib.mkForce [ ];
+    };
   };
 
   testScript = ''
     sock = "/nix/var/nix/ekacache/socket"
 
     # protocol version 2 (ecd-protocol.md §HELLO): values are raw, as written here
-    def ask(machine, request):
-        out = machine.succeed(f"printf 'HELLO 2\\n{request}' | socat -t5 - UNIX-CONNECT:{sock}")
+    def ask(machine, request, path=sock):
+        out = machine.succeed(f"printf 'HELLO 2\\n{request}' | socat -t5 - UNIX-CONNECT:{path}")
         assert out.startswith("OK 2\n"), out
         return out[len("OK 2\n"):]
 
@@ -196,6 +242,34 @@ pkgs.testers.runNixOSTest {
     with subtest("a host without its central server answers MISS"):
         assert ask(builder1, "GET o/absent\\n") == "MISS\n"
         assert ask(builder1, "GET o/vmtest\\n") == "OK 5\nhello"
+
+    with subtest("trust: builds get the untrusted socket unless the trusted hook maps the other"):
+        shared.wait_for_unit("ekacache.service")
+        shared.wait_for_file(sock)
+        shared.wait_for_file("/nix/var/nix/ekacache-untrusted/socket")
+        shared.succeed(
+            "journalctl -u ekacache.service -o cat"
+            " | grep 'ekacache-untrusted/socket, read main untrusted, write untrusted' >/dev/null"
+        )
+        assert ask(shared, "PUT o/trusted 5\\nhello") == "OK\n"
+        build = "nix-build --option sandbox true --option substituters ''' --no-out-link"
+        # no hook: reads main, writes scratch, and main does not see it
+        out = shared.succeed(f"{build} ${untrustedProbe}").strip()
+        got = shared.succeed(f"cat {out}")
+        assert got == "OK 2\nOK 5\nhelloOK\nOK 1\nu", f"untrusted probe: {got!r}"
+        assert ask(shared, "GET o/untrusted\\n") == "MISS\n"
+        # root is a trusted user: its hook maps the trusted socket
+        hook = "--option pre-build-hook /etc/ekacache/trusted-pre-build-hook"
+        out = shared.succeed(f"{build} {hook} ${trustedProbe}").strip()
+        got = shared.succeed(f"cat {out}")
+        assert got == "OK 2\nOK\n", f"trusted probe: {got!r}"
+        assert ask(shared, "GET o/fromtrusted\\n") == "OK 1\nt"
+        # alice is not: the daemon drops her hook and the build stays untrusted
+        out = shared.succeed(f"su - alice -c \"{build} {hook} ${userProbe}\" 2>&1")
+        assert "ignoring the client-specified setting 'pre-build-hook'" in out, out
+        assert ask(shared, "GET o/fromuser\\n") == "MISS\n"
+        # it went to scratch, which the untrusted socket reads
+        assert ask(shared, "GET o/fromuser\\n", "/nix/var/nix/ekacache-untrusted/socket") == "OK 1\nx"
 
     with subtest("a build host drains on stop"):
         builder1.succeed("systemctl stop ekacache.service")

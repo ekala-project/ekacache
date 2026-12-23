@@ -2,8 +2,9 @@
 #
 # Implements the service side of behaviors/ecd-daemon.md (§Command line, §Environment, §Peer
 # authentication, §Signals and shutdown) and behaviors/ecd-remote.md (§Command line and
-# environment, §The config file, §Upstream, §Signals, §Reload, §Admin endpoint, §Drain). The unit
-# follows book/src/setup/running-ecd.md.
+# environment, §The config file, §Upstream, §Signals, §Reload, §Admin endpoint, §Drain, §Local
+# sockets and namespaces). The unit follows book/src/setup/running-ecd.md; `trust` follows
+# book/src/setup/trusted-builds.md.
 #
 # `settings` is the EKACACHED_CONFIG file in the style of NixOS RFC 42: a freeform JSON value
 # whose documented fields (ecd-remote.md §The config file, §Upstream §Config) are typed options.
@@ -209,7 +210,7 @@ let
       map clean v
     else
       v;
-  settings = lib.filterAttrs (
+  userSettings = lib.filterAttrs (
     n: v:
     !(
       lib.elem n [
@@ -220,6 +221,32 @@ let
       && (v == [ ] || v == { })
     )
   ) (clean cfg.settings);
+
+  # `trust` (book/src/setup/trusted-builds.md): the `local` section with one untrusted socket,
+  # read-only or writing its own namespace (ecd-remote.md §Local sockets and namespaces)
+  trust = cfg.trust;
+  trustLocal = {
+    namespaces = optionalAttrs (trust.scratch != null) {
+      ${trust.scratch} = optionalAttrs (trust.scratchSize != null) {
+        size = toString trust.scratchSize;
+      };
+    };
+    sockets = [
+      (
+        {
+          path = trust.untrustedSocket;
+        }
+        // optionalAttrs (trust.scratch != null) {
+          read = [
+            "main"
+            trust.scratch
+          ];
+          write = trust.scratch;
+        }
+      )
+    ];
+  };
+  settings = userSettings // optionalAttrs (cfg.local.enable && trust.enable) { local = trustLocal; };
 
   listen = settings.listen or [ ];
   hasListen = listen != [ ];
@@ -234,6 +261,7 @@ let
       "store"
       "upstream"
       "admin_listen"
+      "local"
     ]
   ) settings;
 
@@ -245,12 +273,10 @@ let
   # directories ecd writes, created before it starts (ProtectSystem=strict makes the rest
   # read-only)
   socketDir = dirOf cfg.socket;
+  untrustedDir = dirOf trust.untrustedSocket;
+  socketDirs = [ socketDir ] ++ optional trust.enable untrustedDir;
   localDirs = optionals cfg.local.enable (
-    [
-      socketDir
-      cfg.cacheDir
-    ]
-    ++ optional (cfg.coldDir != null) cfg.coldDir
+    socketDirs ++ [ cfg.cacheDir ] ++ optional (cfg.coldDir != null) cfg.coldDir
   );
   storeDirs =
     optional (settings ? store.dir) settings.store.dir
@@ -269,13 +295,23 @@ let
   # The socket's directory is mapped, so builds still see the socket after ecd restarts
   # (running-ecd.md §Make the socket visible to builds). A socket elsewhere is mapped to the
   # default in-sandbox path.
-  sandboxPath =
-    if cfg.socket == defaultSocket then
+  sandboxPathFor =
+    sock:
+    if sock == defaultSocket then
       dirOf defaultSocket
-    else if baseNameOf cfg.socket == "socket" then
-      "${dirOf defaultSocket}=${socketDir}"
+    else if baseNameOf sock == "socket" then
+      "${dirOf defaultSocket}=${dirOf sock}"
     else
-      "${defaultSocket}=${cfg.socket}";
+      "${defaultSocket}=${sock}";
+  # with `trust`, every build gets the untrusted socket unless a pre-build-hook says otherwise
+  sandboxPath = sandboxPathFor (if trust.enable then trust.untrustedSocket else cfg.socket);
+
+  # the pre-build-hook that gives a build the trusted socket: `nix build --option pre-build-hook
+  # /etc/ekacache/trusted-pre-build-hook` (honoured for trusted users only). Its entry replaces
+  # the global extra-sandbox-paths entry for the same target.
+  trustedHook = pkgs.writeShellScript "ekacache-trusted-pre-build-hook" ''
+    printf 'extra-sandbox-paths\n%s=%s\n\n' ${lib.escapeShellArg (dirOf defaultSocket)} ${lib.escapeShellArg socketDir}
+  '';
 
   env = lib.filterAttrs (_: v: v != null) (
     {
@@ -364,6 +400,62 @@ in
       description = "`EKACACHED_SLOTS`: the host-wide limit of concurrent compiles. Null keeps ecd's default, the number of CPUs ecd may run on.";
     };
 
+    trust = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Separate trusted and untrusted builds (the book's "Trusted and untrusted builds").
+          Builds get a second, untrusted socket by default: it reads the cache and does not
+          write what other builds replay. A build gets {option}`services.ekacache.socket`,
+          which reads and writes, only when its `nix` command passes
+          `--option pre-build-hook /etc/ekacache/trusted-pre-build-hook` as a trusted user.
+          Needs `nix.settings.sandbox = true`, and both sockets named `socket`.
+        '';
+      };
+
+      untrustedSocket = mkOption {
+        type = types.str;
+        default = "/nix/var/nix/ekacache-untrusted/socket";
+        description = ''
+          Path of the untrusted socket. Its directory is mapped to `${dirOf defaultSocket}` in
+          every build that the trusted hook does not map.
+        '';
+      };
+
+      scratch = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "untrusted";
+        description = ''
+          A local namespace for untrusted builds: their PUTs are stored there and their reads
+          search it after the trusted store, so a retried or re-pushed untrusted build hits on
+          its own earlier compiles. Trusted builds never read it. Null: untrusted builds only
+          read, and their PUTs are dropped.
+        '';
+      };
+
+      scratchSize = mkOption {
+        type = types.nullOr budget;
+        default = null;
+        example = "20G";
+        description = "The scratch namespace's budget, `<n>[M|G|T]`. Null keeps ecd's default, 10 GiB.";
+      };
+
+      trustedHook = mkOption {
+        type = types.path;
+        readOnly = true;
+        default = trustedHook;
+        defaultText = lib.literalExpression "a script printing the trusted socket's sandbox path";
+        description = ''
+          The pre-build-hook that maps the trusted socket into a build, also linked at
+          `/etc/ekacache/trusted-pre-build-hook`. Passed with `--option pre-build-hook`, it
+          covers only builds that run on this machine: Nix does not pass it on to remote
+          builders.
+        '';
+      };
+    };
+
     storeDir = mkOption {
       type = types.str;
       default = builtins.storeDir;
@@ -427,6 +519,24 @@ in
           message = "services.ekacache: settings.upstream needs the local role (local.enable = true)";
         }
         {
+          assertion = !(trust.enable && userSettings ? local);
+          message = "services.ekacache: trust.enable writes settings.local itself; set one or the other";
+        }
+        {
+          assertion =
+            !trust.enable
+            || (baseNameOf cfg.socket == "socket" && baseNameOf trust.untrustedSocket == "socket");
+          message = "services.ekacache: with trust.enable, socket and trust.untrustedSocket must both be named `socket`";
+        }
+        {
+          assertion = !trust.enable || socketDir != untrustedDir;
+          message = "services.ekacache: socket and trust.untrustedSocket need different directories";
+        }
+        {
+          assertion = !trust.enable || cfg.local.enable;
+          message = "services.ekacache: trust.enable needs the local role (local.enable = true)";
+        }
+        {
           assertion = !hasListen || settings ? store;
           message = "services.ekacache: settings.listen needs settings.store";
         }
@@ -460,11 +570,16 @@ in
 
       # ecd serves a build only if its primary group is nixbld (ecd-daemon.md §Peer
       # authentication), or its uid is in nix's auto-allocated range
-      warnings = optional (cfg.local.enable && buildUsersGroup != "nixbld") ''
-        services.ekacache: nix.settings.build-users-group is "${buildUsersGroup}", but ecd only
-        serves build users whose primary group is "nixbld" (or auto-allocated uids). Builds will
-        get no cache.
-      '';
+      warnings =
+        optional (cfg.local.enable && buildUsersGroup != "nixbld") ''
+          services.ekacache: nix.settings.build-users-group is "${buildUsersGroup}", but ecd only
+          serves build users whose primary group is "nixbld" (or auto-allocated uids). Builds will
+          get no cache.
+        ''
+        ++ optional (trust.enable && (config.nix.settings.sandbox or true) != true) ''
+          services.ekacache: trust.enable separates builds by what Nix mounts into the sandbox,
+          but nix.settings.sandbox is not true: an unsandboxed build can reach the trusted socket.
+        '';
 
       users.users.ekacache = {
         isSystemUser = true;
@@ -477,8 +592,8 @@ in
         d = {
           user = "ekacache";
           group = "ekacache";
-          # build users traverse the socket's directory
-          mode = if dir == socketDir then "0755" else "0750";
+          # build users traverse the sockets' directories
+          mode = if lib.elem dir socketDirs then "0755" else "0750";
         };
       });
 
@@ -490,6 +605,9 @@ in
         optionals cfg.openFirewall listenPorts ++ optionals cfg.openAdminFirewall adminPorts;
 
       environment.etc."ekacache/ecd.json" = mkIf (settings != { }) { source = configFile; };
+      environment.etc."ekacache/trusted-pre-build-hook" = mkIf (cfg.local.enable && trust.enable) {
+        source = trustedHook;
+      };
 
       systemd.services.ekacache = {
         description = "ekacache daemon (compile cache and job slots)";
