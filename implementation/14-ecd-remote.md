@@ -102,7 +102,7 @@ from less trusted builds out of the namespaces that trusted builds read. That is
 
 | Key | Content-addressed? | Trust |
 |---|---|---|
-| `m/<k1>` (manifest) | no: last write wins | a poisoned manifest can only point at k2 keys, which are checked against real identities, so the worst case is a miss |
+| `m/<k1>` (manifest) | no: last write wins | a manifest checks only the inputs it names: an empty one validates and points at a k2 its writer can fill, so whoever writes `m/` in a namespace also chooses what its readers replay (corrected 2026-12-23, [18](18-local-namespaces.md#write-once-results-do-not-protect-a-cached-compile)) |
 | `o/<k2>`, `e/<k2>`, `d/<k2>`, `r/<k2>` (results) | no: the key is the hash of the *inputs* | **AC-like**: whoever writes them chooses the object code every reader gets |
 | `go/a/…` (Go action) | no | AC-like |
 | `go/o/<hash>` (Go output), `b/<hash>` (blobs) | yes | CAS-like, but nobody re-hashes the value on read today |
@@ -314,7 +314,10 @@ upload queues, read-ahead batches, coalescing, the breaker, and server outages, 
 simulation in CI. `readOrder` and `localFirst` hold by construction in the model, so they
 are scenario tests. R2 put the store's reservations and torn records in `spec/store.qnt` (with
 `indexSound`, `sealAfterPublish` and a replay against the real store) rather than here. Still
-to come: `reloadIdentities`, and replaying `remote.qnt` traces against the daemons. The original outline:
+to come: `reloadIdentities`, and replaying `remote.qnt` traces against the daemons. Local
+sockets and namespaces (2026-12-23) added `mainTrusted`, `centralTrusted`,
+`trustedAnswersTrusted` and `scratchLocal`; see [18](18-local-namespaces.md#quint-model). The
+original outline:
 
 - **State.** Namespaces; identities with `read: List[NS]` and `write: NS | none`; a central
   map `(ns, key) -> (value, writer)`; per-host local maps; per-host upload queues with a

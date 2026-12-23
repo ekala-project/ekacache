@@ -137,4 +137,5 @@ The plan does not resolve these. Each blocks only the item named:
 | [15-block-store.md](15-block-store.md) | a content-addressed block store: decisions of 2026-12-04, the measurements, a design sketch (not adopted), phases B0–B4 |
 | [16-performance.md](16-performance.md) | performance review of 2026-12-08: where a hit spends its time, ranked improvements, the ones that need sign-off |
 | [17-delta-compression.md](17-delta-compression.md) | proposal, parked: store a value as a zstd delta against an earlier output of the same family; measurements on C, C++ and Rust, C0 results, design, phases C0–C4 (not adopted: saves storage, not time) |
+| [18-local-namespaces.md](18-local-namespaces.md) | trusted and untrusted builds on one host: the manifest redirect past write-once, where trust can come from in Nix, decisions of 2026-12-23, phases N1–N5 |
 | [STATUS.md](STATUS.md) | what is done per phase, test and performance results, decisions awaiting sign-off |

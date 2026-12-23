@@ -21,6 +21,13 @@ compression ([17-delta-compression.md](17-delta-compression.md)) is parked after
 measurement tools are in the tree (the `families`, `delta` and `sections` examples,
 `scripts/delta-harness.sh`, the `delta/` benchmarks), and nothing in ec or ecd uses them.
 
+**2026-12-23:** trusted and untrusted builds on one host, phase N1 of
+[18-local-namespaces.md](18-local-namespaces.md): extra Unix sockets with their own `read` and
+`write` namespaces, a store per local namespace, the NixOS `trust` options and a VM test of the
+trusted `pre-build-hook`, and `spec/remote.qnt` extended with local sockets (`mainTrusted`,
+`centralTrusted`, `trustedAnswersTrusted`, `scratchLocal`). N2 (manifest fall-through) is not
+started.
+
 Each phase lists its exit criterion from [README.md §Phases](README.md#phases), and what met it
 or what is still missing.
 
