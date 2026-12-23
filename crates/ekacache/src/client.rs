@@ -445,6 +445,16 @@ impl Client {
         ids
     }
 
+    /// `STATS` (`ecd-protocol.md §STATS`): the reply line without its `\n`, or `None` when ecd
+    /// hangs up first. Only `ec stats` asks (ADOPTED 2026-12-23, `ec-cache-commands.md §ec
+    /// stats`).
+    pub fn stats(&mut self) -> Option<Vec<u8>> {
+        if !self.send_all(b"STATS\n") {
+            return None;
+        }
+        self.recv_line()
+    }
+
     /// `AcquireSlot(b)`: `SLOT b`, blocking until the reply; `true` iff it is exactly `OK`.
     pub fn acquire_slot(&mut self, build: &[u8]) -> bool {
         if !self.connected() || !self.send_all(&line(&[b"SLOT ", build])) {

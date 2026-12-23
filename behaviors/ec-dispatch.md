@@ -83,6 +83,7 @@ usage: ec <mode> [args...]   or via a symlink named after the mode
   nix-store <args>      realise paths over the builder RPC socket
   cache get|put <key> <file>, get-dir|put-dir <key> <dir>
   slot <program> <args> run holding an ecd job slot
+  stats                 show ecd's lookups, store and slots
 
   EKACACHE_SOCK  ecd socket (default <store>/../var/nix/ekacache/socket)
   EKACACHE_LOG, EKACACHE_LOG_ARGS  per-invocation log files
