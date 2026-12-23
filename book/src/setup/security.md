@@ -27,13 +27,22 @@ on the machine.
 
 The local `ecd` never replaces a result it has stored. A PUT of a key that is already there
 (an object, its stderr, depfile or exit status, or a content-addressed blob) is dropped, and
-the client is still told it succeeded. A build cannot overwrite an entry that other builds
-already replay. `ekacache_store_puts_dropped_total` counts the dropped writes.
+the client is still told it succeeded. A build cannot overwrite a stored result itself.
+`ekacache_store_puts_dropped_total` counts the dropped writes.
 
-This narrows the attack; it does not remove it. A build can still store a crafted entry under
-a key that is not in the cache yet: a compile no build on the machine has run, or one whose
-entry was evicted. Filling the budget is enough to evict entries. The central server does not
-do this; there, [namespaces](central-cache.md) keep writers apart.
+This narrows the attack; it does not remove it:
+
+- A build can store a crafted entry under a key that is not in the cache yet: a compile no
+  build on the machine has run, or one whose entry was evicted. Filling the budget is enough
+  to evict entries.
+- A build can redirect a compile that *is* cached. Manifests are not write-once, and a
+  manifest only checks the inputs it lists. A build can replace a manifest with one that
+  lists nothing, which always passes and points at a result key no honest compile writes,
+  then store its own result there. Every later compile of that source replays it.
+
+The fix is to keep builds you don't trust from writing what trusted builds read. On one
+machine, see [Trusted and untrusted builds](trusted-builds.md); across machines, the central
+server's [namespaces](central-cache.md) keep writers apart.
 
 ## Who may connect (Linux)
 
@@ -66,7 +75,8 @@ directory accordingly.
 ## Recommendations
 
 - Run `ecd` only on single-tenant build machines, or where all users who can submit builds
-  are trusted equally.
+  are trusted equally. Otherwise, give untrusted builds a socket that can't write what
+  trusted builds replay: see [Trusted and untrusted builds](trusted-builds.md).
 - Don't expose the socket to remote builders that accept builds from untrusted users.
 - Run `ecd` as a dedicated user, not your own account, so that your interactive processes
   are not on the allow list.

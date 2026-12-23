@@ -126,12 +126,17 @@ All under `services.ekacache`:
 | `coldSize` | `null` (unbounded) | `EKACACHED_COLD_SIZE`, as `size` |
 | `slots` | `null` (the CPU count) | `EKACACHED_SLOTS` |
 | `storeDir` | `builtins.storeDir` | `NIX_STORE_DIR`, the tree `IDS` answers for |
+| `trust.enable` | `false` | give builds an untrusted socket by default and install the trusted hook ([Trusted and untrusted builds](trusted-builds.md)) |
+| `trust.untrustedSocket` | `/nix/var/nix/ekacache-untrusted/socket` | the untrusted socket's path on the host |
+| `trust.scratch` | `null` (read-only) | a local namespace untrusted builds write and read after `main` |
+| `trust.scratchSize` | `null` (10 GiB) | its budget, as `size` |
+| `trust.trustedHook` | (read-only) | the trusted `pre-build-hook`, also at `/etc/ekacache/trusted-pre-build-hook`; not passed on to remote builders |
 | `settings` | `{}` | the `EKACACHED_CONFIG` file; empty means none |
 | `openFirewall` | `false` | open the TCP ports of `settings.listen` |
 | `openAdminFirewall` | `false` | open the TCP port of `settings.admin_listen` |
 
-The local options (`socket`, `cacheDir`, `size`, `coldDir`, `coldSize`, `slots`, `storeDir`)
-have no effect with `local.enable = false`.
+The local options (`socket`, `cacheDir`, `size`, `coldDir`, `coldSize`, `slots`, `storeDir`,
+`trust`) have no effect with `local.enable = false`.
 
 ### `settings`
 
