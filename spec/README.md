@@ -18,7 +18,7 @@ the original C++ and Go implementation (under `legacy/` until commit `86ea083`).
 | `ecd_protocol.qnt` | the line protocol per connection: pipelining, reply shapes, hang up on malformed input | `jigd/main.go` | `ecd-protocol.md` |
 | `twokey.qnt` | soundness of the two-key (k1 manifest → k2 artifacts) cache, absent-path tracking | `jig/src/manifest.cc`, `cc_mode.cc` | `ec-keys.md`, `ec-cc-mode.md` |
 | `gocache.qnt` | GOCACHEPROG put/get over ecd with concurrent go commands and eviction | `jig/src/gocache_mode.cc` | `ec-gocacheprog.md` |
-| `remote.qnt` | the local ecd's upstream: namespaces and trust, read-through with backfill, read-ahead batches, coalescing, the breaker, write-behind | `crates/ekacached/src/upstream.rs` (new in the port) | `ecd-remote.md` §Upstream, §Read-ahead |
+| `remote.qnt` | the local ecd's upstream: namespaces and trust, read-through with backfill, read-ahead batches, coalescing, the breaker, write-behind; local sockets with their own namespaces, so untrusted builds never reach `main` | `crates/ekacached/src/upstream.rs`, `server/mod.rs` (new in the port) | `ecd-remote.md` §Upstream, §Read-ahead, §Local sockets and namespaces |
 | `builder_rpc.qnt` | the `ec nix-store` client of builder-rpc-v0 (Nix worker protocol 1.38 subset) against an arbitrary daemon | `jig/src/nix_store_mode.cc` | `ec-nix-store.md` |
 
 ## Running
@@ -68,6 +68,7 @@ is reachable, so the safety properties are not holding vacuously.
 | gocache | `witnessHit` | a get that returns a body |
 | builder_rpc | `witnessSubmitSuccess` | `submit` exits 0. Needs `--max-samples=200000` |
 | remote | `witnessCrossHostHit`, `witnessCoalesced`, `witnessBatch`, `witnessBreakerOpen`, `witnessDropped`, `witnessDenied` | a host served another host's build; a GET waiting on another connection's fetch; a batch of two keys in flight; an open breaker; a dropped upload; a read-only host's uploads denied |
+| remote | `witnessScratchHit`, `witnessReadOnlyReadThrough`, `witnessLocalDenied` | an untrusted build served its own scratch value; a read-only socket served a value read through from the central server; a PUT dropped on a read-only socket |
 
 `remote.qnt` is new with the port, so it has no legacy source, and no trace replay yet: its
 traces need a controllable clock and fault injection in the test harness. R2 modelled the
@@ -100,6 +101,7 @@ Design-assumption flags:
 |---|---|---|
 | `slotNesting.HONOR_EKACACHE_SLOT` | `true` | `false`: a child ec asks for a slot while its parent holds the only one, and `noNestedWait` is violated (deadlock) |
 | `twokey.ABSENT_LOG` | `true` | `false` (stock GCC, no `EKACACHE_ABSENT_LOG`): a header that appears earlier on the search path is not noticed, and `sound` is violated |
+| `remote.SEPARATE_NAMESPACES` | `true` | `false` (every socket writes `main`, as before local namespaces): an untrusted build's value reaches `main`, and `mainTrusted` is violated |
 | `twokey.MUTATE_DURING_COMPILE` | `false` | `true`: an input edited between the compiler reading it and ec hashing it gets cached under the wrong identity (the TOCTOU quirk), and `sound` is violated |
 
 The sizes (`LIMIT`, `BUDGET`, `PACK_LIMIT`, `MAX_IDS`, ...) are scaled-down stand-ins for the
