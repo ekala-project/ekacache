@@ -13,6 +13,7 @@
         ├─ store: append-only bitcask packs + hints, size tiers, demotion, eviction
         ├─ slots: host-wide compile slots, so N sandboxes × make -jN don't oversubscribe
         ├─ identities: IDS answers for store files
+        ├─ local sockets (optional): more sockets, each reading/writing its own namespaces
         └─ upstream (optional): read-through and write-behind to central servers
                 │  network protocol 1 over TCP + TLS 1.3 (ALPN ekacache/1), token or mTLS
                 ▼
@@ -75,6 +76,7 @@ All the state a mode reads (argv, env, store config, socket path) is captured on
 | network listeners: TLS, protocol 1, identities, limits, rate limits, drain | `net/` | ecd-remote §Network protocol, §Limits and timeouts, §Rate limits, §Drain | 14 |
 | sharded central store, purges | `central.rs` (over `store/`) | ecd-remote §Central store, §Purges | 14 |
 | upstream: read-through, write-behind, breaker, read-ahead | `upstream.rs` | ecd-remote §Upstream, §Read-ahead | 14 |
+| local sockets and namespaces: extra Unix sockets with `read`/`write` access, a store per namespace | `server/` (`Access`, `Ns`), `daemon.rs`, `config.rs` | ecd-remote §Local sockets and namespaces | 18 |
 | admin HTTP endpoint, Prometheus metrics | `admin.rs`, `metrics.rs` | ecd-remote §Admin endpoint, §Metrics | 14 |
 | accept-error backoff, Go durations | `backoff.rs` | ecd-remote §Accept errors | 14 |
 | record checksums | `crc32c.rs` | [ecd-store](../behaviors/ecd-store.md) §Integrity | 14 |

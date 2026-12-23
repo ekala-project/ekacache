@@ -141,12 +141,17 @@ pub fn render(src: &Sources) -> Vec<u8> {
         Val::Int(i64::from(src.draining.load(Ordering::SeqCst))),
     );
 
-    let mut stores: Vec<(&str, StoreFigures)> = Vec::new();
+    let mut stores: Vec<(String, StoreFigures)> = Vec::new();
     if let Some(l) = &src.local {
-        stores.push(("local", l.store.figures()));
+        stores.push(("local".to_owned(), l.store.figures()));
+        // §Local sockets and namespaces: each local namespace's store as `local/<name>`
+        for (name, store) in &l.namespaces {
+            let role = format!("local/{}", String::from_utf8_lossy(name));
+            stores.push((role, store.figures()));
+        }
     }
     if let Some(n) = &src.net {
-        stores.push(("central", n.store.figures()));
+        stores.push(("central".to_owned(), n.store.figures()));
     }
     if !stores.is_empty() {
         store_families(&mut o, &stores);
@@ -160,7 +165,7 @@ pub fn render(src: &Sources) -> Vec<u8> {
     o.into_bytes()
 }
 
-fn store_families(o: &mut String, stores: &[(&str, StoreFigures)]) {
+fn store_families(o: &mut String, stores: &[(String, StoreFigures)]) {
     type Get = fn(&StoreFigures) -> i64;
     let simple: [(&str, &str, &str, Get); 2] = [
         ("ekacache_store_keys", "gauge", "STATS keys", |f| {
@@ -337,6 +342,16 @@ fn local_families(o: &mut String, l: &Ctx) {
     ];
     for (name, kind, help, v) in rows {
         single(o, name, kind, help, Val::Int(v));
+    }
+    // §Local sockets and namespaces: only with sockets besides the command line's
+    if l.extra_sockets > 0 {
+        single(
+            o,
+            "ekacache_local_puts_denied_total",
+            "counter",
+            "PUTs dropped on a socket with no write namespace",
+            Val::Int(l.puts_denied()),
+        );
     }
     let Some(up) = &l.upstream else {
         return;

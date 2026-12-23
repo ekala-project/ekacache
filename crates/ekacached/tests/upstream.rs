@@ -302,6 +302,63 @@ fn a_put_on_one_host_is_a_hit_on_another() {
     assert_eq!(field(&cb.stats(), "keys"), 2);
 }
 
+/// §Local sockets and namespaces: a read-only socket's miss reads through and fills `main`;
+/// PUTs on it and on a scratch socket are never uploaded, and only `main`'s PUTs are.
+#[test]
+fn only_main_is_uploaded_and_read_only_sockets_read_through() {
+    use ekacached::server::{Access, Ns};
+    let files = Files::new();
+    let central = Central::start(&files, "127.0.0.1:0");
+    let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+    let cfg = upstream_cfg(&files, central.addr, "ci.token", "");
+    let b = InProc::with_upstream_and_namespaces(
+        move |log| Upstream::new(&cfg, log).unwrap(),
+        &["scratch"],
+    );
+    let ro = b.listen_with(
+        "ro",
+        Access {
+            read: vec![Ns::Main],
+            write: None,
+        },
+    );
+    let pr = b.listen_with(
+        "pr",
+        Access {
+            read: vec![Ns::Main, Ns::Extra(0)],
+            write: Some(Ns::Extra(0)),
+        },
+    );
+    let mut ca = a.connect();
+    ca.put(b"o/ci", b"from ci");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 1));
+
+    let mut cro = common::Client::connect_raw(&ro);
+    assert_eq!(cro.get(b"o/ci").unwrap(), b"from ci");
+    cro.put(b"o/planted", b"x");
+    let mut cpr = common::Client::connect_raw(&pr);
+    cpr.put(b"o/scratch", b"y");
+    assert_eq!(cpr.get(b"o/scratch").unwrap(), b"y");
+    let mut cb = b.connect();
+    // the read-only socket's fill went into main
+    let s = cb.stats();
+    assert_eq!((field(&s, "keys"), field(&s, "up_hits")), (1, 1), "{s}");
+    assert_eq!(cb.get(b"o/ci").unwrap(), b"from ci");
+    // a PUT on b's own socket is uploaded; the others never were
+    cb.put(b"o/b", b"z");
+    assert!(eventually(|| field(&cb.stats(), "up_puts") == 1));
+    let s = cb.stats();
+    assert_eq!(
+        (field(&s, "up_queued"), field(&s, "up_dropped")),
+        (0, 0),
+        "{s}"
+    );
+    assert_eq!(central_value(&central, b"o/planted"), None);
+    assert_eq!(central_value(&central, b"o/scratch"), None);
+    assert_eq!(central_value(&central, b"o/b").as_deref(), Some(&b"z"[..]));
+    assert_eq!(b.ctx.puts_denied(), 1);
+}
+
 /// §Local GET step 3 (B2): a fill is decoded before the local PUT; a body that does not decode
 /// is logged as `upstream fill <key>: bad value` and is `MISS`, and the server is not failed.
 #[test]
