@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ec stats` shows `ecd`'s lookups and hit rate, slots and store use, from the admin endpoint
+  when `admin_listen` is set, and otherwise from the socket.
 - The local `ecd` never replaces a stored result: a PUT of an `o/`, `e/`, `d/`, `r/`, `b/` or
   `go/o/` key that is already stored is dropped (and still answered `OK`), so a build that can
   reach the socket can no longer overwrite an entry other builds replay. Manifests and Go action
