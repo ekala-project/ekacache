@@ -5,9 +5,10 @@ use std::io::Write;
 use ekacache_core::env::Env;
 use ekacache_core::fspath;
 
-use crate::{Ctx, cache_cmd, cc, fixup, gocache, launcher, nix_store, rustc};
+use crate::{Ctx, cache_cmd, cc, fixup, gocache, launcher, nix_store, rustc, stats};
 
-/// The usage text, byte for byte (`main.cc:76-89`, `§Usage text`).
+/// The usage text, byte for byte (`main.cc:76-89`, `§Usage text`), with the `stats` line
+/// (ADOPTED 2026-12-23).
 pub const USAGE: &[u8] = b"usage: ec <mode> [args...]   or via a symlink named after the mode
        ec /path/to/<compiler> [args...]   launcher for gcc, clang, rustc or go
 
@@ -18,6 +19,7 @@ pub const USAGE: &[u8] = b"usage: ec <mode> [args...]   or via a symlink named a
   nix-store <args>      realise paths over the builder RPC socket
   cache get|put <key> <file>, get-dir|put-dir <key> <dir>
   slot <program> <args> run holding an ecd job slot
+  stats                 show ecd's lookups, store and slots
 
   EKACACHE_SOCK  ecd socket (default <store>/../var/nix/ekacache/socket)
   EKACACHE_LOG, EKACACHE_LOG_ARGS  per-invocation log files
@@ -65,6 +67,8 @@ pub fn dispatch(argv: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         b"nix-store" => nix_store::run(args, ctx),
         b"cache" => cache_cmd::run(args, ctx),
         b"slot" => cache_cmd::slot(args, ctx),
+        // ADOPTED 2026-12-23 (`ec-cache-commands.md §ec stats`): before, cc mode with `stats`
+        b"stats" => stats::run(args, ctx),
         b"gocacheprog" => gocache::run(ctx),
         b"rustcwrap" => rustc::run(args, ctx),
         b"reloc-fixup" => fixup::run(args, ctx),

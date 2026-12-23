@@ -18,6 +18,7 @@ pub mod nix_store;
 pub mod process;
 pub mod rustc;
 pub mod slot;
+pub mod stats;
 pub mod sys;
 pub mod twokey;
 pub mod util;
