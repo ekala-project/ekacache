@@ -6,9 +6,10 @@
 //! bytes, timeouts as `Duration`s. Every problem is one message, which the caller prints as
 //! `ecd: config <path>: <message>` (startup, exit 2) or logs as `reload <path>: <message>`.
 //! Paths in the file are JSON strings, so they are UTF-8 (Q-REMOTE-6). The `upstream` section is
-//! §Upstream §Config (R3a).
+//! §Upstream §Config (R3a). The `local` section is §Local sockets and namespaces (adopted
+//! 2026-12-23).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -34,6 +35,41 @@ pub struct Config {
     pub upstream: Option<UpstreamCfg>,
     /// the plain HTTP endpoint for metrics and health checks (§Admin endpoint, R4)
     pub admin_listen: Option<SocketAddr>,
+    /// more Unix sockets and the local namespaces they read and write (§Local sockets and
+    /// namespaces)
+    pub local: Option<LocalCfg>,
+}
+
+/// The name that means the local role's own store, the one `ecd <socket>` serves.
+pub const MAIN_NAMESPACE: &str = "main";
+/// Default `size` of a local namespace: 10 GiB.
+pub const DEFAULT_LOCAL_NS_SIZE: i64 = 10 << 30;
+
+/// The `local` section (§Local sockets and namespaces).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCfg {
+    /// the declared namespaces, sorted by name; `main` is never among them
+    pub namespaces: Vec<LocalNamespace>,
+    /// the sockets besides the one on the command line, in config order
+    pub sockets: Vec<LocalSocket>,
+}
+
+/// A local namespace: a store of its own with its own budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalNamespace {
+    pub name: String,
+    /// bytes, `0` = unbounded
+    pub size: i64,
+}
+
+/// A Unix socket of the local role and what its connections may read and write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSocket {
+    pub path: Vec<u8>,
+    /// namespaces GET and HAS search, in order (`main` or a declared namespace)
+    pub read: Vec<String>,
+    /// the namespace PUT stores into; `None`: PUTs are read, dropped and answered `OK`
+    pub write: Option<String>,
 }
 
 /// The local role's link to central servers (§Upstream).
@@ -145,6 +181,30 @@ struct RawConfig {
     limits: Option<RawLimits>,
     upstream: Option<RawUpstream>,
     admin_listen: Option<String>,
+    local: Option<RawLocal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLocal {
+    #[serde(default)]
+    namespaces: BTreeMap<String, RawLocalNamespace>,
+    #[serde(default)]
+    sockets: Vec<RawLocalSocket>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLocalNamespace {
+    size: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLocalSocket {
+    path: String,
+    read: Option<Vec<String>>,
+    write: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +345,7 @@ fn check(raw: RawConfig) -> Result<Config, String> {
                 .map_err(|_| format!("admin_listen address \"{a}\": want ip:port"))
         })
         .transpose()?;
+    let local = raw.local.map(check_local).transpose()?;
     Ok(Config {
         listen,
         store,
@@ -292,6 +353,51 @@ fn check(raw: RawConfig) -> Result<Config, String> {
         limits,
         upstream,
         admin_listen,
+        local,
+    })
+}
+
+/// §Local sockets and namespaces: names, budgets, paths, and every namespace a socket names
+/// declared (or `main`).
+fn check_local(l: RawLocal) -> Result<LocalCfg, String> {
+    let mut namespaces = Vec::new();
+    for (name, ns) in l.namespaces {
+        if name == MAIN_NAMESPACE {
+            return Err(format!("local namespace \"{name}\": reserved"));
+        }
+        if !good_namespace(&name) {
+            return Err(format!("local namespace \"{name}\": bad name"));
+        }
+        let section = format!("local namespace \"{name}\"");
+        let size = budget(&section, "size", ns.size.as_deref(), DEFAULT_LOCAL_NS_SIZE)?;
+        namespaces.push(LocalNamespace { name, size });
+    }
+    let known = |n: &str| n == MAIN_NAMESPACE || namespaces.iter().any(|ns| ns.name == n);
+    let mut paths = HashSet::new();
+    let mut sockets = Vec::new();
+    for s in l.sockets {
+        let p = &s.path;
+        if p.is_empty() || p.contains('\0') {
+            return Err(format!("local socket \"{p}\": bad path"));
+        }
+        if !paths.insert(p.clone()) {
+            return Err(format!("local socket \"{p}\": duplicate path"));
+        }
+        let read = s.read.unwrap_or_else(|| vec![MAIN_NAMESPACE.to_owned()]);
+        for n in read.iter().chain(&s.write) {
+            if !known(n) {
+                return Err(format!("local socket \"{p}\": unknown namespace \"{n}\""));
+            }
+        }
+        sockets.push(LocalSocket {
+            path: s.path.into_bytes(),
+            read,
+            write: s.write,
+        });
+    }
+    Ok(LocalCfg {
+        namespaces,
+        sockets,
     })
 }
 
@@ -754,6 +860,70 @@ mod tests {
             up(r#""servers": ["1.1.1.1:1"], "tls": {"ca": "c"}, "deadline_ms": 0"#),
             "upstream deadline_ms: out of range"
         );
+    }
+
+    #[test]
+    fn local_section() {
+        let c = Config::parse(
+            br#"{"local": {
+                 "namespaces": {"scratch": {"size": "2G"}, "pr": {}},
+                 "sockets": [
+                   {"path": "/run/u/socket", "read": ["main", "scratch"], "write": "scratch"},
+                   {"path": "/run/r/socket"}]}}"#,
+        )
+        .unwrap();
+        let l = c.local.unwrap();
+        assert_eq!(
+            l.namespaces,
+            vec![
+                LocalNamespace {
+                    name: "pr".into(),
+                    size: DEFAULT_LOCAL_NS_SIZE
+                },
+                LocalNamespace {
+                    name: "scratch".into(),
+                    size: 2 << 30
+                },
+            ]
+        );
+        assert_eq!(l.sockets[0].path, b"/run/u/socket");
+        assert_eq!(l.sockets[0].read, vec!["main", "scratch"]);
+        assert_eq!(l.sockets[0].write.as_deref(), Some("scratch"));
+        // defaults: read main, write nothing
+        assert_eq!(l.sockets[1].read, vec!["main"]);
+        assert_eq!(l.sockets[1].write, None);
+        assert_eq!(Config::parse(b"{}").unwrap().local, None);
+
+        let local = |body: &str| err(&format!(r#"{{"local": {{{body}}}}}"#));
+        assert_eq!(
+            local(r#""namespaces": {"main": {}}"#),
+            "local namespace \"main\": reserved"
+        );
+        assert_eq!(
+            local(r#""namespaces": {"Bad": {}}"#),
+            "local namespace \"Bad\": bad name"
+        );
+        assert_eq!(
+            local(r#""namespaces": {"s": {"size": "x"}}"#),
+            "local namespace \"s\" size \"x\": want <n>[M|G|T], 0 = unbounded"
+        );
+        assert_eq!(
+            local(r#""sockets": [{"path": ""}]"#),
+            "local socket \"\": bad path"
+        );
+        assert_eq!(
+            local(r#""sockets": [{"path": "/a"}, {"path": "/a"}]"#),
+            "local socket \"/a\": duplicate path"
+        );
+        assert_eq!(
+            local(r#""sockets": [{"path": "/a", "read": ["scratch"]}]"#),
+            "local socket \"/a\": unknown namespace \"scratch\""
+        );
+        assert_eq!(
+            local(r#""sockets": [{"path": "/a", "write": "x"}]"#),
+            "local socket \"/a\": unknown namespace \"x\""
+        );
+        assert!(local(r#""sockets": [{"path": "/a", "mode": 1}]"#).starts_with("unknown field"));
     }
 
     #[test]

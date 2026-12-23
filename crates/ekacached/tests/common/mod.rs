@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use ekacached::identity::Identities;
 use ekacached::log::{LogCapture, Logger};
 use ekacached::peer::Auth;
-use ekacached::server::{self, Ctx};
+use ekacached::server::{self, Access, Ctx};
 use ekacached::slots::Slots;
 use ekacached::store::{QueueLimits, Store, StoreConfig, Tier};
 use ekacached::upstream::Upstream;
@@ -302,22 +302,32 @@ impl InProc {
     }
 
     pub fn with_auth(slots: i64, auth: Auth) -> InProc {
-        InProc::build(slots, auth, None, QueueLimits::default())
+        InProc::build(slots, auth, None, QueueLimits::default(), &[])
     }
 
     /// A server whose store's PUT queue has these limits (`ecd-store.md` §Put queue).
     pub fn with_queue(queue: QueueLimits) -> InProc {
-        InProc::build(2, Auth::from_system(), None, queue)
+        InProc::build(2, Auth::from_system(), None, queue, &[])
     }
 
     /// A server whose local role has an upstream (`ecd-remote.md` §Upstream), made from the
     /// server's logger; its uploader runs on the server's runtime.
     pub fn with_upstream(make: impl FnOnce(Logger) -> Upstream) -> InProc {
+        InProc::with_upstream_and_namespaces(make, &[])
+    }
+
+    /// [`InProc::with_upstream`] with local namespaces (`ecd-remote.md` §Local sockets and
+    /// namespaces), each a store in `dir/ns-<name>`, `Ns::Extra(i)` in the order given.
+    pub fn with_upstream_and_namespaces(
+        make: impl FnOnce(Logger) -> Upstream,
+        namespaces: &[&str],
+    ) -> InProc {
         InProc::build(
             4,
             Auth::from_system(),
             Some(Box::new(make)),
             QueueLimits::default(),
+            namespaces,
         )
     }
 
@@ -327,6 +337,7 @@ impl InProc {
         auth: Auth,
         up: Option<Box<dyn FnOnce(Logger) -> Upstream + '_>>,
         queue: QueueLimits,
+        namespaces: &[&str],
     ) -> InProc {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().as_os_str().as_encoded_bytes().to_vec();
@@ -340,6 +351,16 @@ impl InProc {
         let store = Store::open(cfg).unwrap();
         let idents = Identities::new(&root);
         let mut ctx = Ctx::new(store, idents, Slots::new(slots), auth, log.clone());
+        for name in namespaces {
+            let mut cfg = StoreConfig::new(vec![Tier {
+                dir: [root.as_slice(), b"/ns-", name.as_bytes()].concat(),
+                budget: 1 << 30,
+            }]);
+            cfg.logger = log.clone();
+            cfg.write_once = true;
+            ctx.namespaces
+                .push((name.as_bytes().to_vec(), Store::open(cfg).unwrap()));
+        }
         ctx.upstream = up.map(|make| Arc::new(make(log)));
         let ctx = Arc::new(ctx);
         let sock = dir.path().join("s");
@@ -377,6 +398,25 @@ impl InProc {
     /// A connection without HELLO: version 0, framed values.
     pub fn connect_v0(&self) -> Client {
         Client::connect(&self.sock)
+    }
+
+    /// One more socket, `dir/<name>`, whose connections get `access` (`ecd-remote.md` §Local
+    /// sockets and namespaces).
+    pub fn listen_with(&self, name: &str, access: Access) -> PathBuf {
+        let sock = self.dir.path().join(name);
+        let listener = ekacached::daemon::listen_unix(sock.as_os_str().as_encoded_bytes()).unwrap();
+        let rt = self.rt.as_ref().unwrap();
+        let listener = {
+            let _guard = rt.enter();
+            tokio::net::UnixListener::from_std(listener).unwrap()
+        };
+        let (c, s, a) = (
+            Arc::clone(&self.ctx),
+            Arc::clone(&self.stop),
+            Arc::new(access),
+        );
+        rt.spawn(async move { server::accept_loop_with(&listener, &c, &a, &s).await });
+        sock
     }
 
     pub fn root(&self) -> &Path {

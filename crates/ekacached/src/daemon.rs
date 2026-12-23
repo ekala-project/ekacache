@@ -17,7 +17,9 @@
 //! instead of it, with no argument), and SIGHUP reloads the identities. Q-DAEMON-5: accept
 //! errors are retried, in the accept loops. Adopted 2026-12-02 (`ecd-remote.md` §Operations,
 //! §Reload): the admin endpoint is bound last, SIGINT/SIGTERM with a config drain first, and
-//! SIGHUP also reloads TLS files and limits.
+//! SIGHUP also reloads TLS files and limits. Adopted 2026-12-23 (`ecd-remote.md` §Local sockets
+//! and namespaces): the config's `local` section opens a store per local namespace and a Unix
+//! socket per entry of `sockets`, each made like the command line's.
 //!
 //! SIGQUIT keeps the Rust default (terminate with a core), where Go dumps goroutines and exits 2.
 
@@ -33,7 +35,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
 
 use crate::central::CentralStore;
-use crate::config::Config;
+use crate::config::{Config, LocalCfg, MAIN_NAMESPACE};
 use crate::goerr::GoErr;
 use crate::gofs;
 use crate::gopath;
@@ -42,7 +44,7 @@ use crate::log::Logger;
 use crate::metrics::Sources;
 use crate::net::{self, NetCtx};
 use crate::peer::Auth;
-use crate::server::{self, Ctx};
+use crate::server::{self, Access, Ctx, Ns};
 use crate::slots::Slots;
 use crate::store::{Store, StoreConfig, Tier};
 use crate::upstream::Upstream;
@@ -352,9 +354,25 @@ pub fn main() -> ! {
         }
     });
 
+    // §Local sockets and namespaces: needs the local role, like `upstream`
+    let local_cfg = config.as_ref().and_then(|c| c.local.clone());
+    if local_cfg.is_some() && args.is_empty() {
+        config_error(
+            config_path.as_deref().unwrap_or_default(),
+            b"local needs the local role",
+        );
+    }
+    if let (Some(l), Some(sock)) = (&local_cfg, args.first())
+        && let Some(s) = l.sockets.iter().find(|s| s.path == sock.as_bytes())
+    {
+        let mut msg = b"local socket \"".to_vec();
+        msg.extend_from_slice(&s.path);
+        msg.extend_from_slice(b"\": same path as the command line's socket");
+        config_error(config_path.as_deref().unwrap_or_default(), &msg);
+    }
     let local = args
         .first()
-        .map(|a| open_local(a.as_bytes(), &log, upstream));
+        .map(|a| open_local(a.as_bytes(), &log, upstream, local_cfg.as_ref()));
 
     let admin_addr = config.as_ref().and_then(|c| c.admin_listen);
     let limits = config.as_ref().map(|c| c.limits).unwrap_or_default();
@@ -427,10 +445,15 @@ pub fn main() -> ! {
     // the accept loops ended (and the drain, with a config): seal and exit, without waiting for
     // open connections (they keep running on the runtime's threads until the process exits, as
     // goroutines do)
-    if let Some(ctx) = local_ctx
-        && let Err(e) = ctx.store.close()
-    {
-        fatal(&log, &e.text());
+    if let Some(ctx) = local_ctx {
+        if let Err(e) = ctx.store.close() {
+            fatal(&log, &e.text());
+        }
+        for (_, store) in &ctx.namespaces {
+            if let Err(e) = store.close() {
+                fatal(&log, &e.text());
+            }
+        }
     }
     if let Some(ctx) = net_ctx
         && let Err(e) = ctx.store.close()
@@ -461,6 +484,34 @@ struct Local {
     sock: Vec<u8>,
     limit: i64,
     ctx: Arc<Ctx>,
+    /// the `local.sockets` of the config, bound (§Local sockets and namespaces)
+    extra: Vec<ExtraSocket>,
+}
+
+/// A socket from `local.sockets`, bound and chmodded, with the access its connections get.
+struct ExtraSocket {
+    listener: std::os::unix::net::UnixListener,
+    sock: Vec<u8>,
+    access: Arc<Access>,
+    /// `read <ns> <ns>…, write <ns>` (or `write none`) for its startup line
+    describe: String,
+}
+
+/// Remove whatever is at `sock`, then bind, listen and `chmod 0666` it, creating its directory
+/// first: steps 8 to 10 of the startup order. Every failure is fatal.
+fn bind_socket(sock: &[u8], log: &Logger) -> std::os::unix::net::UnixListener {
+    if let Err(e) = gofs::mkdir_all(&gopath::dir(sock), 0o755) {
+        fatal(log, &e.text());
+    }
+    let _ = gofs::remove(sock);
+    let listener = match listen_unix(sock) {
+        Ok(l) => l,
+        Err(e) => fatal(log, &e.text()),
+    };
+    if let Err(e) = chmod(sock, 0o666) {
+        fatal(log, &e.text());
+    }
+    listener
 }
 
 /// The central role: bound listeners and the shared state.
@@ -471,7 +522,12 @@ struct Network {
     path: Vec<u8>,
 }
 
-fn open_local(sock: &[u8], log: &Logger, upstream: Option<Arc<Upstream>>) -> Local {
+fn open_local(
+    sock: &[u8],
+    log: &Logger,
+    upstream: Option<Arc<Upstream>>,
+    local_cfg: Option<&LocalCfg>,
+) -> Local {
     let sock = sock.to_vec();
     let cache = match env("XDG_CACHE_HOME") {
         Some(c) => c,
@@ -515,25 +571,81 @@ fn open_local(sock: &[u8], log: &Logger, upstream: Option<Arc<Upstream>>) -> Loc
         }
         log.log(&msg);
     }
-    if let Err(e) = gofs::mkdir_all(&gopath::dir(&sock), 0o755) {
-        fatal(log, &e.text());
+    // §Local sockets and namespaces: a store per namespace, tier 0 only, write-once like main
+    let mut namespaces = Vec::new();
+    for ns in local_cfg
+        .map(|l| l.namespaces.as_slice())
+        .unwrap_or_default()
+    {
+        let dir = gopath::join(&[&cache, b"ekacache", b"namespaces", ns.name.as_bytes()]);
+        let mut cfg = StoreConfig::new(vec![Tier {
+            dir: dir.clone(),
+            budget: ns.size,
+        }]);
+        cfg.logger = log.clone();
+        cfg.write_once = true;
+        let store = match Store::open(cfg) {
+            Ok(s) => s,
+            Err(e) => fatal(log, &e.text()),
+        };
+        let mut msg = format!("namespace {} ", ns.name).into_bytes();
+        msg.extend_from_slice(&dir);
+        if ns.size > 0 {
+            msg.extend_from_slice(format!(" budget {}", ns.size).as_bytes());
+        } else {
+            msg.extend_from_slice(b" budget unbounded");
+        }
+        log.log(&msg);
+        namespaces.push((ns.name.clone().into_bytes(), store));
     }
-    let _ = gofs::remove(&sock);
-    let listener = match listen_unix(&sock) {
-        Ok(l) => l,
-        Err(e) => fatal(log, &e.text()),
+    let resolve = |name: &str| {
+        if name == MAIN_NAMESPACE {
+            return Ns::Main;
+        }
+        // the config check made every name a declared one
+        namespaces
+            .iter()
+            .position(|(n, _)| n == name.as_bytes())
+            .map_or(Ns::Main, Ns::Extra)
     };
-    if let Err(e) = chmod(&sock, 0o666) {
-        fatal(log, &e.text());
+    let mut plans = Vec::new();
+    for s in local_cfg.map(|l| l.sockets.as_slice()).unwrap_or_default() {
+        let access = Access {
+            read: s.read.iter().map(|n| resolve(n)).collect(),
+            write: s.write.as_deref().map(resolve),
+        };
+        let describe = format!(
+            "read {}, write {}",
+            if s.read.is_empty() {
+                "none".to_owned()
+            } else {
+                s.read.join(" ")
+            },
+            s.write.as_deref().unwrap_or("none")
+        );
+        plans.push((s.path.clone(), access, describe));
     }
+    let listener = bind_socket(&sock, log);
+    let extra = plans
+        .into_iter()
+        .map(|(path, access, describe)| ExtraSocket {
+            listener: bind_socket(&path, log),
+            sock: path,
+            access: Arc::new(access),
+            describe,
+        })
+        .collect::<Vec<_>>();
     let mut ctx = Ctx::new(store, idents, slots, Auth::from_system(), log.clone());
     ctx.upstream = upstream;
+    ctx.namespaces = namespaces;
+    ctx.extra_sockets = extra.len();
     let ctx = Arc::new(ctx);
     Local {
         listener,
         sock,
         limit,
         ctx,
+        extra,
     }
 }
 
@@ -578,10 +690,14 @@ async fn serve(local: Option<Local>, network: Option<Network>, ops: Ops, log: &L
         (Ok(i), Ok(t)) => (i, t),
         (Err(e), _) | (_, Err(e)) => fatal(log, e.to_string().as_bytes()),
     };
-    let nloops = usize::from(local.is_some()) + network.as_ref().map_or(0, |n| n.listeners.len());
+    let nloops = local.as_ref().map_or(0, |l| 1 + l.extra.len())
+        + network.as_ref().map_or(0, |n| n.listeners.len());
     let stops: Vec<Arc<Notify>> = (0..nloops).map(|_| Arc::new(Notify::new())).collect();
     let stoppers = stops.clone();
-    let path = local.as_ref().map(|l| l.sock.clone());
+    let paths: Vec<Vec<u8>> = local
+        .iter()
+        .flat_map(|l| std::iter::once(l.sock.clone()).chain(l.extra.iter().map(|e| e.sock.clone())))
+        .collect();
     let upstream = local.as_ref().and_then(|l| l.ctx.upstream.clone());
     let net_ctx = network.as_ref().map(|n| Arc::clone(&n.ctx));
     let signalled = Arc::new(Notify::new());
@@ -607,11 +723,9 @@ async fn serve(local: Option<Local>, network: Option<Network>, ops: Ops, log: &L
         }
         // Go's `UnixListener.close` skips a name starting with `@` on every OS, so on macOS,
         // where `@x` is an ordinary file, it stays until the next startup removes it
-        if let Some(path) = path
-            && path.first() != Some(&b'@')
-        {
+        for path in paths.iter().filter(|p| p.first() != Some(&b'@')) {
             let _ = std::fs::remove_file(
-                crate::gofs::nul_free(&path).unwrap_or(std::path::Path::new("")),
+                crate::gofs::nul_free(path).unwrap_or(std::path::Path::new("")),
             );
         }
         for s in &stoppers {
@@ -637,6 +751,23 @@ async fn serve(local: Option<Local>, network: Option<Network>, ops: Ops, log: &L
         let stop = stops.next().unwrap_or_default();
         if let Some(up) = &l.ctx.upstream {
             tokio::spawn(Arc::clone(up).uploader(Arc::downgrade(&l.ctx)));
+        }
+        // §Local sockets and namespaces: one more loop per configured socket
+        for e in l.extra {
+            let listener = match tokio::net::UnixListener::from_std(e.listener) {
+                Ok(x) => x,
+                Err(err) => fatal(log, err.to_string().as_bytes()),
+            };
+            let mut msg = b"listening on ".to_vec();
+            msg.extend_from_slice(&e.sock);
+            msg.extend_from_slice(b", ");
+            msg.extend_from_slice(e.describe.as_bytes());
+            log.log(&msg);
+            let stop = stops.next().unwrap_or_default();
+            let ctx = Arc::clone(&l.ctx);
+            loops.spawn(async move {
+                server::accept_loop_with(&listener, &ctx, &e.access, &stop).await;
+            });
         }
         loops.spawn(async move { server::accept_loop(&listener, &l.ctx, &stop).await });
     }
@@ -787,5 +918,9 @@ pub fn reload(ctx: &NetCtx, running: &Config, path: &[u8]) {
         ctx.log.log(&prefix(
             b"listen addresses, store, upstream and admin_listen need a restart",
         ));
+    }
+    // §Local sockets and namespaces: not reloaded
+    if new.local != running.local {
+        ctx.log.log(&prefix(b"local needs a restart"));
     }
 }

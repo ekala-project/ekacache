@@ -19,6 +19,11 @@
 //! Adopted 2026-12-08 (§PUT, §STATS, `ecd-store.md` §Put queue): a PUT is answered once its
 //! body is read and queued, and the store's queue workers store it afterwards; STATS first
 //! waits for the PUTs queued before it.
+//!
+//! Adopted 2026-12-23 (`ecd-remote.md` §Local sockets and namespaces): every socket has an
+//! [`Access`]. GET and HAS search its `read` namespaces in order, and a PUT goes to its `write`
+//! namespace, or is read, dropped and answered `OK` when it has none. The socket on the command
+//! line reads and writes `main`, the store it always had.
 
 pub mod bufio;
 
@@ -64,10 +69,43 @@ enum Ahead {
     Has(HashMap<Vec<u8>, bool>),
 }
 
+/// A namespace of the local role (`ecd-remote.md` §Local sockets and namespaces): `main`, the
+/// store the role always had, or one of [`Ctx::namespaces`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ns {
+    Main,
+    Extra(usize),
+}
+
+/// What the connections of one Unix socket may read and write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// the namespaces GET and HAS search, in order
+    pub read: Vec<Ns>,
+    /// where a PUT is stored; `None`: it is read, dropped and answered `OK`
+    pub write: Option<Ns>,
+}
+
+impl Access {
+    /// The socket on the command line: reads and writes `main`.
+    #[must_use]
+    pub fn main() -> Access {
+        Access {
+            read: vec![Ns::Main],
+            write: Some(Ns::Main),
+        }
+    }
+}
+
 /// Everything a connection needs: the daemon's globals in Go (`store`, `idents`, `slots`, the
 /// counters).
 pub struct Ctx {
     pub store: Store,
+    /// the declared local namespaces, each a store of its own: `(name, store)`
+    pub namespaces: Vec<(Vec<u8>, Store)>,
+    /// sockets besides the one on the command line (the metric of dropped PUTs is shown only
+    /// with some)
+    pub extra_sockets: usize,
     pub idents: Identities,
     pub slots: Slots,
     pub auth: Auth,
@@ -77,12 +115,16 @@ pub struct Ctx {
     gets: AtomicI64,
     hits: AtomicI64,
     puts: AtomicI64,
+    /// PUTs dropped on a socket with no `write` namespace
+    puts_denied: AtomicI64,
 }
 
 impl Ctx {
     pub fn new(store: Store, idents: Identities, slots: Slots, auth: Auth, log: Logger) -> Ctx {
         Ctx {
             store,
+            namespaces: Vec::new(),
+            extra_sockets: 0,
             idents,
             slots,
             auth,
@@ -91,7 +133,22 @@ impl Ctx {
             gets: AtomicI64::new(0),
             hits: AtomicI64::new(0),
             puts: AtomicI64::new(0),
+            puts_denied: AtomicI64::new(0),
         }
+    }
+
+    /// The store of namespace `ns`.
+    #[must_use]
+    pub fn store_of(&self, ns: Ns) -> &Store {
+        match ns {
+            Ns::Main => &self.store,
+            Ns::Extra(i) => self.namespaces.get(i).map_or(&self.store, |(_, s)| s),
+        }
+    }
+
+    /// PUTs dropped because their socket has no `write` namespace.
+    pub fn puts_denied(&self) -> i64 {
+        self.puts_denied.load(Ordering::Relaxed)
     }
 
     /// STATS `gets`, `hits` and `puts` (for `ecd-remote.md` §Metrics).
@@ -128,6 +185,16 @@ impl Ctx {
 /// Adopted Q-DAEMON-5 (2026-11-30): any other error is logged and retried after a backoff
 /// (`crate::backoff`) instead of ending the loop.
 pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify) {
+    accept_loop_with(listener, ctx, &Arc::new(Access::main()), stop).await;
+}
+
+/// [`accept_loop`] for a socket whose connections get `access`.
+pub async fn accept_loop_with(
+    listener: &UnixListener,
+    ctx: &Arc<Ctx>,
+    access: &Arc<Access>,
+    stop: &Notify,
+) {
     let mut backoff = Backoff::new();
     loop {
         let res = tokio::select! {
@@ -138,7 +205,7 @@ pub async fn accept_loop(listener: &UnixListener, ctx: &Arc<Ctx>, stop: &Notify)
         match res {
             Ok((stream, _)) => {
                 backoff.reset();
-                tokio::spawn(serve_conn(stream, Arc::clone(ctx)));
+                tokio::spawn(serve_conn_with(stream, Arc::clone(ctx), Arc::clone(access)));
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::EINTR)) => {}
             Err(e) => {
@@ -179,7 +246,12 @@ fn accept_error(listener: &UnixListener, e: &io::Error) -> GoErr {
 
 /// `serve(conn)`: the peer check, the request loop, then the release of every token the
 /// connection still holds, then the close.
-pub async fn serve_conn(mut stream: UnixStream, ctx: Arc<Ctx>) {
+pub async fn serve_conn(stream: UnixStream, ctx: Arc<Ctx>) {
+    serve_conn_with(stream, ctx, Arc::new(Access::main())).await;
+}
+
+/// [`serve_conn`] for a connection with `access`.
+pub async fn serve_conn_with(mut stream: UnixStream, ctx: Arc<Ctx>, access: Arc<Access>) {
     if !ctx.auth.allowed(&stream) {
         return;
     }
@@ -194,6 +266,7 @@ pub async fn serve_conn(mut stream: UnixStream, ctx: Arc<Ctx>) {
         line: Vec::new(),
         ahead: Ahead::None,
         ver: 0,
+        access,
     };
     let Hangup = conn.run().await;
     for (build, n) in std::mem::take(&mut conn.held) {
@@ -228,6 +301,8 @@ struct Conn<'a> {
     ahead: Ahead,
     /// the protocol version: 0 until HELLO (§HELLO); below 2 values are framed on the wire
     ver: u32,
+    /// what this socket's connections may read and write
+    access: Arc<Access>,
 }
 
 /// A GET hit as [`Conn::lookup`] found it.
@@ -307,39 +382,35 @@ impl Conn<'_> {
             }
             Request::Get(key) => self.get(key).await?,
             Request::Has(key) => {
-                // Q-PROTO-1: the same recency side effect as a GET hit, no counters
-                let (c, k) = (Arc::clone(ctx), key.to_vec());
-                let mut found = blocking(move || c.store.get(&k).is_some())
-                    .await
-                    .ok_or(Hangup)?;
-                let asked = match &mut self.ahead {
-                    Ahead::Has(m) => m.remove(key),
-                    _ => None,
-                };
-                // ecd-remote.md §Local HAS, §Read-ahead
-                if !found && let Some(up) = &ctx.upstream {
-                    found = if let Some(a) = asked {
-                        a
-                    } else {
-                        let cands = self.candidates(false, key.len() + 5);
-                        let (a, more) = Upstream::has(up, ctx, key, cands).await;
-                        if !more.is_empty() {
-                            if !matches!(self.ahead, Ahead::Has(_)) {
-                                self.ahead = Ahead::Has(HashMap::new());
-                            }
-                            if let Ahead::Has(m) = &mut self.ahead {
-                                m.extend(more);
-                            }
+                // ecd-remote.md §Local sockets and namespaces: the read namespaces in order
+                let access = Arc::clone(&self.access);
+                let mut found = false;
+                for &ns in &access.read {
+                    found = match ns {
+                        Ns::Main => self.has_main(key).await?,
+                        Ns::Extra(_) => {
+                            // Q-PROTO-1: the same recency side effect as a GET hit
+                            let (c, k) = (Arc::clone(ctx), key.to_vec());
+                            blocking(move || c.store_of(ns).get(&k).is_some())
+                                .await
+                                .ok_or(Hangup)?
                         }
-                        a
                     };
+                    if found {
+                        break;
+                    }
                 }
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
             Request::Put(key, size) => {
                 // Q-PROTO-2: counted once the length parsed, whatever happens next
                 ctx.puts.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = self.put(key, size).await {
+                let write = self.access.write;
+                let res = match write {
+                    Some(ns) => self.put(ns, key, size).await,
+                    None => self.discard(key, size).await,
+                };
+                if let Err(e) = res {
                     // the stream position is unknown after a failed body read: hang up
                     let mut msg = b"put ".to_vec();
                     msg.extend_from_slice(key);
@@ -348,9 +419,17 @@ impl Conn<'_> {
                     ctx.log.log(&msg);
                     return Err(Hangup);
                 }
-                // ecd-remote.md §Write-behind
-                if let Some(up) = &ctx.upstream {
-                    up.enqueue(key);
+                match write {
+                    // ecd-remote.md §Write-behind: only `main` is uploaded
+                    Some(Ns::Main) => {
+                        if let Some(up) = &ctx.upstream {
+                            up.enqueue(key);
+                        }
+                    }
+                    Some(Ns::Extra(_)) => {}
+                    None => {
+                        ctx.puts_denied.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 self.wr.write(b"OK\n").await?;
             }
@@ -375,10 +454,15 @@ impl Conn<'_> {
                 self.wr.write(b"OK\n").await?;
             }
             Request::Stats => {
-                // §STATS (2026-12-08): the PUTs answered before it are stored first
-                if ctx.store.queued() > 0 {
-                    let c = Arc::clone(ctx);
-                    blocking(move || c.store.settle()).await.ok_or(Hangup)?;
+                // §STATS (2026-12-08): the PUTs answered before it are stored first, in `main`
+                // and in this socket's write namespace
+                for ns in [Some(Ns::Main), self.access.write].into_iter().flatten() {
+                    if ctx.store_of(ns).queued() > 0 {
+                        let c = Arc::clone(ctx);
+                        blocking(move || c.store_of(ns).settle())
+                            .await
+                            .ok_or(Hangup)?;
+                    }
                 }
                 let line = ctx.stats_line();
                 self.wr.write(&line).await?;
@@ -387,17 +471,35 @@ impl Conn<'_> {
         Ok(())
     }
 
-    /// `get`: count, look up, `MISS`, or count the hit, flush the header and copy the value
-    /// past the buffer. A short copy hangs up after a partial body (Q-PROTO-8).
+    /// `get`: count, then look up in each read namespace and reply ([`Conn::reply_get`]).
     async fn get(&mut self, key: &[u8]) -> Result<(), Hangup> {
         let ctx = self.ctx;
         ctx.gets.fetch_add(1, Ordering::Relaxed);
+        let framed = self.ver < 2;
+        // ecd-remote.md §Local sockets and namespaces: the read namespaces in order, the first
+        // hit wins
+        let access = Arc::clone(&self.access);
+        let mut found = None;
+        for &ns in &access.read {
+            found = match ns {
+                Ns::Main => self.get_main(key, framed).await?,
+                Ns::Extra(_) => Self::lookup(ctx, ns, key, framed).await?,
+            };
+            if found.is_some() {
+                break;
+            }
+        }
+        self.reply_get(found).await
+    }
+
+    /// `main`'s part of a GET: the local store, then the upstream with read-ahead.
+    async fn get_main(&mut self, key: &[u8], framed: bool) -> Result<Option<Hit>, Hangup> {
+        let ctx = self.ctx;
         let asked = match &mut self.ahead {
             Ahead::Get(s) => s.remove(key),
             _ => false,
         };
-        let framed = self.ver < 2;
-        let mut found = Self::lookup(ctx, key, framed).await?;
+        let mut found = Self::lookup(ctx, Ns::Main, key, framed).await?;
         // ecd-remote.md §Local GET, §Read-ahead: a miss reads through, with the GETs pipelined
         // behind it, then the local store answers. A key read-ahead asked about is not asked
         // again.
@@ -415,8 +517,48 @@ impl Conn<'_> {
                     s.extend(sent);
                 }
             }
-            found = Self::lookup(ctx, key, framed).await?;
+            found = Self::lookup(ctx, Ns::Main, key, framed).await?;
         }
+        Ok(found)
+    }
+
+    /// `main`'s part of a HAS: the local store (Q-PROTO-1: the same recency side effect as a
+    /// GET hit, no counters), then the upstream with read-ahead (`ecd-remote.md` §Local HAS,
+    /// §Read-ahead).
+    async fn has_main(&mut self, key: &[u8]) -> Result<bool, Hangup> {
+        let ctx = self.ctx;
+        let (c, k) = (Arc::clone(ctx), key.to_vec());
+        let mut found = blocking(move || c.store.get(&k).is_some())
+            .await
+            .ok_or(Hangup)?;
+        let asked = match &mut self.ahead {
+            Ahead::Has(m) => m.remove(key),
+            _ => None,
+        };
+        if !found && let Some(up) = &ctx.upstream {
+            found = if let Some(a) = asked {
+                a
+            } else {
+                let cands = self.candidates(false, key.len() + 5);
+                let (a, more) = Upstream::has(up, ctx, key, cands).await;
+                if !more.is_empty() {
+                    if !matches!(self.ahead, Ahead::Has(_)) {
+                        self.ahead = Ahead::Has(HashMap::new());
+                    }
+                    if let Ahead::Has(m) = &mut self.ahead {
+                        m.extend(more);
+                    }
+                }
+                a
+            };
+        }
+        Ok(found)
+    }
+
+    /// The reply to a GET: `MISS`, or count the hit, flush the header and copy the value past
+    /// the buffer. A short copy hangs up after a partial body (Q-PROTO-8).
+    async fn reply_get(&mut self, found: Option<Hit>) -> Result<(), Hangup> {
+        let ctx = self.ctx;
         let (mut val, mut buf, mut res) = match found {
             None => {
                 self.wr.write(b"MISS\n").await?;
@@ -490,14 +632,20 @@ impl Conn<'_> {
     /// the first chunk is a miss (ecd-store.md §Integrity). With `framed` (versions 0 and 1) the
     /// whole value is read and framed instead (§GET, B2): a bad record anywhere in it is a miss,
     /// and any other failure (a spool error, a pack shorter than its index) a hang-up.
-    async fn lookup(ctx: &Arc<Ctx>, key: &[u8], framed: bool) -> Result<Option<Hit>, Hangup> {
+    async fn lookup(
+        ctx: &Arc<Ctx>,
+        ns: Ns,
+        key: &[u8],
+        framed: bool,
+    ) -> Result<Option<Hit>, Hangup> {
         let (c, k) = (Arc::clone(ctx), key.to_vec());
         blocking(move || {
-            let Some(mut v) = c.store.get(&k) else {
+            let store = c.store_of(ns);
+            let Some(mut v) = store.get(&k) else {
                 return Ok(None);
             };
             if framed {
-                return match framing::frame_value(v, || c.store.create_spool()) {
+                return match framing::frame_value(v, || store.create_spool()) {
                     Ok(f) => Ok(Some(Hit::Framed(f))),
                     Err(e) if is_crc_error(&e) => Ok(None),
                     Err(_) => Err(Hangup),
@@ -518,31 +666,51 @@ impl Conn<'_> {
     /// memory if the store's queue has room for it, else an unlinked spool in tier 0), decode
     /// it below version 2 (step 5, `bad value`), then queue it. A full queue is waited on in a
     /// blocking call; otherwise nothing here blocks.
-    async fn put(&mut self, key: &[u8], size: i64) -> Result<(), GoErr> {
+    async fn put(&mut self, ns: Ns, key: &[u8], size: i64) -> Result<(), GoErr> {
         validate_put(key, size)?;
-        let claim = self.ctx.store.claim_memory(size);
-        let body = self.read_body(size, claim.is_some()).await?;
+        let claim = self.ctx.store_of(ns).claim_memory(size);
+        let body = self.read_body(ns, size, claim.is_some()).await?;
         let c = Arc::clone(self.ctx);
         if self.ver < 2 {
             let k = key.to_vec();
             return blocking(move || {
-                let (size, body) = framing::decode_body(body, size, || c.store.create_spool())
+                let store = c.store_of(ns);
+                let (size, body) = framing::decode_body(body, size, || store.create_spool())
                     .map_err(framing::DecodeError::into_goerr)?;
-                c.store
-                    .queue_put_wait(QueuedPut::new(&k, size, body, claim))
+                store.queue_put_wait(QueuedPut::new(&k, size, body, claim))
             })
             .await
             .unwrap_or_else(|| Err(GoErr::msg("put panicked")));
         }
-        Self::queue(c, QueuedPut::new(key, size, body, claim)).await
+        Self::queue(c, ns, QueuedPut::new(key, size, body, claim)).await
     }
 
-    /// Queue `p`, waiting in a blocking call only if the queue is full.
-    async fn queue(c: Arc<Ctx>, p: QueuedPut) -> Result<(), GoErr> {
-        let Some(p) = c.store.queue_put(p)? else {
+    /// A PUT on a socket with no `write` namespace (`ecd-remote.md` §Local sockets and
+    /// namespaces): the same checks as a stored PUT, then the body is read and dropped. Nothing
+    /// is decoded, stored or uploaded; the caller answers `OK`.
+    async fn discard(&mut self, key: &[u8], size: i64) -> Result<(), GoErr> {
+        validate_put(key, size)?;
+        let len = usize::try_from(size).unwrap_or(0);
+        let mut chunk = vec![0u8; CHUNK.min(len)];
+        let mut done = 0;
+        while done < len {
+            let want = chunk.len().min(len - done);
+            match self.rd.read(&mut chunk[..want]).await {
+                Ok(n) => done += n,
+                Err(LineError::Io(e)) => return Err(self.read_error(&e)),
+                Err(_) if done == 0 => return Err(GoErr::eof()),
+                Err(_) => return Err(GoErr::unexpected_eof()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue `p` in `ns`'s store, waiting in a blocking call only if the queue is full.
+    async fn queue(c: Arc<Ctx>, ns: Ns, p: QueuedPut) -> Result<(), GoErr> {
+        let Some(p) = c.store_of(ns).queue_put(p)? else {
             return Ok(());
         };
-        blocking(move || c.store.queue_put_wait(p))
+        blocking(move || c.store_of(ns).queue_put_wait(p))
             .await
             .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
     }
@@ -550,7 +718,7 @@ impl Conn<'_> {
     /// The body as Go's `Put` reads it: `io.ReadFull` into memory when `mem` (`EOF` if
     /// nothing came, `unexpected EOF` if part did), else `io.CopyN` into the spool (`EOF` if it
     /// ends early). Bytes already buffered after the request line come first.
-    async fn read_body(&mut self, size: i64, mem: bool) -> Result<Body, GoErr> {
+    async fn read_body(&mut self, ns: Ns, size: i64, mem: bool) -> Result<Body, GoErr> {
         let len = usize::try_from(size).unwrap_or(0);
         if mem {
             let mut buf = vec![0u8; len];
@@ -566,7 +734,7 @@ impl Conn<'_> {
             return Ok(Body::Mem(buf));
         }
         let c = Arc::clone(self.ctx);
-        let (mut file, name) = blocking(move || c.store.create_spool())
+        let (mut file, name) = blocking(move || c.store_of(ns).create_spool())
             .await
             .unwrap_or_else(|| Err(GoErr::msg("spool panicked")))?;
         let mut left = len;
