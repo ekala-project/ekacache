@@ -5,7 +5,8 @@ TCP+TLS listener, the network protocol, identities and namespaces, the central s
 layout, and the limits a network server needs. The design and its reasons are in
 [`implementation/14-ecd-remote.md`](../implementation/14-ecd-remote.md). Everything here was
 adopted on 2026-11-30 (decisions D1 to D7 there), §Read-ahead and §Central store (R2) on
-2026-12-01, §Operations (R4) on 2026-12-02, and the block store on 2026-12-05.
+2026-12-01, §Operations (R4) on 2026-12-02, the block store on 2026-12-05, and §Local sockets
+and namespaces on 2026-12-23.
 
 **Block store (adopted 2026-12-05;** phase B2 of
 [`implementation/15-block-store.md`](../implementation/15-block-store.md)): every shard keeps
@@ -28,7 +29,7 @@ An ecd process has up to three roles, chosen by its arguments and its config:
 
 | Role | Enabled by | Serves |
 |---|---|---|
-| local | the `<socket>` argument | protocol v0/v1 on a Unix socket: GET HAS PUT IDS SLOT DONE STATS HELLO, peer auth, local packs |
+| local | the `<socket>` argument | protocol v0/v1 on a Unix socket: GET HAS PUT IDS SLOT DONE STATS HELLO, peer auth, local packs; with `local`, more sockets and local namespaces (§Local sockets and namespaces) |
 | central | one or more entries in `listen` | the network protocol (version 1) on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS PURGE CUTOFF, identities, the central store |
 | upstream | `upstream` (needs the local role) | nothing to clients: the local role's link to central servers (§Upstream) |
 
@@ -74,6 +75,7 @@ otherwise.
 | `limits` | Limits | all defaults | timeouts and caps for every listener |
 | `upstream` | Upstream | none | the local role's central servers (§Upstream) |
 | `admin_listen` | string | none | `ip:port` of the plain HTTP endpoint for metrics and health checks (§Admin endpoint) |
+| `local` | Local | none | more Unix sockets of the local role and the local namespaces they read and write (§Local sockets and namespaces) |
 
 ### Listener
 
@@ -167,6 +169,7 @@ ecd: config <path>: <message>\n
 | bad `admin_listen` | `admin_listen address "<a>": want ip:port` |
 | `requests_per_second` out of range | `identity "<n>": requests_per_second out of range` |
 | bad `bytes_per_second` | `identity "<n>" bytes_per_second "<v>": want <n>[M\|G\|T], 0 = unbounded` |
+| the `local` section | the messages of §Local sockets and namespaces |
 
 ## Central store layout
 
@@ -430,6 +433,8 @@ On SIGHUP ecd reads and validates the whole file again (amended 2026-12-02, R4).
 4. If the `listen` addresses, `store`, `upstream` or `admin_listen` differ from the running
    config, ecd also logs `reload <path>: listen addresses, store, upstream and admin_listen
    need a restart` and keeps the old ones.
+5. (2026-12-23.) If `local` differs from the running config, ecd also logs
+   `reload <path>: local needs a restart` and keeps the old one.
 
 What changes when:
 
@@ -465,6 +470,8 @@ New log lines, in the format of [ecd-daemon.md §Logging](ecd-daemon.md#logging)
 | startup, the admin endpoint is listening | `admin listening on http <addr>` |
 | startup, the admin endpoint cannot bind (fatal, exit 1) | `listen tcp <addr>: bind: <errno text>` |
 | SIGINT/SIGTERM with a config | `draining for up to <d>`, then `drained` or `drain timed out: <n> connections, <m> uploads left` (§Drain) |
+| startup, per local namespace, after the local store's tier lines | `namespace <name> <dir> budget <b>` or `... budget unbounded` (§Local sockets and namespaces) |
+| startup, per socket of `local.sockets`, after the command line socket's `listening on` line | `listening on <path>, read <ns> <ns>…, write <ns>` (§Local sockets and namespaces) |
 | the central store (R2) | the lines in §STATS and logging under §Central store |
 
 `<d>` is printed like Go's `time.Duration` (`5ms`, `10ms`, …, `1s`).
@@ -836,7 +843,8 @@ Every process:
 | `ekacache_start_time_seconds` | gauge | | the unix time the process started |
 | `ekacache_draining` | gauge | | 1 during the drain, else 0 |
 
-Each running store, with `role` `local` or `central` (a central value sums its shards):
+Each running store, with `role` `local` or `central` (a central value sums its shards), and
+(2026-12-23) `local/<name>` for each local namespace (§Local sockets and namespaces):
 
 | Name | Type | Labels | Value |
 |---|---|---|---|
@@ -876,6 +884,7 @@ The local role:
 | `ekacache_local_slots` | gauge | | STATS `slots` |
 | `ekacache_local_slots_waiting` | gauge | | STATS `waiting` |
 | `ekacache_local_slots_limit` | gauge | | the slot limit |
+| `ekacache_local_puts_denied_total` | counter | | (2026-12-23) PUTs dropped on a socket with no `write` namespace; only when `local.sockets` is not empty |
 | `ekacache_upstream_gets_total` | counter | | `up_gets` (only with `upstream`, as are the next six) |
 | `ekacache_upstream_hits_total` | counter | | `up_hits` |
 | `ekacache_upstream_failures_total` | counter | | `up_fails` |
@@ -964,6 +973,121 @@ On the first SIGINT or SIGTERM, with `EKACACHED_CONFIG` set:
 
 Later SIGINT/SIGTERM signals are ignored, during the drain too (Q-DAEMON-6). Without
 `EKACACHED_CONFIG` nothing changes: no drain, no new log lines.
+
+## Local sockets and namespaces (adopted 2026-12-23)
+
+Without this section every build that can reach the socket is trusted alike: any of them can
+store a value that every later build replays, and the upstream uploads it into the host's
+`write` namespace. The `local` section lets one host serve builds of different trust. Each
+extra Unix socket has its own `read` list and at most one `write` namespace, like an identity
+(§Identity), and each local namespace is a store of its own. Which socket a build sees is
+decided by what Nix mounts at `/nix/var/nix/ekacache` in its sandbox, outside the build's
+control. The design is in
+[`implementation/18-local-namespaces.md`](../implementation/18-local-namespaces.md).
+
+### Config
+
+```json
+"local": {
+  "namespaces": { "untrusted": { "size": "20G" } },
+  "sockets": [
+    { "path": "/nix/var/nix/ekacache-untrusted/socket",
+      "read": ["main", "untrusted"], "write": "untrusted" },
+    { "path": "/run/ekacache/readers/socket" }
+  ]
+}
+```
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `namespaces` | object, name to Namespace | `{}` | the local namespaces |
+| `sockets` | array of Socket | `[]` | Unix sockets besides the command line's |
+
+A Namespace has one field, `size` (string, default `"10"`): its budget, as `EKACACHED_SIZE`
+(`<n>[M|G|T]`, no suffix = GiB, `"0"` = unbounded). A namespace name is a namespace as in
+§Identity. `main` is reserved: it names the local store the role always had (`EKACACHED_SIZE`,
+`EKACACHED_COLD`), which the command line's socket reads and writes.
+
+| Socket field | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | string, **required** | | the socket's path, used as the command line's socket is |
+| `read` | array of namespace | `["main"]` | namespaces GET and HAS search, in this order |
+| `write` | namespace or `null` | `null` | the namespace PUT stores into; `null` makes the socket read-only |
+
+`local` needs the local role. With no socket argument (central only), ecd prints
+`ecd: config <path>: local needs the local role` and exits 2; with neither a socket argument
+nor `listen`, the usage error comes first. New config errors, in the format of §Config errors:
+
+| Problem | `<message>` |
+|---|---|
+| a namespace named `main` | `local namespace "main": reserved` |
+| a bad namespace name | `local namespace "<n>": bad name` |
+| a bad `size` | `local namespace "<n>" size "<v>": want <n>[M\|G\|T], 0 = unbounded` |
+| an empty `path`, or one with a NUL | `local socket "<p>": bad path` |
+| two sockets with one `path` | `local socket "<p>": duplicate path` |
+| a `read` or `write` name that is neither `main` nor declared | `local socket "<p>": unknown namespace "<n>"` |
+| a `path` equal to the socket argument (bytes) | `local socket "<p>": same path as the command line's socket` |
+
+The last is checked before any store is opened, like the others. `local` is not reloaded
+(§Reload step 5).
+
+### Startup and shutdown
+
+- After the local store opens and logs its tiers, each namespace opens a store with one tier,
+  `$XDG_CACHE_HOME/ekacache/namespaces/<name>` (the same cache directory as `packs`) with its
+  `size` as budget, write-once like the local store (ecd-store.md §Write-once results), and
+  logs `namespace <name> <dir> budget <b>` (or `budget unbounded`). A store that fails to open
+  is fatal (exit 1, its message), in name order.
+- Then the command line's socket is made as ecd-daemon.md §Startup order says (directory,
+  remove, bind, `chmod 0666`), then each socket of `sockets` in config order, the same way and
+  with the same fatal errors.
+- The command line's socket logs its `listening on` line first. Each other socket then logs
+  `listening on <path>, read <ns> <ns>…, write <ns>`: the `read` names separated by single
+  spaces (`none` if empty) and the `write` name (`none` if `null`).
+- Every socket checks its peers as ecd-daemon.md §Peer authentication says.
+- SIGINT/SIGTERM closes every socket and unlinks every path that does not start with `@`, then
+  shutdown continues as before. Every namespace store is closed after the local store.
+
+### Requests on a socket
+
+A socket's connections speak the local protocol unchanged ([ecd-protocol.md](ecd-protocol.md)),
+with these differences:
+
+- **GET** counts once in `gets`, then looks the key up in each `read` namespace in order and
+  answers from the first that has it (counted once in `hits`); `MISS` if none does. The lookup
+  in `main` is the local role's GET, read-through and read-ahead included (§Local GET,
+  §Read-ahead); a fill is stored in `main`. A lookup in another namespace is a store lookup
+  (ecd-store.md §Get), with the integrity rules of a local GET. An empty `read` misses.
+- **HAS** looks the same way and answers `1` at the first namespace that has the key, with the
+  recency side effect in that namespace's store (Q-PROTO-1); `main` asks upstream on a local
+  miss (§Local HAS).
+- **PUT** with a `write` namespace is the local PUT (ecd-protocol.md §PUT, ecd-store.md §Put
+  queue), stored in that namespace's store. Only a PUT into `main` is queued for upload
+  (§Write-behind); other namespaces are never uploaded.
+- **PUT** with no `write` namespace: the key and size are checked as for a stored PUT (a hang-up
+  where that would hang up), then exactly `<size>` body bytes are read and dropped, without
+  decoding them on versions 0 and 1, and the reply is `OK\n`. Nothing is stored or uploaded.
+  The PUT counts in `puts` (Q-PROTO-2) and in `ekacache_local_puts_denied_total`. A body that
+  ends early is a hang-up with the log line `put <key>: <error>`, as for a stored PUT.
+- **STATS** first waits for the PUTs queued before it in `main` and in the socket's `write`
+  namespace (§STATS), then sends the same line as on the command line's socket (the `main`
+  store's figures).
+- **IDS, SLOT, DONE, HELLO** are unchanged: identities and slots are the host's, shared by
+  every socket.
+
+Answering a dropped PUT `OK` keeps ec unchanged: ec prints a failed store on the compiler's
+stderr (Q-CLIENT-9), and a read-only socket is not a failure.
+
+### What it guarantees
+
+- A connection on a socket whose `read` list holds only `main` never gets a value that a socket
+  without `main` as its `write` namespace stored, from this host or through the upstream
+  (whose `write` namespace only `main`'s PUTs reach).
+- A namespace's budget, eviction and write-once claims are its own: PUTs into one namespace
+  cannot evict or claim keys in another.
+- Nix decides which socket a build sees (`extra-sandbox-paths`, and a `pre-build-hook`, whose
+  entry for a target replaces the global one). A build that is not sandboxed sees the host's
+  file system and can reach every socket, so the separation needs `sandbox = true`.
 
 ## Quirks
 

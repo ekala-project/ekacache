@@ -38,7 +38,7 @@ that source; ec and ecd behave the same.
 | [ecd-store.md](ecd-store.md) | bitcask packs and hints, index, tiers, budgets, demotion, eviction, recovery | Q-STORE-1..16 |
 | [ecd-identities.md](ecd-identities.md) | IDS: store-file identities and the memo | Q-ID-1..7 |
 | [ecd-slots.md](ecd-slots.md) | host-wide compile slots, fairness, hang-up release | Q-SLOT-1..5 |
-| [ecd-remote.md](ecd-remote.md) | `EKACACHED_CONFIG`, the TCP+TLS listener, the network protocol, identities and namespaces, the central store, purges, upstream | Q-REMOTE-1..6 |
+| [ecd-remote.md](ecd-remote.md) | `EKACACHED_CONFIG`, the TCP+TLS listener, the network protocol, identities and namespaces, the central store, purges, upstream, local sockets and namespaces | Q-REMOTE-1..6 |
 | **ec** | | |
 | [ec-dispatch.md](ec-dispatch.md) | mode selection (argv[0]/argv[1], launcher), usage, process spawning, exit status | Q-DISPATCH-1..8 |
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
@@ -142,6 +142,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | Change | Specified in | Compatibility |
 |---|---|---|
 | `ec stats [--admin <ip:port>]` prints ecd's figures for a person: lookups and hit rate, slots, and per store the entries, tier bytes against budgets, live bytes as a share of pack bytes, the write queue, dropped duplicates and errors. They are read from the admin endpoint's `/metrics`, found through `--admin` or `admin_listen` in `EKACACHED_CONFIG` or (with `EKACACHE_SOCK` unset) `/etc/ekacache/ecd.json`, or else from the socket's `STATS`, with fewer figures. `stats` becomes an `ec` mode, and the usage text gains a line | ec-cache-commands.md §ec stats; ec-dispatch.md §Mode selection, §Usage text, §stats subcommand; environment.md §ec | ecd, the wire and keys unchanged. `ec stats`, or a symlink named `stats`, no longer reaches cc mode with a compiler named `stats` |
+| Local sockets and namespaces: the config's `local` section adds Unix sockets, each with a `read` list and at most one `write` namespace, and local namespaces, each a store of its own (`$XDG_CACHE_HOME/ekacache/namespaces/<name>`). A PUT on a socket with no `write` namespace is read, dropped and answered `OK`; only PUTs into `main` are uploaded; `ekacache_local_puts_denied_total` and `local/<name>` store metrics | ecd-remote.md §Local sockets and namespaces, §Reload, §Logging, §Metrics | only with `local` configured; the command line's socket, its store and ec are unchanged |
 
 ## Proposed changes awaiting sign-off
 
