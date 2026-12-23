@@ -1,9 +1,10 @@
-# ec cache and slot subcommands
+# ec cache, slot and stats subcommands
 
 `ec cache …` gives fetchers and build scripts direct access to ecd: plain blobs
 (`get`/`put`) and whole directory trees stored as content-addressed file blobs plus a listing
 (`get-dir`/`put-dir`). `ec slot <program> …` runs a program while holding an ecd job slot.
-This document specifies the argv grammar, stdin/stdout/stderr bytes, exit codes, the
+`ec stats` prints ecd's figures for a person to read (adopted 2026-12-23, §ec stats). This
+document specifies the argv grammar, stdin/stdout/stderr bytes, exit codes, the
 directory listing and `b/` blob formats, and the behavior of `get-dir` on a miss or a partial
 tree, so that a Rust implementation can be a drop-in replacement. Value compression and the
 socket protocol are in `behaviors/ec-cache-client.md`. Slot semantics on the daemon side are
@@ -31,10 +32,10 @@ Line numbers refer to `jig/src/dir_mode.cc` unless another file is named.
    - no args → usage text (below) to **stderr**, exit **2**;
    - `args[0]` is `--help` or `-h` → usage to **stdout**, exit **0**;
    - otherwise `mode = args[0]`, `args = args[1..]`. If `mode` contains `/` → launcher mode.
-4. The first match wins: `nix-store`, `cache`, `slot`, `gocacheprog`, `rustcwrap`,
-   `reloc-fixup`. Anything else → cc mode with `argv0 = mode`.
+4. The first match wins: `nix-store`, `cache`, `slot`, `stats` (adopted 2026-12-23),
+   `gocacheprog`, `rustcwrap`, `reloc-fixup`. Anything else → cc mode with `argv0 = mode`.
 
-`cache` and `slot` can therefore also be reached through symlinks of those names.
+`cache`, `slot` and `stats` can therefore also be reached through symlinks of those names.
 
 Usage text (exact; each line ends in `\n`):
 
@@ -49,6 +50,7 @@ usage: ec <mode> [args...]   or via a symlink named after the mode
   nix-store <args>      realise paths over the builder RPC socket
   cache get|put <key> <file>, get-dir|put-dir <key> <dir>
   slot <program> <args> run holding an ecd job slot
+  stats                 show ecd's lookups, store and slots
 
   EKACACHE_SOCK  ecd socket (default <store>/../var/nix/ekacache/socket)
   EKACACHE_LOG, EKACACHE_LOG_ARGS  per-invocation log files
@@ -210,6 +212,162 @@ An empty listing creates nothing (not even `dir`), prints `… 0 files, 0 missin
    stderr inherited. If exec fails the child exits **127 with no message**. Death by signal N
    gives `128+N`.
 3. The Slot destructor sends `DONE <build>`, waits for the reply, and unsets `EKACACHE_SLOT`.
+
+---
+
+## `ec stats [--admin <ip:port>]` (adopted 2026-12-23)
+
+Prints ecd's figures for a person to read. They come from the admin endpoint's `/metrics` page
+([ecd-remote.md §Metrics](ecd-remote.md#metrics)) when ec finds an admin address, and from the
+socket's `STATS` line ([ecd-protocol.md §STATS](ecd-protocol.md#stats)) otherwise. The socket
+needs no `admin_listen`, but it has fewer figures and, on Linux, answers only the peers that
+[ecd-daemon.md §Peer authentication](ecd-daemon.md#peer-authentication) accepts. The admin
+endpoint answers anyone who can reach it. `ec stats` never stores, fetches or takes a slot,
+and it never reads stdin.
+
+### Grammar
+
+| argv after `stats` | Behavior | Exit |
+|---|---|---|
+| none | §Admin address, then §Reading /metrics or §Reading STATS | 0 or 1 |
+| `--admin <addr>` | `<addr>` is the admin address. It must parse as `ip:port`, as `admin_listen` does (an IPv4 address, or an IPv6 address in brackets, then `:` and a port). Otherwise ec prints `ec: stats: bad address "<addr>": want ip:port` on stderr | 2 |
+| exactly `--help` or exactly `-h` | the usage text on stdout | 0 |
+| anything else | the usage text on stderr | 2 |
+
+The usage text, which ends with one `\n`:
+
+```
+usage: ec stats [--admin <ip:port>]
+```
+
+### Admin address
+
+Without `--admin`, ec takes the top-level `admin_listen` field of ecd's config file:
+
+1. the file `EKACACHED_CONFIG` names, when the variable is set and non-empty;
+2. otherwise, when `EKACACHE_SOCK` is unset, `/etc/ekacache/ecd.json`, where the NixOS module
+   links the default daemon's config;
+3. otherwise none: `EKACACHE_SOCK` names another daemon, whose config ec does not know, so
+   there is no address.
+
+Nothing else in the file is checked.
+
+| The file | Result |
+|---|---|
+| does not exist, or is a JSON object without `admin_listen`, or with `admin_listen` null | no address; nothing printed |
+| cannot be read for another reason, is not a JSON object, or has an `admin_listen` that is not a string that parses as `ip:port` | `ec: stats: <path>: no usable admin_listen` on stderr; no address |
+| has a valid `admin_listen` | that address |
+
+An unspecified IP (`0.0.0.0` or `::`, which is what a listener bound to every interface has)
+is replaced by the loopback address of the same family (`127.0.0.1` or `::1`), keeping the
+port. This applies to `--admin` as well.
+
+### Reading /metrics
+
+1. Connect over TCP, waiting at most 2 s.
+2. Send `GET /metrics HTTP/1.1\r\nHost: <ip:port>\r\nConnection: close\r\n\r\n`.
+3. Read until the server closes the connection. Each read waits at most 5 s, and at most
+   16 MiB are kept.
+4. The reply's first line, up to the first `\r\n`, must start with `HTTP/1.`, a digit and
+   ` 200 `. The body is everything after the first `\r\n\r\n`, or empty if there is none.
+5. Parse each body line as a sample in the format ecd writes: `<name>` or
+   `<name>{<label>="<value>",…}`, then a space, then a value made of an optional `-`, digits
+   and an optional fractional part, which is dropped. In label values, `\\`, `\"` and `\n` are
+   unescaped. `#` lines and lines that do not parse are skipped.
+6. The page must have an `ekacache_build_info` sample.
+
+If any step fails, ec prints `ec: stats: http://<ip:port>/metrics: <reason>; asking the
+socket` on stderr and continues with §Reading STATS. `<reason>` is the I/O error's text, the
+reply's first line (step 4; `empty reply` when nothing came), `reply too large` (step 3) or
+`not an ecd metrics page` (step 6).
+
+### Reading STATS
+
+ec connects to the socket and negotiates the protocol version as the cache client does
+([ec-cache-client.md §Version negotiation](ec-cache-client.md#version-negotiation-adopted-change-rust-only)),
+then sends `STATS\n` and reads one line.
+
+| Case | stderr | Exit |
+|---|---|---|
+| the connect fails | `ec: stats: cannot connect to <socket>` | 1 |
+| ecd closes the connection before sending a whole line, as the peer check does on Linux | `ec: stats: <socket> hung up; on Linux, run as root or as ecd's user` | 1 |
+| the line, split on single spaces, lacks one of the ten base fields as `<name>=<integer>` | `ec: stats: <socket>: bad reply` | 1 |
+
+Other fields, such as the `up_*` ones, are ignored.
+
+### Output
+
+On success ec writes the report to stdout and exits 0, even after a warning about `/metrics`.
+
+- Counts are decimal integers. A byte figure below 1 KiB is `<n> B`. A larger one is given in
+  the largest unit, of `KiB`, `MiB`, `GiB` and `TiB`, that does not exceed it, with one decimal
+  place, rounded half up (`1.0 KiB`, `8.2 GiB`). A percentage has one decimal place, rounded
+  the same way.
+- `<rate>` is `100 × min(hits, gets) / gets`; the `min` is needed because STATS is not a
+  snapshot (Q-PROTO-10). When `gets` is 0, ` (<rate>%)` is left out.
+- `Live` is `<live> of <bytes> (<share>%)`, where `<share>` is `100 × min(live, bytes) / bytes`,
+  left out (with its space and parentheses) when bytes is 0. Pack bytes also hold record framing
+  and entries since replaced or dropped, which are freed only when their pack is evicted.
+- In `<n> <noun>`, the noun takes a plural `s` unless `<n>` is 1: `1 pack`, `2 packs`.
+- A section line is two spaces, then the label with its colon padded to 14 columns, then the
+  value. A top line is the label with its colon padded to 10 columns, then the value.
+
+From STATS:
+
+```
+ecd at <socket>
+
+Lookups:  <gets> gets, <hits> hits (<rate>%), <puts> puts
+Slots:    <slots> in use, <waiting> waiting
+
+Store:
+  Entries:      <keys> in <packs> pack(s)
+  On disk:      <bytes>
+  Live:         <live> of <bytes> (<share>%)
+```
+
+From `/metrics`, for a local ecd with a cold tier:
+
+```
+ecd <version> at <ip:port>, up <uptime>
+
+Lookups:  <gets> gets, <hits> hits (<rate>%), <puts> puts
+Slots:    <slots> of <limit> in use, <waiting> waiting
+
+Store:
+  Entries:      <keys> in <packs> pack(s)
+  Main tier:    <bytes> of <budget> (<pct>%)
+  Cold tier:    <bytes>, unbounded
+  Live:         <live> of <bytes> (<share>%)
+  Write queue:  empty
+  Duplicates:   <n> dropped
+  Errors:       none
+```
+
+- In the header, `<version>` is the `version` label of `ekacache_build_info` and `<ip:port>`
+  is the address ec connected to. `<uptime>` is the current unix time minus
+  `ekacache_start_time_seconds`, in at most two units: `<d>d <h>h`, `<h>h <m>m`, `<m>m <s>s`
+  or `<s>s`. A negative difference is `0s`. The header ends with `, draining` when
+  `ekacache_draining` is 1.
+- `Lookups` and `Slots` come from the `ekacache_local_*` samples. They are printed, after a
+  blank line, only when the page has `ekacache_local_gets_total`.
+- There is one store section for each role among the `role` labels of `ekacache_store_keys`:
+  `local` first, titled `Store:`, then `central`, titled `Central store:`. A blank line comes
+  before each section.
+  - There is one tier line per `ekacache_store_bytes` sample of the role, ordered by tier
+    number. Tier 0 is `Main tier`, tier 1 is `Cold tier` and any tier n is `Tier n`. If the
+    tier's `ekacache_store_budget_bytes` is above 0, the line is `<bytes> of <budget>
+    (<pct>%)`, where `<pct>` is `100 × bytes / budget`. Otherwise it is `<bytes>, unbounded`.
+  - `Live` is `ekacache_store_live_bytes` of the sum of the tiers' bytes.
+  - `Write queue` appears for `local` only. It is `empty` when `ekacache_store_queue_puts` is
+    0, and otherwise `<n> write(s), <queue_bytes> (<queue_memory_bytes> in memory)`.
+  - `Duplicates` appears for `local` only: `ekacache_store_puts_dropped_total`.
+  - `Errors` is `none`, or the non-zero ones, in this order and joined by `, `, of
+    `<n> checksum error(s)` (`ekacache_store_crc_errors_total`), `<n> dangling lookup(s)`
+    (`ekacache_store_dangling_total`), `<n> verify error(s)`
+    (`ekacache_store_verify_errors_total`) and `<n> failed write(s)`
+    (`ekacache_store_queue_failed_total`).
+- A sample the page does not have counts as 0.
 
 ---
 

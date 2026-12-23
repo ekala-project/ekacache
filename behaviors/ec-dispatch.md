@@ -3,7 +3,7 @@
 This document specifies how the single `ec` binary decides what to do: mode selection from
 `argv[0]` or the first argument, launcher mode (`ec /path/to/<compiler> <args>`) and how it
 recognises compiler drivers (including target-prefixed and versioned names behind nixpkgs-style
-wrappers), the usage text, the small `cache` and `slot` subcommands, and every exit code
+wrappers), the usage text, the small `cache`, `slot` and `stats` subcommands, and every exit code
 produced at this level. It also specifies `process.cc`'s `Run`, which spawns the real compiler
 and maps its wait status to an exit code. The modes themselves are specified elsewhere:
 [`ec-driver-policy.md`](ec-driver-policy.md) (cc mode's driver configuration),
@@ -46,6 +46,7 @@ match mode:
     "nix-store"   -> RunNixStoreMode(args)                  ec-nix-store.md
     "cache"       -> cache subcommands (below)
     "slot"        -> slot subcommand (below)
+    "stats"       -> stats subcommand (below)              adopted 2026-12-23
     "gocacheprog" -> RunGoCacheProg(socket_path)            args ignored
     "rustcwrap"   -> RunRustcMode(args, socket_path)        args = [rustc, rustc-args...]
     "reloc-fixup" -> RunFixupMode(args)                     ec-reloc-fixup.md
@@ -180,6 +181,14 @@ iterator fail, which aborts the process, because ec is built without exceptions.
 `usage: ec slot <program> [args...]\n` to stderr and exits 2. Otherwise it takes a job slot
 (the `Slot` guard, `ec-cache-client.md`), runs `Run(program, args, inherit)` (with a `PATH`
 search), releases the slot and exits with the program's status as mapped by `Run`.
+
+## `stats` subcommand (adopted 2026-12-23)
+
+`ec stats [--admin <ip:port>]` prints ecd's figures from the admin endpoint's `/metrics`, or
+else from the socket's `STATS`. It is specified in
+[`ec-cache-commands.md` §ec stats](ec-cache-commands.md#ec-stats---admin-ipport-adopted-2026-12-23).
+It exits 0 after printing the figures, 1 when it gets none, and 2 on a usage error. Before this
+change, `ec stats` ran cc mode with a compiler named `stats`.
 
 ## Other entry checks
 
