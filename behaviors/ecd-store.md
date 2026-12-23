@@ -465,8 +465,7 @@ A key is **write-once** when it starts with one of:
 | `b/`, `go/o/` | content-addressed: a rewrite has the same bytes |
 
 Every other key may be replaced as before. That includes `m/` manifests, whose `k1` must move to
-a new manifest when an input changes, and which cannot cause a wrong hit (a manifest only
-names `k2` keys whose inputs are checked). It also includes `go/a/` action entries, which Go
+a new manifest when an input changes. It also includes `go/a/` action entries, which Go
 rewrites when their output is gone, and keys chosen by `ec cache put`.
 
 The local daemon opens its store with write-once results on. The central store does not:
@@ -503,7 +502,13 @@ if write_once and key is write-once:
 
 This narrows poisoning; it does not end it. A key that is not stored yet can still be taken
 first: a compile no build on the host has run, or one whose entry was evicted, which a writer
-can force by filling the budget.
+can force by filling the budget. A cached compile can also be redirected: a manifest checks
+only the inputs it names, so a writer can replace `m/<k1>` with an empty manifest (or one with a
+single `!` line for a path that does not exist), which validates and gives a `k2` no honest
+compile writes, and store its own `o/<k2>` there (ec-keys.md §ValidateManifest). Every later
+compile with that `k1` replays it. Keeping untrusted writers out of the store that trusted
+builds read is the fix ([ecd-remote.md §Local sockets and
+namespaces](ecd-remote.md#local-sockets-and-namespaces-adopted-2026-12-23)).
 
 ### Seal
 
