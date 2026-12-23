@@ -59,4 +59,5 @@ with `QUINT_VERSION`.
 ## Commits
 
 Commit messages use the form `area: summary`, e.g. `tests: …`, `ci: …` or `ecd: …`. Make one
-commit per logical change.
+commit per logical change. Don't add AI attribution to commits or pull requests: no
+`Co-Authored-By` trailers or "Generated with" lines.
