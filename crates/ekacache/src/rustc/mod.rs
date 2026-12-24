@@ -17,6 +17,8 @@
 //! directory spelled `/build` in the key, the manifest, env-dep values and the stored dep-info).
 //! 2026-12-24: a proc-macro `.so` is keyed by `ElfDylibId` without its `$out` run path
 //! (Q-RS-12, `key`), and `NIX_RUSTFLAGS` is a key field (Q-RS-13); `rs-schema=10`.
+//! Also on a miss rustc's stderr is forwarded as it is written, not after the compile
+//! (Q-RS-14), so cargo's pipelining keeps working.
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
@@ -195,7 +197,8 @@ struct Lookup<'a> {
 /// ADOPTED Q-CC-2 / Q-CLIENT-2: the slot covers the compile and the three PUTs, and DONE goes
 /// out after them (legacy releases it before storing). Each PUT reply is checked; at the first
 /// refused one `ec: cache put <key> failed` is printed, the remaining PUTs are skipped, and
-/// the outcome is `compiled-unstored`. stderr is forwarded right after the compile, as before.
+/// the outcome is `compiled-unstored`. ADOPTED Q-RS-14: stderr is forwarded as rustc writes
+/// it (legacy writes it after the compile).
 fn compile_and_store(
     client: &mut Client,
     ctx: &mut Ctx,
@@ -205,8 +208,9 @@ fn compile_and_store(
 ) -> (i32, Outcome, Vec<u8>) {
     let store = &ctx.store;
     slot_guard::hold(client, b"", &mut ctx.env, |client, env| {
-        let run = process::run(rustc, &inv.args, Capture::Stderr, env);
-        write_stderr(&run.captured);
+        // ADOPTED Q-RS-14: stderr reaches cargo while rustc runs (the `.rmeta` artifact
+        // notification starts the dependents early); the copy is what is stored
+        let run = process::run(rustc, &inv.args, Capture::TeeStderr, env);
         if run.status != 0 {
             // Q-RS-1: failures are never cached
             return (run.status, Outcome::MissFail, l.missed.clone());
