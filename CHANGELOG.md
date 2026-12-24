@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Crates that use a proc-macro directly (`serde` with `derive`, `tokio` with `macros`, …) now
+  hit across derivations on Linux. The proc-macro's `.so` names the package's `$out/lib` in its
+  run path, which gave those crates a new key in every derivation; `ec` now identifies it
+  without the `$out` entries.
+- rustc keys include `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper adds to rustc's arguments.
+  With `RUSTC_WRAPPER=rustcwrap` in front of that wrapper, a crate built without debug
+  information could be replayed into a `separateDebugInfo` build. rustc entries miss once
+  (`rs-schema=10`).
+- cc mode no longer stores the links rustc makes through `cc`: a random directory name made
+  each one a miss that could never hit again.
 - On a rustc miss, `ec` passes rustc's messages through while rustc runs instead of after it
   exits. cargo starts a crate's dependents when rustc reports its metadata, so with `ec` every
   miss used to hold its dependents back until codegen finished.
