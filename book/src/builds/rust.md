@@ -39,8 +39,9 @@ compilation passes `-C incremental=…`, which makes every crate uncacheable.
   `-C metadata` and `-C extra-filename`;
 - the contents of every `--extern` file, by crate name: the path it was found at is not
   in the key;
-- `CARGO_PKG_NAME`, `CARGO_PKG_VERSION`, `CARGO_CFG_TARGET_FEATURE`, `RUSTFLAGS` and
-  `CARGO_ENCODED_RUSTFLAGS`;
+- `CARGO_PKG_NAME`, `CARGO_PKG_VERSION`, `CARGO_CFG_TARGET_FEATURE`, `RUSTFLAGS`,
+  `CARGO_ENCODED_RUSTFLAGS` and `NIX_RUSTFLAGS` (which nixpkgs' rustc wrapper adds to
+  rustc's arguments, for example `-g` in `separateDebugInfo` packages);
 - environment variables the crate reads with `env!` or `option_env!`, as recorded in
   rustc's dep-info. A change shows as the miss reason `env-changed:NAME`.
 
@@ -49,7 +50,9 @@ build in `/nix/var/nix/builds/nix-<pid>-<n>`), `ec` writes that directory as `/b
 the key and in the stored `.d` file, and puts the real directory back on a hit. So the same
 crate built twice in different build directories hits, as it does in a Linux sandbox.
 On macOS a proc-macro is a `.dylib` that records its own path, so `ec` identifies it by its
-contents without that path, its UUID and its signature.
+contents without that path, its UUID and its signature. On Linux it is a `.so` whose run
+path starts with the package's `$out/lib`, so `ec` identifies it without the `$out`
+entries. A crate that uses a derive macro therefore hits in another derivation too.
 
 One case can go wrong outside a Linux sandbox: a crate that stores a build path as a
 value, such as `env!("CARGO_MANIFEST_DIR")` kept in a string, and reads it at run time
