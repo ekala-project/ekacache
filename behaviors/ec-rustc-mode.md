@@ -136,7 +136,9 @@ manifest validated but the blob was missing or failed to unpack.
 1. Within a scope: `Slot(cache, "")`, using the existing connection. Then
    `Run(rustc, args, kCapture)`. The C++ client releases the slot (**DONE**) before anything is
    stored. The Rust port MUST release it after the PUTs instead (adopted change, cc mode Q-CC-2).
-2. Write the captured stderr to stderr verbatim.
+2. Write the captured stderr to stderr verbatim. The Rust port MUST instead forward each chunk
+   to stderr as soon as it reads it from the pipe, while rustc runs, and keep the same bytes as
+   the captured text (adopted Q-RS-14).
 3. **Failure** (`status != 0`): log `failed` and return the status. **Failures are never
    cached** (Q-RS-1).
 4. `dep_text = ReadFile(out_dir/<crate_name><extra_filename>.d)`. If unreadable: log
@@ -471,6 +473,24 @@ file the building user can write, with any permission bits, on the next hit.
 **Recommendation**: **ADOPTED (signed off 2026-11-21).** A name that is not one path
 component after the `@` rewriting is a malformed record, and the mode is masked to `0777`
 (§Output blob).
+
+### Q-RS-14: stderr is held back until rustc exits, which turns off cargo's pipelining
+
+**Current behavior**: on a miss rustc runs with stderr captured, and ec writes the captured
+text after rustc exits (§Compile and store). cargo passes `--json=artifacts` and starts a
+crate's dependents when rustc reports on stderr that the `.rmeta` is written, before codegen.
+
+**Impact**: on every miss cargo learns of the metadata only when the whole compile is done, so
+dependents wait for codegen too. Measured with cargo's timings on cold builds of this
+repository's workspace: the library time after the metadata was announced fell from 136–188 s
+(no wrapper, or ec without a daemon) to about 3 s, and tokio's metadata arrived at about 8.5 s
+of 9 s instead of about 5 s of 10 s. Hits and uncached runs are not affected (a hit restores
+every output before writing the stored stderr; an uncached run inherits stderr).
+
+**Recommendation**: **ADOPTED (signed off 2026-12-24).** Forward stderr as it is read, keeping
+the captured copy for `e/<k2>` (`ec-dispatch.md` §Run, `TeeStderr`). The bytes written and stored
+are unchanged; only when they are written changes. cc mode keeps writing after the compile:
+make and ninja do not read the compiler's stderr while it runs.
 
 ---
 

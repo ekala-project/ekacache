@@ -44,7 +44,7 @@ that source; ec and ecd behave the same.
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..16 |
-| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..11 |
+| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..11, Q-RS-14 |
 | [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
@@ -143,6 +143,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 |---|---|---|
 | `ec stats [--admin <ip:port>]` prints ecd's figures for a person: lookups and hit rate, slots, and per store the entries, tier bytes against budgets, live bytes as a share of pack bytes, the write queue, dropped duplicates and errors. They are read from the admin endpoint's `/metrics`, found through `--admin` or `admin_listen` in `EKACACHED_CONFIG` or (with `EKACACHE_SOCK` unset) `/etc/ekacache/ecd.json`, or else from the socket's `STATS`, with fewer figures. `stats` becomes an `ec` mode, and the usage text gains a line | ec-cache-commands.md §ec stats; ec-dispatch.md §Mode selection, §Usage text, §stats subcommand; environment.md §ec | ecd, the wire and keys unchanged. `ec stats`, or a symlink named `stats`, no longer reaches cc mode with a compiler named `stats` |
 | Local sockets and namespaces: the config's `local` section adds Unix sockets, each with a `read` list and at most one `write` namespace, and local namespaces, each a store of its own (`$XDG_CACHE_HOME/ekacache/namespaces/<name>`). A PUT on a socket with no `write` namespace is read, dropped and answered `OK`; only PUTs into `main` are uploaded; `ekacache_local_puts_denied_total` and `local/<name>` store metrics | ecd-remote.md §Local sockets and namespaces, §Reload, §Logging, §Metrics | only with `local` configured; the command line's socket, its store and ec are unchanged |
+
+## Adopted changes (signed off 2026-12-24)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| On a rustc miss, stderr is forwarded as rustc writes it rather than after it exits, so cargo sees the `.rmeta` artifact line early and pipelining works; the captured copy stored in `e/` is unchanged (Q-RS-14) | ec-rustc-mode.md §Compile and store, Q-RS-14; ec-dispatch.md §Run | keys, stored values and the bytes on stderr unchanged; only their timing |
 
 ## Proposed changes awaiting sign-off
 
