@@ -104,6 +104,11 @@ pub enum Capture {
     Inherit,
     Stderr,
     Stdout,
+    /// ADOPTED 2026-12-24 (`behaviors/ec-dispatch.md` §Run, `ec-rustc-mode.md` Q-RS-14): as
+    /// `Stderr`, and each chunk is also written to ec's stderr as soon as it is read, so a
+    /// reader of the stream (cargo's pipelining) sees it while the child runs. A failed `fork`
+    /// writes its `ec: fork failed` text there too.
+    TeeStderr,
 }
 
 /// `RunResult`.
@@ -148,11 +153,12 @@ pub fn run<A: AsRef<[u8]>>(
     let envp = env.envp();
     let envp_ptrs: Option<Vec<*const c_char>> = envp.as_deref().map(sys::ptr_array);
     let target_fd = if capture == Capture::Stdout { 1 } else { 2 };
+    let tee = capture == Capture::TeeStderr;
     // a pipe that cannot be made means inheriting (`process.cc:55-57`); CLOEXEC closes both
     // originals in the child at exec, as legacy closes them by hand
     let pipe = match capture {
         Capture::Inherit => None,
-        Capture::Stderr | Capture::Stdout => cloexec_pipe(),
+        Capture::Stderr | Capture::Stdout | Capture::TeeStderr => cloexec_pipe(),
     };
 
     // SAFETY: fork has no preconditions; the child below only calls async-signal-safe
@@ -160,9 +166,13 @@ pub fn run<A: AsRef<[u8]>>(
     #[allow(unsafe_code)]
     let pid = unsafe { libc::fork() };
     if pid < 0 {
+        let captured = b"ec: fork failed\n".to_vec();
+        if tee {
+            forward(&captured);
+        }
         return RunResult {
             status: EXEC_FAILED,
-            captured: b"ec: fork failed\n".to_vec(),
+            captured,
         };
     }
     if pid == 0 {
@@ -187,6 +197,9 @@ pub fn run<A: AsRef<[u8]>>(
         let mut buf = [0u8; 4096];
         // legacy stops at the first read that returns <= 0, EINTR included
         while let Ok(n @ 1..) = rustix::io::read(&read_end, &mut buf) {
+            if tee {
+                forward(&buf[..n]);
+            }
             captured.extend_from_slice(&buf[..n]);
         }
     }
@@ -212,6 +225,13 @@ pub fn run<A: AsRef<[u8]>>(
         SIGNAL_BASE + libc::WTERMSIG(wstatus)
     };
     RunResult { status, captured }
+}
+
+/// `TeeStderr`: write `bytes` to ec's stderr now, ignoring errors (as the callers that write
+/// the captured text after the run do). Rust's stderr is unbuffered.
+fn forward(bytes: &[u8]) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(bytes);
 }
 
 /// ADOPTED Q-CC-5 (`behaviors/ec-cc-mode.md`): resource errors that say nothing about the
@@ -323,6 +343,20 @@ mod tests {
         let r = sh("head -c 1000000 /dev/zero >&2", Capture::Stderr, &e);
         assert_eq!(r.status, 0);
         assert_eq!(r.captured.len(), 1_000_000);
+    }
+
+    /// ADOPTED Q-RS-14: `TeeStderr` captures what `Stderr` does (the forwarding to ec's own
+    /// stderr is checked end to end, `tests/rustc_mode.rs` `miss_streams_stderr`).
+    #[test]
+    fn tee_captures_like_stderr() {
+        let e = env();
+        for script in [
+            "echo out; echo err >&2; exit 2",
+            "head -c 100000 /dev/zero >&2",
+        ] {
+            let tee = sh(script, Capture::TeeStderr, &e);
+            assert_eq!(tee, sh(script, Capture::Stderr, &e), "{script}");
+        }
     }
 
     #[test]
