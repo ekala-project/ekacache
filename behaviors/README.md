@@ -44,7 +44,7 @@ that source; ec and ecd behave the same.
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..17 |
-| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..13 |
+| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..14 |
 | [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
@@ -151,6 +151,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | A `--extern` `.so` that parses as 64-bit little-endian ELF with a run path (a proc-macro on Linux) is keyed by `ElfDylibId`: its contents without the run-path entries under `$out` and without the layout shift their length causes (`extern:E:<hash>`) (Q-RS-12) | ec-rustc-mode.md §Relocatable keys item 8, Q-RS-12 | `rs-schema=10`: every rustc entry of `rs-schema=9` misses once. Crates that use a proc-macro now hit across derivations |
 | rustc keys hash `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper appends to the arguments, as a sixth env field (Q-RS-13) | ec-rustc-mode.md §Request key, Q-RS-13; environment.md | part of `rs-schema=10` |
 | cc mode does not cache a compile or link whose arguments name a path component `rustc` plus six ASCII letters or digits: rustc's per-link directory, whose random name made every such link a miss (Q-CC-17) | ec-cc-mode.md §Additional uncacheable cases rule D, Q-CC-17 | cc keys unchanged; rustc's links run uncached (`linked`) instead of storing entries that never hit |
+| On a rustc miss, stderr is forwarded as rustc writes it rather than after it exits, so cargo sees the `.rmeta` artifact line early and pipelining works; the captured copy stored in `e/` is unchanged (Q-RS-14) | ec-rustc-mode.md §Compile and store, Q-RS-14; ec-dispatch.md §Run | keys, stored values and the bytes on stderr unchanged; only their timing |
 
 ## Proposed changes awaiting sign-off
 
