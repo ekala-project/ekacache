@@ -87,11 +87,18 @@ fn digits(s: &[u8]) -> bool {
 
 /// Rule D (Q-CC-16): a whole path component another toolchain's temp files live under:
 /// `go-build[0-9]+` (cgo's `$WORK`), `ghc[0-9]+_[0-9]+`, `tmpxft_…` (nvcc), `camlasm…`
-/// (ocamlopt).
+/// (ocamlopt), and (ADOPTED Q-CC-17, 2026-12-24) `rustc` and six ASCII letters or digits:
+/// the directory rustc creates in its out-dir for each link (`symbols.o`).
 #[must_use]
 pub fn foreign_temp_component(component: &[u8]) -> bool {
     if let Some(rest) = component.strip_prefix(b"go-build") {
         return digits(rest);
+    }
+    if let Some(rest) = component.strip_prefix(b"rustc")
+        && rest.len() == 6
+        && rest.iter().all(u8::is_ascii_alphanumeric)
+    {
+        return true;
     }
     if let Some(rest) = component.strip_prefix(b"ghc")
         && let Some(us) = rest.iter().position(|&c| c == b'_')
@@ -236,6 +243,9 @@ mod tests {
             &["/build/camlasm7f.s"],
             &["camlasm"],
             &["-o/tmp/go-build1/x.o"],
+            // ADOPTED Q-CC-17: rustc's link directory
+            &["/build/source/target/release/deps/rustca0HwVl/symbols.o"][..],
+            &["-L", "/b/target/deps/rustcZZ0099/raw-dylibs"],
         ] {
             assert!(refuses(args), "{args:?}");
         }
@@ -248,6 +258,12 @@ mod tests {
             &["/build/ghcx1_2/x.c"],
             &["/build/xtmpxft_1.c"],
             &["-I/build/mycamlasm"],
+            &["/b/deps/rustc/x.o"],
+            &["/b/deps/rustcAbc12/x.o"],
+            &["/b/deps/rustcAbc1234/x.o"],
+            &["/b/deps/rustcAb-123/x.o"],
+            &["/b/deps/xrustcAbc123/x.o"],
+            &["/b/rustc-1.99.1-src/x.o"],
         ] {
             assert!(!refuses(args), "{args:?}");
         }
