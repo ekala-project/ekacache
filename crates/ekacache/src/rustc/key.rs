@@ -9,7 +9,7 @@ use ekacache_core::hasher::Hasher;
 use ekacache_core::keys::{RequestKey, Tool};
 use ekacache_core::store_path::Store;
 
-use super::dylib_id::macho_dylib_id;
+use super::dylib_id::{elf_dylib_id, macho_dylib_id};
 use super::parse::RustInvocation;
 use crate::client::Client;
 use crate::twokey;
@@ -17,16 +17,21 @@ use crate::util::read_file;
 
 /// Field 1. ADOPTED Q-RS-3: the C++ jig writes `rs-schema=7`; entries made under it lack the
 /// env-dep lines, so neither ec reads the other's. ADOPTED 2026-12-14 (§Relocatable keys):
-/// `rs-schema=9`, for `--extern` keyed by name and the masked build directory.
-pub const SCHEMA: &[u8] = b"rs-schema=9";
+/// `rs-schema=9`, for `--extern` keyed by name and the masked build directory. ADOPTED
+/// 2026-12-24: `rs-schema=10`, for `ElfDylibId` (Q-RS-12) and `NIX_RUSTFLAGS` (Q-RS-13).
+pub const SCHEMA: &[u8] = b"rs-schema=10";
 
 /// The variables hashed into k1 as `NAME=value` (empty when unset), in this order.
-pub const KEY_ENV: [&str; 5] = [
+///
+/// ADOPTED Q-RS-13 (2026-12-24): `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper appends to
+/// rustc's arguments, so ec does not see them when it runs in front of that wrapper.
+pub const KEY_ENV: [&str; 6] = [
     "CARGO_PKG_NAME",
     "CARGO_PKG_VERSION",
     "CARGO_CFG_TARGET_FEATURE",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
+    "NIX_RUSTFLAGS",
 ];
 
 /// What k1 is computed from, besides the parsed invocation.
@@ -51,10 +56,17 @@ fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
 }
 
 /// `InputId(path) or "?"`, except that a `.dylib` (a proc-macro on macOS) that parses as
-/// Mach-O is `MachoDylibId` (ADOPTED 2026-12-14, §Relocatable keys item 7).
-fn extern_id(store: &Store, path: &[u8]) -> Vec<u8> {
+/// Mach-O is `MachoDylibId` (ADOPTED 2026-12-14, §Relocatable keys item 7), and a `.so` (a
+/// proc-macro on Linux) that parses as ELF with a run path is `ElfDylibId` with ec's `$out`
+/// (ADOPTED 2026-12-24, Q-RS-12, item 8).
+fn extern_id(store: &Store, path: &[u8], env: &Env) -> Vec<u8> {
     if path.ends_with(b".dylib")
         && let Some(id) = read_file(path).and_then(|b| macho_dylib_id(&b))
+    {
+        return id;
+    }
+    if path.ends_with(b".so")
+        && let Some(id) = read_file(path).and_then(|b| elf_dylib_id(&b, env.get("out")))
     {
         return id;
     }
@@ -76,7 +88,7 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
     ];
     fields.extend(inv.key_args.iter().map(|a| store.key(a)));
     for rlib in &inv.externs {
-        fields.push(field(b"extern:", &extern_id(store, rlib)));
+        fields.push(field(b"extern:", &extern_id(store, rlib, k.env)));
     }
     for var in KEY_ENV {
         let mut f = var.as_bytes().to_vec();
@@ -225,7 +237,7 @@ mod tests {
         let f: Vec<String> = f.iter().map(|x| s(x)).collect();
         let rid = s(&store.input_id(&b(&rlib)).unwrap());
         let want = vec![
-            "rs-schema=9".to_owned(),
+            "rs-schema=10".to_owned(),
             "rustc=/no/such/rustc".to_owned(),
             "stdlib=?".to_owned(),
             "cwd=/w/x".to_owned(),
@@ -243,6 +255,7 @@ mod tests {
             "CARGO_CFG_TARGET_FEATURE=".to_owned(),
             "RUSTFLAGS=".to_owned(),
             "CARGO_ENCODED_RUSTFLAGS=".to_owned(),
+            "NIX_RUSTFLAGS=".to_owned(),
             "pub fn f() {}\n".to_owned(),
         ];
         assert_eq!(f, want);

@@ -15,6 +15,8 @@
 //! the hit's `GET o/` and `GET e/` pipelined in one round trip (§Lookup), and relocatable keys
 //! (§Relocatable keys, 2026-12-14: `--extern` keyed by name, and inside a Nix build the build
 //! directory spelled `/build` in the key, the manifest, env-dep values and the stored dep-info).
+//! 2026-12-24: a proc-macro `.so` is keyed by `ElfDylibId` without its `$out` run path
+//! (Q-RS-12, `key`), and `NIX_RUSTFLAGS` is a key field (Q-RS-13); `rs-schema=10`.
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).

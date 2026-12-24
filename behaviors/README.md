@@ -43,8 +43,8 @@ that source; ec and ecd behave the same.
 | [ec-dispatch.md](ec-dispatch.md) | mode selection (argv[0]/argv[1], launcher), usage, process spawning, exit status | Q-DISPATCH-1..8 |
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
-| [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..16 |
-| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..11 |
+| [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..17 |
+| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..13 |
 | [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
@@ -143,6 +143,14 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 |---|---|---|
 | `ec stats [--admin <ip:port>]` prints ecd's figures for a person: lookups and hit rate, slots, and per store the entries, tier bytes against budgets, live bytes as a share of pack bytes, the write queue, dropped duplicates and errors. They are read from the admin endpoint's `/metrics`, found through `--admin` or `admin_listen` in `EKACACHED_CONFIG` or (with `EKACACHE_SOCK` unset) `/etc/ekacache/ecd.json`, or else from the socket's `STATS`, with fewer figures. `stats` becomes an `ec` mode, and the usage text gains a line | ec-cache-commands.md §ec stats; ec-dispatch.md §Mode selection, §Usage text, §stats subcommand; environment.md §ec | ecd, the wire and keys unchanged. `ec stats`, or a symlink named `stats`, no longer reaches cc mode with a compiler named `stats` |
 | Local sockets and namespaces: the config's `local` section adds Unix sockets, each with a `read` list and at most one `write` namespace, and local namespaces, each a store of its own (`$XDG_CACHE_HOME/ekacache/namespaces/<name>`). A PUT on a socket with no `write` namespace is read, dropped and answered `OK`; only PUTs into `main` are uploaded; `ekacache_local_puts_denied_total` and `local/<name>` store metrics | ecd-remote.md §Local sockets and namespaces, §Reload, §Logging, §Metrics | only with `local` configured; the command line's socket, its store and ec are unchanged |
+
+## Adopted changes (signed off 2026-12-24)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| A `--extern` `.so` that parses as 64-bit little-endian ELF with a run path (a proc-macro on Linux) is keyed by `ElfDylibId`: its contents without the run-path entries under `$out` and without the layout shift their length causes (`extern:E:<hash>`) (Q-RS-12) | ec-rustc-mode.md §Relocatable keys item 8, Q-RS-12 | `rs-schema=10`: every rustc entry of `rs-schema=9` misses once. Crates that use a proc-macro now hit across derivations |
+| rustc keys hash `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper appends to the arguments, as a sixth env field (Q-RS-13) | ec-rustc-mode.md §Request key, Q-RS-13; environment.md | part of `rs-schema=10` |
+| cc mode does not cache a compile or link whose arguments name a path component `rustc` plus six ASCII letters or digits: rustc's per-link directory, whose random name made every such link a miss (Q-CC-17) | ec-cc-mode.md §Additional uncacheable cases rule D, Q-CC-17 | cc keys unchanged; rustc's links run uncached (`linked`) instead of storing entries that never hit |
 
 ## Proposed changes awaiting sign-off
 

@@ -612,7 +612,8 @@ fn env_deps_with_real_rustc() {
     );
 }
 
-/// The k1 fields that come from outside the argv: the five variables, the toolchain, the cwd.
+/// The k1 fields that come from outside the argv: the six variables (ADOPTED Q-RS-13:
+/// `NIX_RUSTFLAGS`), the toolchain, the cwd.
 #[test]
 fn key_environment() {
     let ws = Ws::new();
@@ -630,6 +631,7 @@ fn key_environment() {
         "CARGO_CFG_TARGET_FEATURE",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
+        "NIX_RUSTFLAGS",
     ] {
         assert_ne!(k1_with(&[(var, "x")]), k1, "{var}");
         // set-but-empty is the same as unset here
