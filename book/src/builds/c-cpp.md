@@ -35,7 +35,8 @@ These invocations always run the real compiler:
   `-Xclang -load`, `-Xclang -plugin`, `-specs=`.
 - **Assembly with `.incbin`** in the source or anything it includes.
 - **Temporary-directory compiles from other toolchains:** cgo (`go-build…`), GHC
-  (`ghc…_…`), nvcc (`tmpxft_…`), ocamlopt (`camlasm…`). They would never hit.
+  (`ghc…_…`), nvcc (`tmpxft_…`), ocamlopt (`camlasm…`), and the links rustc makes
+  through `cc` (`rustc` plus six random characters). They would never hit.
 - **Timestamps:** a source that mentions `__DATE__`, `__TIME__` or `__TIMESTAMP__`. If a
   header in the build tree mentions them, the compile runs and the result is not stored.
 - **Links** with `-fuse-ld=gold`, and all Mach-O and COFF links.
