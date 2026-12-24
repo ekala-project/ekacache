@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On a rustc miss, `ec` passes rustc's messages through while rustc runs instead of after it
+  exits. cargo starts a crate's dependents when rustc reports its metadata, so with `ec` every
+  miss used to hold its dependents back until codegen finished.
+
 - `ec stats` shows `ecd`'s lookups and hit rate, slots and store use, from the admin endpoint
   when `admin_listen` is set, and otherwise from the socket.
 - Trusted and untrusted builds on one machine: the config's `local` section gives the local
