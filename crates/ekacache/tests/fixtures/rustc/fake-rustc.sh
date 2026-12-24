@@ -10,6 +10,8 @@
 #   FAKE_ENV_DEPS    "# env-dep:" lines, one per word
 #   FAKE_NO_DEPINFO  no .d at all
 #   FAKE_MODE        chmod the rlib to this
+#   FAKE_WAIT_FOR    after FAKE_STDERR, wait up to 5 s for this file to exist, and write
+#                    "timeout" to stderr if it does not (is stderr seen while rustc runs?)
 out= name= extra= src= prev=
 for a in "$@"; do
   case "$prev" in
@@ -26,6 +28,14 @@ for a in "$@"; do
 done
 if [ -n "$FAKE_RUSTC_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_RUSTC_LOG"; fi
 if [ -n "$FAKE_STDERR" ]; then printf '%s' "$FAKE_STDERR" >&2; fi
+if [ -n "$FAKE_WAIT_FOR" ]; then
+  i=0
+  while [ ! -e "$FAKE_WAIT_FOR" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 100 ]; then printf 'timeout\n' >&2; break; fi
+    sleep 0.05
+  done
+fi
 if [ -n "$FAKE_STDOUT" ]; then printf '%s' "$FAKE_STDOUT"; fi
 if [ "${FAKE_STATUS:-0}" != 0 ]; then exit "$FAKE_STATUS"; fi
 if [ -z "$out" ] || [ -z "$src" ]; then exit 0; fi

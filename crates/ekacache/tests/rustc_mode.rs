@@ -362,6 +362,58 @@ fn miss_store_hit() {
 }
 
 /// Q-RS-1: failures are never cached; nothing is PUT and the next run compiles again.
+/// ADOPTED Q-RS-14: on a miss, rustc's stderr reaches ec's stderr while rustc still runs (cargo
+/// starts a crate's dependents when the `.rmeta` artifact line arrives), and the stored copy is
+/// byte for byte what rustc wrote.
+#[test]
+fn miss_streams_stderr() {
+    use ekacache_testkit::busy::CommandBusyExt as _;
+    use std::io::{BufRead, BufReader, Read};
+
+    let ws = Ws::new();
+    let d = Server::fake();
+    let go = ws.root.join("go");
+    let artifact = "{\"$message_type\":\"artifact\",\"emit\":\"metadata\"}\n";
+    let mut argv = vec![
+        OsString::from("rustcwrap"),
+        ws.rustc.clone().into_os_string(),
+    ];
+    argv.extend(ws.lib_args(&[]));
+    let mut child = Command::new(EC)
+        .args(&argv)
+        .current_dir(&ws.root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("EKACACHE_SOCK", &d.sock)
+        .env("EKACACHE_LOG", &ws.log)
+        .env("FAKE_INPUTS", "src/m.rs")
+        .env("FAKE_STDERR", artifact)
+        .env("FAKE_WAIT_FOR", &go)
+        .stderr(std::process::Stdio::piped())
+        .spawn_busy()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut first = String::new();
+    stderr.read_line(&mut first).unwrap();
+    // rustc is still waiting for this
+    std::fs::write(&go, "").unwrap();
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(first, artifact);
+    assert_eq!(rest, "", "rustc's stderr arrived only after it exited");
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    let log = d.take_log();
+    let e_key = log
+        .iter()
+        .find_map(|r| {
+            let k = String::from_utf8(r.arg.clone()).unwrap();
+            (r.verb == "PUT" && k.starts_with("e/")).then_some(k)
+        })
+        .unwrap();
+    assert_eq!(put_value(&log, &e_key), artifact.as_bytes());
+}
+
 #[test]
 fn failures_are_not_cached() {
     let ws = Ws::new();
