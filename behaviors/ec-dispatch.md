@@ -222,7 +222,10 @@ to 8 bits by `exit`).
    `execvp(program, argv)` (with a `PATH` search when `program` has no `/`). On failure,
    `_exit(127)` with **no message** (Q-DISPATCH-5). The child inherits ec's whole environment,
    including `EKACACHE_SLOT` and `EKACACHE_ABSENT_LOG` when set, stdin, and the uncaptured stdout or stderr.
-5. Parent: if capturing, read the pipe to EOF into `stderr_text` (4096-byte reads).
+5. Parent: if capturing, read the pipe to EOF into `stderr_text` (4096-byte reads). The Rust
+   port's `TeeStderr` mode (rustc mode's miss, adopted Q-RS-14 in `ec-rustc-mode.md`) also
+   writes each chunk to ec's stderr as it is read, and writes the `ec: fork failed` text of
+   step 3 there too.
 6. `waitpid(pid, &status, 0)`, retried on `EINTR`. Any other error returns with status **1**
    (the default) and what was captured.
 7. Status: `WIFEXITED` → `WEXITSTATUS`. Otherwise (killed by a signal) **128 + signal number**.
