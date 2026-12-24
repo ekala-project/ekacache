@@ -93,14 +93,14 @@ Fields, in order (framing in `ec-keys.md`):
 
 | # | Field |
 |---|---|
-| 1 | `rs-schema=7` (C++). The Rust port MUST use `rs-schema=9` (adopted Q-RS-3, then §Relocatable keys) |
+| 1 | `rs-schema=7` (C++). The Rust port MUST use `rs-schema=10` (adopted Q-RS-3, then §Relocatable keys, then Q-RS-12 and Q-RS-13) |
 | 2 | `"rustc=" + ToolId(OnPath(rustc))` |
 | 3 | `"stdlib=" + StdlibIds(cache, rustc, sysroot)` |
 | 4 | `"cwd=" + Key(current_path())` |
 | 5 | `"src=" + Key(source)` (as spelled on the command line) |
 | 6… | `Key(a)` for each `a` in `key_args`, in argv order |
 | … | `"extern:" + (InputId(path) or "?")` for each path in `externs`, in order |
-| … | `CARGO_PKG_NAME=<v>`, `CARGO_PKG_VERSION=<v>`, `CARGO_CFG_TARGET_FEATURE=<v>`, `RUSTFLAGS=<v>`, `CARGO_ENCODED_RUSTFLAGS=<v>`: five fields, `<v>` = `Env(var)`, empty when unset. Rust port: `MaskBuildTop(Env(var))` (§Relocatable keys) |
+| … | `CARGO_PKG_NAME=<v>`, `CARGO_PKG_VERSION=<v>`, `CARGO_CFG_TARGET_FEATURE=<v>`, `RUSTFLAGS=<v>`, `CARGO_ENCODED_RUSTFLAGS=<v>`: five fields, `<v>` = `Env(var)`, empty when unset. Rust port: `MaskBuildTop(Env(var))` (§Relocatable keys), and a sixth field `NIX_RUSTFLAGS=<v>` in the same form (adopted Q-RS-13) |
 | last | the source file's raw bytes |
 
 k1 text = `"rs/" + hex` (`keys.h`, `TestManifest`). The manifest key is `m/rs/<hex>`. Unlike cc
@@ -273,6 +273,60 @@ directory. The Rust port MUST make these keys independent of where the build ran
    other bytes depend on the directory (for example a crate hash over an `include!`d
    `OUT_DIR` file) still gets a new field. rustc's dep-info does not list `--extern` files, so
    manifests are unchanged.
+8. **Proc-macro shared objects** (adopted 2026-12-24, Q-RS-12). For an `externs` path that ends
+   in `.so` and is readable, the `extern:` field holds `ElfDylibId(bytes, $out)` instead of
+   `InputId` when that is defined, where `$out` is ec's `out` environment variable (none when
+   unset). This applies with or without a build top. A Nix build links every shared object with
+   `-rpath $out/lib` (`NIX_LDFLAGS`, set by stdenv's `_addRpathPrefix`), so the same proc-macro
+   linked in two derivations differs in its `DT_RUNPATH` string. When the two `$out` differ in
+   length, GNU ld also moves the sections after `.dynstr` within its segment, which changes
+   their addresses, the `.dynamic` entries that point at them, `DT_STRSZ` and the segment's
+   sizes. Later segments start on a page boundary and do not move.
+
+   `ElfDylibId(bytes, out)` is defined when all of these hold:
+   - `bytes` starts with `7f 45 4c 46 02 01` (ELF, 64-bit, little-endian), `e_phentsize` is 56,
+     `e_shentsize` is 64, `e_shstrndx < e_shnum`, and both header tables fit in the file;
+   - every section that is not `SHT_NOBITS` fits in the file, and every section name is a
+     NUL-terminated string of the section-name table;
+   - exactly one section is `SHT_DYNAMIC`, its size is a multiple of 16, and its `sh_link` is
+     an `SHT_STRTAB` section (`.dynstr`);
+   - `.dynamic` has at least one `DT_RPATH` or `DT_RUNPATH` entry, and each names a
+     NUL-terminated string in `.dynstr`;
+   - a `PT_LOAD` segment's file range holds `.dynstr` (the first such: the *string segment*).
+
+   The *shifted* sections are those that are not `SHT_NOBITS` and whose `sh_offset` is at or
+   after the end of `.dynstr` and before the end of the string segment. Its value is
+   `"E:" + hex(HashOf(normal))`, where `normal` is the concatenation of:
+   1. `elf\n` and the 64-byte ELF header;
+   2. each program header in order, whole, except the string segment's without `p_filesz` and
+      `p_memsz` (bytes 32–47);
+   3. for each section in order: its name and a NUL; `sh_type` and `sh_flags` (header bytes
+      4–15); `sh_addr` and `sh_offset` (bytes 16–31) unless it is shifted; `sh_link`,
+      `sh_info`, `sh_addralign` and `sh_entsize` (bytes 40–63); the length of its contents
+      below as a little-endian u64 (`sh_size` for `SHT_NOBITS`); and the contents:
+      - `SHT_NOBITS`: nothing;
+      - `.dynstr`: its bytes without those of each run-path string and its NUL;
+      - `.dynamic`: for each entry, in order, except `DT_RPATH`, `DT_RUNPATH` and `DT_STRSZ`:
+        the tag (u64), then, for an address tag (`DT_PLTGOT`, `DT_HASH`, `DT_STRTAB`,
+        `DT_SYMTAB`, `DT_RELA`, `DT_INIT`, `DT_FINI`, `DT_REL`, `DT_JMPREL`, `DT_INIT_ARRAY`,
+        `DT_FINI_ARRAY`, `DT_PREINIT_ARRAY`, `DT_RELR`, `DT_GNU_HASH`, `DT_VERSYM`,
+        `DT_VERDEF`, `DT_VERNEED`) whose value lies in a shifted section `j`, the byte `01`,
+        `j` (u64) and the value minus `j`'s `sh_addr` (u64); otherwise the byte `00` and the
+        value (u64);
+      - `SHT_SYMTAB` and `SHT_DYNSYM` with a size that is a multiple of 24: the entries, with
+        the value of each symbol whose `st_shndx` is a shifted section replaced by the value
+        minus that section's `sh_addr` (wrapping);
+      - any other section: its bytes;
+   4. for each run-path entry of `.dynamic`, in order: `\nrpath=` or `\nrunpath=`, then its
+      string split on `:` without the elements that are `out` or start with `out/`, joined
+      with `:`. Nothing is removed when `out` is none, relative or `/`.
+
+   Bytes outside the headers and the sections (padding between them) are not part of
+   `normal`. Any other difference between two objects, including a move of a later segment,
+   changes the value, so the worst case is a miss. The run path's other entries (glibc, the
+   compiler's runtime) still count. Without `ElfDylibId`, every crate that names a
+   proc-macro with `--extern` (`serde` with `derive`, `tokio` with `macros`, …) misses in each
+   new derivation, in content mode too unless the package's name is the same.
 
 **Known risk: build paths compiled in as values.** Masking assumes a path into the build
 directory only reaches the output as debug info, panic locations or dep-info. A crate that
@@ -289,13 +343,15 @@ pattern. cc mode keeps the build directory in defines for the same reason
 (`ec-cc-mode.md` §Relocatable keys, item 2).
 
 Because the key fields changed meaning, field 1 is `rs-schema=9`; entries written under
-`rs-schema=8` are not found. cc mode masks the same directory (`ec-cc-mode.md` §Relocatable
-keys).
+`rs-schema=8` are not found. Item 8 and Q-RS-13 changed them again: field 1 is
+`rs-schema=10` (2026-12-24), and `rs-schema=9` entries are not found. cc mode masks the same
+directory (`ec-cc-mode.md` §Relocatable keys).
 
 Test vectors: `crates/ekacache-core/src/build_top.rs`,
 `crates/ekacache/src/rustc/key.rs` `relocatable_across_build_directories`,
 `crates/ekacache/src/rustc/pack.rs` `rewrite_dep_info_touches_only_dep_info`,
-`crates/ekacache/src/rustc/dylib_id.rs`, `key.rs` `proc_macro_dylibs_by_normalised_contents`.
+`crates/ekacache/src/rustc/dylib_id.rs` (`out_entries_and_their_layout_shift_do_not_count`,
+`real_proc_macro_in_two_derivations`), `key.rs` `proc_macro_dylibs_by_normalised_contents`.
 
 ## Quirks
 
@@ -471,6 +527,36 @@ file the building user can write, with any permission bits, on the next hit.
 **Recommendation**: **ADOPTED (signed off 2026-11-21).** A name that is not one path
 component after the `@` rewriting is a malformed record, and the mode is masked to `0777`
 (§Output blob).
+
+### Q-RS-12: A proc-macro's `$out` run path changes the key of every crate that uses it
+
+**Current behavior**: an `--extern` file other than a Mach-O `.dylib` is keyed by `InputId`,
+its whole contents. On Linux a proc-macro is an ELF `.so` whose `DT_RUNPATH` starts with
+`$out/lib` in a Nix build (§Relocatable keys item 8).
+
+**Impact**: the crates that name a proc-macro with `--extern` miss in every new derivation.
+Measured on this repository's workspace with another `$out`: `serde` twice and `tokio` twice
+(about 12 s of CPU each for tokio), with every crate downstream still hitting, because the
+recompiled rmeta is the same.
+
+**Recommendation**: **ADOPTED (signed off 2026-12-24).** `ElfDylibId`, §Relocatable keys
+item 8. `rs-schema=10`.
+
+### Q-RS-13: `NIX_RUSTFLAGS` is not in the key
+
+**Current behavior**: nixpkgs' rustc wrapper (`pkgs/build-support/rust/rustc-wrapper`) appends
+the words of `$NIX_RUSTFLAGS` to rustc's arguments. With ec in front of that wrapper (cargo's
+`RUSTC_WRAPPER` pointing at `rustcwrap`, cargo's `rustc` being the wrapper), ec never sees
+those flags. nixpkgs sets `NIX_RUSTFLAGS` to `-g -C strip=none` for `separateDebugInfo`
+packages and adds `-C opt-level=0` in the keep-debug-info adapter.
+
+**Impact**: a crate built without debug information can be replayed into a
+`separateDebugInfo` build, or one built at `opt-level=0` into an optimised build: the outputs
+depend on what is in the cache. A package set that runs ec inside the wrapper, after the
+flags are added, is not affected.
+
+**Recommendation**: **ADOPTED (signed off 2026-12-24).** `NIX_RUSTFLAGS=<v>` is a sixth env
+field after `CARGO_ENCODED_RUSTFLAGS`, masked like the others (§Request key). `rs-schema=10`.
 
 ---
 
