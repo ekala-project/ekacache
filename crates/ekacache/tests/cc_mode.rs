@@ -397,6 +397,26 @@ fn adopted_rules() {
     w.write("go-build123/b001/x.c", "int g(void) { return 2; }\n");
     let (_, log) = w.ec(rust(), &compiler, &["-c", "go-build123/b001/x.c"]);
     assert_eq!(log, row("uncacheable", "go-build123/b001/x.c"));
+    // ADOPTED Q-CC-17: a link of rustc's, with `symbols.o` in its per-link directory
+    w.write(
+        "main.c",
+        "int f(void);\nint main(void) { return f() - 1; }\n",
+    );
+    w.write("rustcAb0Z9q/symbols.c", "int ekacache_symbols;\n");
+    let (_, log) = w.ec(rust(), &compiler, &["-c", "main.c", "-o", "main.o"]);
+    assert_eq!(log, row("compiled", "main.c new-key"));
+    let (_, log) = w.ec(
+        rust(),
+        &compiler,
+        &["-c", "rustcAb0Z9q/symbols.c", "-o", "rustcAb0Z9q/symbols.o"],
+    );
+    assert_eq!(log, row("uncacheable", "rustcAb0Z9q/symbols.c"));
+    let (_, log) = w.ec(rust(), &compiler, &["-c", "a.c", "-o", "a.o"]);
+    assert_eq!(log.len(), 1);
+    let link = ["rustcAb0Z9q/symbols.o", "main.o", "a.o", "-o", "prog"];
+    let (out, log) = w.ec(rust(), &compiler, &link);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(log, row("linked", "prog"));
     // rule C before lookup: the source itself
     w.write("data.bin", "DATA");
     w.write("inc.S", ".data\n.incbin \"data.bin\"\n");
