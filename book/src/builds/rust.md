@@ -60,6 +60,10 @@ later in the same build (from a test or a build script). A hit from another buil
 directory gives it that other, deleted, directory. Crates from `/nix/store`, such as
 vendored dependencies, are not affected.
 
+On a miss, `ec` passes rustc's messages through as rustc writes them. cargo starts the
+crates that depend on one as soon as rustc reports its metadata, before codegen ends, and
+that works with `ec` as it does without it.
+
 ## On a hit
 
 `ec` restores every output named in the dep-info into `--out-dir`, renamed to the current
