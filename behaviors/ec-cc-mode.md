@@ -232,6 +232,7 @@ component):
 | `ghc[0-9]+_[0-9]+` | GHC temp dir |
 | `tmpxft_` followed by anything | nvcc |
 | `camlasm` followed by anything | ocamlopt assembly |
+| `rustc` followed by exactly six ASCII letters or digits | rustc's directory for one link (`symbols.o`), in its out-dir. Adopted 2026-12-24 (Q-CC-17) |
 
 These compiles never hit (the random path is in the key) and would only push useful entries
 out of the cache. The rule matches names, not `$TMPDIR`: inside the Nix sandbox `TMPDIR` is
@@ -846,6 +847,22 @@ followed by 3 to 4 PUTs that can never hit again.
 **Recommendation**: **ADOPTED (signed off 2026-11-17).** See §Additional uncacheable cases,
 rule D. Masking these names instead would not produce hits, because the manifest would then
 name inputs under random directories that cannot be resolved later.
+
+### Q-CC-17: rustc's links are stored under keys that never repeat
+
+**Current behavior**: rustc links an executable, proc-macro or build script by running `cc`
+with, among its objects, `symbols.o` in a directory it creates for that link in its out-dir,
+named `rustc` and six random letters and digits (and `-L <that dir>/raw-dylibs`). A package set
+that runs ec inside the cc-wrapper passes these links to cc mode, which caches them as `link`s.
+The random name is in `key_args`, so k1 is new every time.
+
+**Impact**: every link rustc makes is a miss followed by PUTs of the whole output that can never
+hit. A probe crate built twice from clean stored 3 links each time, all `new-key`. rustc spends
+about 3% of a linking crate's time in the link itself, so caching the link in cc mode, with the
+name masked, would save little.
+
+**Recommendation**: **ADOPTED (signed off 2026-12-24).** Rule D also matches a path component
+that is `rustc` and exactly six ASCII letters or digits (§Additional uncacheable cases).
 
 ## Open questions
 
