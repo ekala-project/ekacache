@@ -44,7 +44,7 @@ that source; ec and ecd behave the same.
 | [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..17 |
-| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..14 |
+| [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..15 |
 | [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
@@ -152,6 +152,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | rustc keys hash `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper appends to the arguments, as a sixth env field (Q-RS-13) | ec-rustc-mode.md §Request key, Q-RS-13; environment.md | part of `rs-schema=10` |
 | cc mode does not cache a compile or link whose arguments name a path component `rustc` plus six ASCII letters or digits: rustc's per-link directory, whose random name made every such link a miss (Q-CC-17) | ec-cc-mode.md §Additional uncacheable cases rule D, Q-CC-17 | cc keys unchanged; rustc's links run uncached (`linked`) instead of storing entries that never hit |
 | On a rustc miss, stderr is forwarded as rustc writes it rather than after it exits, so cargo sees the `.rmeta` artifact line early and pipelining works; the captured copy stored in `e/` is unchanged (Q-RS-14) | ec-rustc-mode.md §Compile and store, Q-RS-14; ec-dispatch.md §Run | keys, stored values and the bytes on stderr unchanged; only their timing |
+
+## Adopted changes (signed off 2026-12-25)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| rustc mode caches crates that link (binaries, tests, build scripts, proc-macros, cdylibs, dylibs), except on macOS and with `-C split-debuginfo=packed\|unpacked`. Their key adds the separate `-L` values, `-C metadata`, the linker, `LIBRARY_PATH`, cc mode's link environment and the libraries in the native search directories; the build's output paths (`$out`, `$outputs`) are same-width placeholders in the key, env-dep values, stored files and stderr; a file with a GNU build ID that named an output path is not stored (Q-RS-15) | ec-rustc-mode.md §Argument classification, §Request key, §Lookup, §Compile and store, §Linking crates, Q-RS-15; environment.md | library keys and values unchanged (`rs-schema=10`). Links log `cached`/`compiled`/`failed`/`compiled-unstored` instead of `linked` |
 
 ## Proposed changes awaiting sign-off
 

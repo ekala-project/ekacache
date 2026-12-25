@@ -353,7 +353,9 @@ There is no schema/version field in cc keys (Q-KEY-10).
 | last | the crate root's bytes (no `MaskOut`) |
 
 The digest is wrapped as `"rs/" + hex`. Unlike cc, rustc applies no `MaskOut` to fields or
-stored stderr.
+stored stderr. The Rust port's fields differ (`rs-schema=10`, relocatable keys, `NIX_RUSTFLAGS`,
+and the link fields of a crate that links, adopted Q-RS-15); `ec-rustc-mode.md` §Request key
+and §Linking crates are normative for them.
 
 ### Composite test vector
 
