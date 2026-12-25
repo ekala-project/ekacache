@@ -19,6 +19,9 @@
 //! (Q-RS-12, `key`), and `NIX_RUSTFLAGS` is a key field (Q-RS-13); `rs-schema=10`.
 //! Also on a miss rustc's stderr is forwarded as it is written, not after the compile
 //! (Q-RS-14), so cargo's pipelining keeps working.
+//! 2026-12-25: crates that link are cached too (Q-RS-15, §Linking crates, `link`): their key
+//! adds what the linker reads, and the build's output paths are same-width placeholders in the
+//! key, the env-dep values, the stored files and stderr.
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
@@ -26,9 +29,11 @@
 pub mod depinfo;
 mod dylib_id;
 pub mod key;
+pub mod link;
 pub mod pack;
 pub mod parse;
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use ekacache_core::build_top::BuildTop;
@@ -46,6 +51,7 @@ use crate::twokey;
 use crate::util::{on_path, read_file};
 
 use self::key::KeyInputs;
+use self::link::{LinkInputs, Outputs};
 use self::parse::{RustInvocation, parse_rust_invocation};
 
 /// The `$EKACACHE_LOG` tool name.
@@ -86,6 +92,26 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         std::process::abort()
     };
     let cwd = cwd.into_os_string().into_encoded_bytes();
+    // ADOPTED Q-RS-15: what a link's key adds; a library has no output placeholders
+    let outputs = if inv.links {
+        Outputs::from_env(ctx.env.env())
+    } else {
+        Outputs::default()
+    };
+    let linker: &[u8] = if inv.linker.is_empty() {
+        b"cc"
+    } else {
+        &inv.linker
+    };
+    let linker_path = if inv.links {
+        on_path(linker, &ctx.env)
+    } else {
+        Vec::new()
+    };
+    let link_inputs = LinkInputs {
+        outputs: &outputs,
+        linker_path: &linker_path,
+    };
     let fields = key::key_fields(
         &ctx.store,
         &inv,
@@ -95,6 +121,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
             cwd: &cwd,
             env: ctx.env.env(),
             source: &source,
+            link: inv.links.then_some(&link_inputs),
         },
     );
     let k1 = key::request_key(&fields);
@@ -103,7 +130,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
     let env = ctx.env.env();
     let build_top = ctx.store.build_top();
     let result = twokey::find_result_with_env(&mut client, &ctx.store, &k1, &|name: &[u8]| {
-        masked_env(build_top, getenv(env, name))
+        masked_env(build_top, &outputs, getenv(env, name))
     });
     let mut missed = label.clone();
     missed.push(b' ');
@@ -119,6 +146,13 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
             .into_iter();
         let blob = got.next().flatten()?;
         let stderr = got.next().flatten().unwrap_or_default();
+        // ADOPTED Q-RS-15: this build's output paths back in place of the placeholders
+        let stderr = outputs.unmask(&stderr).into_owned();
+        let blob = if outputs.is_empty() {
+            blob
+        } else {
+            pack::map_bodies(&blob, &mut |_, body| outputs.unmask(body).into_owned())
+        };
         let blob = match build_top {
             // ADOPTED 2026-12-14: the dep-info names this build's directory
             Some(bt) => pack::rewrite_dep_info(&blob, &|t| bt.unmask(t).into_owned()),
@@ -141,6 +175,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
             k1: &k1,
             cwd: &cwd,
             label: &label,
+            outputs: &outputs,
             missed,
         },
     );
@@ -188,6 +223,8 @@ struct Lookup<'a> {
     k1: &'a RequestKey,
     cwd: &'a [u8],
     label: &'a [u8],
+    /// A link's output paths (ADOPTED Q-RS-15); none for a library.
+    outputs: &'a Outputs,
     /// `<label> <why>`.
     missed: Vec<u8>,
 }
@@ -231,7 +268,7 @@ fn compile_and_store(
             .env_deps
             .iter()
             .map(|name| {
-                let value = masked_env(store.build_top(), getenv(env.env(), name));
+                let value = masked_env(store.build_top(), l.outputs, getenv(env.env(), name));
                 env_line(name, value.as_deref())
             })
             .collect();
@@ -258,13 +295,34 @@ fn compile_and_store(
             // ADOPTED 2026-12-14: stored as `/build`, put back by the hit
             blob = pack::rewrite_dep_info(&blob, &|t| bt.mask(t).into_owned());
         }
-        // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw
+        // ADOPTED Q-RS-15: output paths stored as placeholders; a file with a GNU build ID
+        // that named one would come back with the other build's ID
+        let mut build_id = false;
+        if !l.outputs.is_empty() {
+            blob = pack::map_bodies(&blob, &mut |_, body| {
+                let masked = l.outputs.mask(body);
+                if matches!(masked, Cow::Owned(_)) && link::has_gnu_build_id(body) {
+                    build_id = true;
+                }
+                masked.into_owned()
+            });
+        }
+        if build_id {
+            return (
+                0,
+                Outcome::MissUnstored,
+                concat(l.label, b" not-cached:build-id"),
+            );
+        }
+        let stderr = l.outputs.mask(&run.captured);
+        // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw, apart from a
+        // link's output paths (ADOPTED Q-RS-15)
         let stored = twokey::store(
             client,
             &[
                 (slot::manifest(l.k1), &manifest.text[..]),
                 (slot::object(k2), &blob[..]),
-                (slot::stderr(k2), &run.captured[..]),
+                (slot::stderr(k2), &stderr[..]),
             ],
         );
         let outcome = if stored {
@@ -285,12 +343,18 @@ fn getenv(env: &Env, name: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// ADOPTED 2026-12-14 (§Relocatable keys): an env-dep value (`OUT_DIR`) with the build
-/// directory spelled `/build`, at store and at lookup alike.
-fn masked_env(build_top: Option<&BuildTop>, value: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    match (build_top, value) {
-        (Some(bt), Some(v)) => Some(bt.mask(&v).into_owned()),
-        (_, v) => v,
-    }
+/// directory spelled `/build`, at store and at lookup alike. ADOPTED Q-RS-15: and a link's
+/// output paths as placeholders.
+fn masked_env(
+    build_top: Option<&BuildTop>,
+    outputs: &Outputs,
+    value: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let v = match (build_top, value) {
+        (Some(bt), Some(v)) => bt.mask(&v).into_owned(),
+        (_, v) => v?,
+    };
+    Some(outputs.mask(&v).into_owned())
 }
 
 fn concat(a: &[u8], b: &[u8]) -> Vec<u8> {

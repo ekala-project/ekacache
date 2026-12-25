@@ -39,6 +39,22 @@ pub fn pack_files<P: AsRef<[u8]>>(paths: &[P], stem: &[u8]) -> Vec<u8> {
 /// are copied as they are. A malformed blob is returned unchanged, for `unpack_files` to refuse.
 #[must_use]
 pub fn rewrite_dep_info(blob: &[u8], rewrite: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    map_bodies(blob, &mut |name, body| {
+        if name.ends_with(b".d") {
+            rewrite(body)
+        } else {
+            body.to_vec()
+        }
+    })
+}
+
+/// `f(name, body)` of `map_bodies`: a record's new body.
+pub type BodyFn<'a> = dyn FnMut(&[u8], &[u8]) -> Vec<u8> + 'a;
+
+/// The blob with the body of every record replaced by `f(name, body)` and its size field
+/// updated. A malformed blob is returned unchanged, for `unpack_files` to refuse.
+#[must_use]
+pub fn map_bodies(blob: &[u8], f: &mut BodyFn<'_>) -> Vec<u8> {
     let mut out = Vec::with_capacity(blob.len());
     let mut rest = blob;
     while !rest.is_empty() {
@@ -56,16 +72,18 @@ pub fn rewrite_dep_info(blob: &[u8], rewrite: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<
         else {
             return blob.to_vec();
         };
-        if name.ends_with(b".d") {
-            let text = rewrite(&body[..size]);
-            out.extend_from_slice(name);
-            out.push(b' ');
-            out.extend_from_slice(mode);
-            out.extend_from_slice(format!(" {}\n", text.len()).as_bytes());
-            out.extend_from_slice(&text);
-        } else {
+        let text = f(name, &body[..size]);
+        if text == body[..size] {
+            // the record as it was, header spelling included
             out.extend_from_slice(&rest[..newline + 1 + size]);
+            rest = &body[size..];
+            continue;
         }
+        out.extend_from_slice(name);
+        out.push(b' ');
+        out.extend_from_slice(mode);
+        out.extend_from_slice(format!(" {}\n", text.len()).as_bytes());
+        out.extend_from_slice(&text);
         rest = &body[size..];
     }
     out

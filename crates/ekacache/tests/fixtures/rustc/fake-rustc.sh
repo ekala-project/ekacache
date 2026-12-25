@@ -10,6 +10,7 @@
 #   FAKE_ENV_DEPS    "# env-dep:" lines, one per word
 #   FAKE_NO_DEPINFO  no .d at all
 #   FAKE_MODE        chmod the rlib to this
+#   FAKE_RLIB_FROM   the rlib starts with this file's bytes instead of the source's
 #   FAKE_WAIT_FOR    after FAKE_STDERR, wait up to 5 s for this file to exist, and write
 #                    "timeout" to stderr if it does not (is stderr seen while rustc runs?)
 out= name= extra= src= prev=
@@ -41,7 +42,7 @@ if [ "${FAKE_STATUS:-0}" != 0 ]; then exit "$FAKE_STATUS"; fi
 if [ -z "$out" ] || [ -z "$src" ]; then exit 0; fi
 rlib="$out/lib$name$extra.rlib"
 dep="$out/$name$extra.d"
-{ cat "$src"; printf '%s' "$FAKE_RLIB_EXTRA"; } > "$rlib" || exit 1
+{ cat "${FAKE_RLIB_FROM:-$src}"; printf '%s' "$FAKE_RLIB_EXTRA"; } > "$rlib" || exit 1
 if [ -n "$FAKE_MODE" ]; then chmod "$FAKE_MODE" "$rlib"; fi
 heads=${FAKE_HEADS-"$rlib $dep"}
 if [ -z "$FAKE_NO_DEPINFO" ]; then

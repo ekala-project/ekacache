@@ -1,7 +1,9 @@
 //! k1 of rustc mode (`behaviors/ec-rustc-mode.md §Request key (k1)`, `rustc_mode.cc:243-318`;
 //! framing in `behaviors/ec-keys.md §The Hasher`).
 //!
-//! Q-RS-2 kept: no field passes through `MaskOut`.
+//! Q-RS-2 kept: no field passes through `MaskOut`. ADOPTED Q-RS-15 (2026-12-25): a link's
+//! `key_args` and env fields pass through `MaskOutputs`, and the link fields of `link` follow
+//! the env fields (§Linking crates).
 
 use ekacache_core::env::Env;
 use ekacache_core::fspath;
@@ -10,6 +12,7 @@ use ekacache_core::keys::{RequestKey, Tool};
 use ekacache_core::store_path::Store;
 
 use super::dylib_id::{elf_dylib_id, macho_dylib_id};
+use super::link::{LinkInputs, link_fields};
 use super::parse::RustInvocation;
 use crate::client::Client;
 use crate::twokey;
@@ -46,6 +49,8 @@ pub struct KeyInputs<'a> {
     pub env: &'a Env,
     /// The crate root's bytes.
     pub source: &'a [u8],
+    /// For a crate that links (ADOPTED Q-RS-15).
+    pub link: Option<&'a LinkInputs<'a>>,
 }
 
 fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
@@ -86,7 +91,12 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
         // same bytes under vendor/foo and vendor/foo-1.0: file!(), DWARF and dep-info name it
         field(b"src=", &store.key(&inv.source)),
     ];
-    fields.extend(inv.key_args.iter().map(|a| store.key(a)));
+    // ADOPTED Q-RS-15: a link's output paths are placeholders
+    let mask = |f: Vec<u8>| match k.link {
+        Some(l) => l.outputs.mask(&f).into_owned(),
+        None => f,
+    };
+    fields.extend(inv.key_args.iter().map(|a| mask(store.key(a))));
     for rlib in &inv.externs {
         fields.push(field(b"extern:", &extern_id(store, rlib, k.env)));
     }
@@ -99,7 +109,10 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
             Some(bt) => f.extend_from_slice(&bt.mask(value)),
             None => f.extend_from_slice(value),
         }
-        fields.push(f);
+        fields.push(mask(f));
+    }
+    if let Some(l) = k.link {
+        fields.extend(link_fields(store, inv, k.env, l));
     }
     fields.push(k.source.to_vec());
     fields
@@ -232,6 +245,7 @@ mod tests {
                 cwd: b"/w/./x/",
                 env: &env,
                 source: b"pub fn f() {}\n",
+                link: None,
             },
         );
         let f: Vec<String> = f.iter().map(|x| s(x)).collect();
@@ -304,6 +318,7 @@ mod tests {
                     cwd: cwd.as_bytes(),
                     env: &kenv,
                     source: b"pub fn f() {}\n",
+                    link: None,
                 },
             )
         };
@@ -341,6 +356,7 @@ mod tests {
                 cwd: b"/w",
                 env: &Env::default(),
                 source: src.as_bytes(),
+                link: None,
             },
         );
         assert_eq!(f.last().unwrap(), src.as_bytes());
@@ -446,6 +462,7 @@ mod tests {
                     cwd: b"/w",
                     env: &env,
                     source: b"",
+                    link: None,
                 },
             );
             let ext = fields
