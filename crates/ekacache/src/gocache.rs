@@ -16,6 +16,10 @@
 //!   (`ec gocacheprog: bad request line` on stderr, exit 1). A bad line that is still a `put`
 //!   with an integer `BodySize > 0` has its body line consumed before the `Err` reply, as a
 //!   refused good `put` does. Invalid base64 gets an `Err` reply and nothing is stored.
+//! - **ADOPTED §Adopted: the C environment in keys for native outputs** (Q-GO-9,
+//!   `gocache_cgo`): a native body is put as `go/o/`, `go/ac/<H(action, CEnv)>`, then `go/a/` =
+//!   `cgo`; a get that finds `cgo` follows `go/ac/` under its own CEnv, and a native body
+//!   reached through a plain `go/a/` pointer is a Miss.
 //! - **ADOPTED Q-CLIENT-2** (`behaviors/ec-cache-client.md`): a PUT whose reply is not `OK`
 //!   prints `ec: cache put <key> failed` on stderr, and the client drops the connection, so the
 //!   rest of the session runs as if ecd were absent.
@@ -39,6 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::client::Client;
+use crate::gocache_cgo;
 use crate::log::{self, Outcome, Stopwatch};
 use crate::process::ProcEnv;
 use crate::util::write_file;
@@ -67,6 +72,7 @@ pub fn run(ctx: &mut Ctx) -> i32 {
         client,
         dir,
         env: &ctx.env,
+        cenv: gocache_cgo::cenv(ctx.env.env()),
     };
     session.serve(&mut LineReader::new(RawStdin), &mut out)
 }
@@ -90,6 +96,8 @@ pub struct Session<'a> {
     /// The DiskPath directory, not made absolute (§DiskPath files).
     pub dir: Vec<u8>,
     pub env: &'a ProcEnv,
+    /// `CEnv`, computed once at startup (ADOPTED Q-GO-9, `gocache_cgo`).
+    pub cenv: Vec<u8>,
 }
 
 impl Session<'_> {
@@ -141,10 +149,22 @@ impl Session<'_> {
         };
         let action = hex_encode(&action);
         // not live: the unconnected client misses without a request
-        let output_id = self.client.get(&slot::go_action(&action));
-        let body = output_id
+        let mut output_id = self.client.get(&slot::go_action(&action));
+        // ADOPTED Q-GO-9 §get 2: the marker sends the lookup to go/ac/ under this CEnv
+        let salted = output_id.as_deref() == Some(gocache_cgo::MARKER);
+        if salted {
+            output_id = self
+                .client
+                .get(&gocache_cgo::salted_key(&action, &self.cenv));
+        }
+        let mut body = output_id
             .as_ref()
             .and_then(|o| self.client.get(&slot::go_output(&hex_encode(o))));
+        // ADOPTED Q-GO-9 §get 4: native code behind a plain pointer was stored without a C
+        // environment (an older ec), and may have been built in another one
+        if !salted && body.as_deref().is_some_and(gocache_cgo::is_native) {
+            body = None;
+        }
         // either missing (a `go/a/` hit whose body was evicted, `gocache.qnt` getFinish) → Miss,
         // and no log line
         let (Some(output_id), Some(body)) = (output_id, body) else {
@@ -209,7 +229,17 @@ impl Session<'_> {
             // a refused PUT closed the connection; a value that could not be framed was not
             // sent and left it open, and then legacy still sends the pointer
             let action_key = slot::go_action(&action);
-            if self.client.connected() && !self.client.put(&action_key, &output_id) {
+            if gocache_cgo::is_native(&body) {
+                // ADOPTED Q-GO-9 §put: go/ac/ under this CEnv, then the marker, so neither
+                // pointer names a body that was never sent
+                let salted = gocache_cgo::salted_key(&action, &self.cenv);
+                if self.client.connected() && !self.client.put(&salted, &output_id) {
+                    log::put_failed(&salted); // ADOPTED Q-CLIENT-2
+                }
+                if self.client.connected() && !self.client.put(&action_key, gocache_cgo::MARKER) {
+                    log::put_failed(&action_key); // ADOPTED Q-CLIENT-2
+                }
+            } else if self.client.connected() && !self.client.put(&action_key, &output_id) {
                 log::put_failed(&action_key); // ADOPTED Q-CLIENT-2
             }
         }
@@ -744,6 +774,7 @@ mod tests {
             client: Client::new(),
             dir: dir.to_vec(),
             env,
+            cenv: gocache_cgo::cenv(env.env()),
         };
         let mut out = Vec::new();
         let code = s.serve(&mut LineReader::with_chunk(input, 7), &mut out);
