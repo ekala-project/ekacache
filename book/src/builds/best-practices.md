@@ -142,7 +142,8 @@ by a build step changes that package, and every package importing it recompiles.
 
 **Keep cgo packages small and stable.** The C compiles inside a cgo package run in Go's
 temporary work directory, so `ec` does not cache them one by one. The package as a whole is
-still cached as a Go action, but any change to it recompiles all of its C. Build a large C
+still cached as a Go action (per C environment, see [cgo packages](go.md#cgo-packages)), but
+any change to it recompiles all of its C. Build a large C
 library as its own library, where every compile is cached, and keep the cgo wrapper thin.
 
 **Use the same build flags and environment across jobs.** Build tags, `-race`, `-cover`,

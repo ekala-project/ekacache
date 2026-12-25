@@ -5,7 +5,7 @@ Most ecosystems reach `ec` through the C compiler. This table summarises what to
 | Ecosystem | Effect |
 |---|---|
 | Python C extensions, node-gyp, cargo's `cc` crate, JNI, C stubs of Haskell or OCaml packages in the source tree | ordinary `cc -c` calls, cached as usual |
-| cgo | the C parts compile in a temporary directory and are not cached; Go itself is cached through [`GOCACHEPROG`](go.md) |
+| cgo | the C compiles run in a temporary directory and are not cached one by one; the cgo package as a whole is cached through [`GOCACHEPROG`](go.md#cgo-packages), keyed on the C environment too |
 | GHC | `ghc --make` compiles Haskell in-process; only C stubs and links reach `cc`. GHC's temporary C stubs are not cached |
 | OCaml | `ocamlopt`'s temporary `camlasm*.s` files are not cached |
 | Fortran | passed through uncached (module files are side outputs) |
