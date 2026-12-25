@@ -108,6 +108,7 @@ Server-side keys (the only place the prefixes are written, `keys.h:53-62`, and `
 | `b/<hex>` | `ec cache put-dir` | one file: `Stored(bytes)`; `<hex>` = `HashOf(Stored(bytes))` |
 | `go/a/<hex>` | gocacheprog | raw OutputID bytes; `<hex>` = lowercase hex of the base64-decoded Go ActionID |
 | `go/o/<hex>` | gocacheprog | the object body; `<hex>` = lowercase hex of the OutputID |
+| `go/ac/<hex>` | gocacheprog, Rust port (adopted Q-GO-9) | raw OutputID bytes of a native body; `<hex>` = `Hasher().Field(<action hex>).Field(CEnv).Finish().hex`. `go/a/<action hex>` then holds `cgo` (`ec-gocacheprog.md` §Adopted: the C environment in keys) |
 | *verbatim* | `ec cache put/put-dir` | user-chosen key, no prefix added |
 
 Write order on a cc miss (`cc_mode.cc:407-428`): `m/` first, then `r/` + `e/` (failure) or
