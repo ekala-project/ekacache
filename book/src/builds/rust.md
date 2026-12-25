@@ -16,16 +16,16 @@ cargo then runs `rustcwrap <rustc> <args…>`. Launcher mode also works:
 
 `ec` caches a rustc invocation when all of these hold:
 
-- the crate type is `lib`, `rlib` or `staticlib`;
 - there is exactly one `.rs` source;
 - `--out-dir` is given and `--emit` includes `dep-info` (cargo does both);
 - there is no `-o` and no `-C incremental=`.
 
-So library crates, including all dependencies from crates.io, are cached. These are not:
+So library crates, including all dependencies from crates.io, are cached, and on Linux so
+are the crates that link: binaries, tests, build scripts, proc-macros, cdylibs and dylibs
+([Crates that link](#crates-that-link)). These are not:
 
-- binaries, tests, build scripts and anything without `--crate-type`;
-- `proc-macro`, `cdylib` and `dylib` crates;
-- a comma list containing any of those, such as `--crate-type lib,cdylib`;
+- on macOS, crates that link;
+- crates that link with `-C split-debuginfo=packed` or `unpacked`;
 - queries such as `--print`, `--version` and `-vV`;
 - **failing crates**: a crate that fails to compile is compiled again every time.
 
@@ -63,6 +63,34 @@ vendored dependencies, are not affected.
 On a miss, `ec` passes rustc's messages through as rustc writes them. cargo starts the
 crates that depend on one as soon as rustc reports its metadata, before codegen ends, and
 that works with `ec` as it does without it.
+
+## Crates that link
+
+A crate that links is keyed like a library crate, plus what the linker reads:
+
+- the linker (`-C linker=`, or `cc` on `PATH`), `LIBRARY_PATH`, and the `NIX_*` variables
+  nixpkgs' cc and bintools wrappers read, as cc mode keys links;
+- the `-L` search paths and `-C metadata`;
+- every `.a` and `.so` file in the `-L native=` directories, such as the C library a `-sys`
+  crate's build script leaves in its `OUT_DIR`.
+
+A Nix linker wrapper writes the package's `$out/lib` into every RUNPATH, so every link names
+`$out`. `ec` stores `$out`, and every other output in `$outputs`, as a placeholder of the
+same length, and writes the current output path back on a hit. The restored binary is byte
+for byte what the link would have produced. Because the placeholder keeps the length, a
+crate hits in another derivation only when its output path is as long: `app-1.0` to `app-1.1`
+hits, `app-1.9` to `app-1.10` misses once.
+
+These links are compiled every time even so:
+
+- links with a GNU build ID that names `$out`. nixpkgs adds `--build-id` in
+  `separateDebugInfo` packages, and the ID is a hash over the file;
+- under nixpkgs' stdenv, links in another derivation: its `-frandom-seed` (part of `$out`'s
+  hash, in `NIX_CFLAGS_COMPILE`) is in the key. A package set that seeds from the package
+  name keeps hitting.
+
+rustc's dep-info does not name the rlibs a link pulls in through `-L dependency=`; `ec` relies
+on the crate hashes each direct dependency records for them, as rustc does.
 
 ## On a hit
 
