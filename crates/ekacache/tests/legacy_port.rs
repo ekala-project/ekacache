@@ -801,7 +801,9 @@ fn test_rust_invocation() {
         "-L",
         "native=/b/build/x/out",
     ]));
-    assert!(inv.links && !inv.cacheable);
+    // ADOPTED Q-RS-15: jig never cached a link; the port does, except on Apple hosts
+    assert!(inv.links);
+    assert_eq!(inv.cacheable, !cfg!(target_vendor = "apple"));
     let inv = parse_rust_invocation(&v(&["-", "--crate-type", "lib"]));
     assert!(!inv.cacheable && inv.query);
     let inv = parse_rust_invocation(&v(&[

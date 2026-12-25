@@ -6,6 +6,11 @@
 //! `--crate-type <v>` form needs no extra case: `TakeCodegenOption` joins it into
 //! `--crate-type=<v>` before the check, so both forms are classified the same way, in legacy as
 //! here.
+//!
+//! ADOPTED Q-RS-15 (2026-12-25, §Linking crates): a crate that links is cacheable, except on
+//! Apple hosts and with `-C split-debuginfo=packed|unpacked`. For it the parse also collects
+//! `link_key_args` (the separate `-L` values and `-C metadata`, which a link's key keeps),
+//! every `-L` value in `lib_dirs`, and the linker named by `-C linker`.
 
 use ekacache_core::bytes::{contains, split};
 
@@ -33,6 +38,16 @@ pub struct RustInvocation {
     /// `--print`, `-vV`, `--version`, `-` as the source: cargo probing rustc.
     pub query: bool,
     pub has_dep_info: bool,
+    /// ADOPTED Q-RS-15: key args only a link's key has, in argv order: `-L=<value>` for `-L x`
+    /// and `-L=x`, and `-C=metadata=<value>`.
+    pub link_key_args: Vec<Vec<u8>>,
+    /// Every `-L` value (`-L x`, `-L=x`, `-Lx`), in argv order.
+    pub lib_dirs: Vec<Vec<u8>>,
+    /// The value of the last `-C linker=`; empty when there is none.
+    pub linker: Vec<u8>,
+    /// `-C split-debuginfo=packed` or `=unpacked`: the linker leaves files dep-info does not
+    /// name.
+    pub split_debuginfo: bool,
 }
 
 /// Options whose value is the next token: flag and value are kept together in the key
@@ -87,6 +102,10 @@ pub fn parse_rust_invocation<A: AsRef<[u8]>>(args: &[A]) -> RustInvocation {
         cacheable: true,
         query: false,
         has_dep_info: false,
+        link_key_args: Vec::new(),
+        lib_dirs: Vec::new(),
+        linker: Vec::new(),
+        split_debuginfo: false,
     };
     let mut sources = 0usize;
     let mut i = 0;
@@ -117,7 +136,10 @@ pub fn parse_rust_invocation<A: AsRef<[u8]>>(args: &[A]) -> RustInvocation {
     // what links (bin, build scripts, proc-macro, cdylib; no --crate-type means bin) embeds the
     // interpreter, RUNPATH and native libraries as absolute store paths
     inv.links = inv.links || !inv.has_crate_type;
-    if inv.query || inv.links || sources != 1 || inv.out_dir.is_empty() || !inv.has_dep_info {
+    // ADOPTED Q-RS-15: legacy never caches a link
+    let link_uncacheable = inv.links && (cfg!(target_vendor = "apple") || inv.split_debuginfo);
+    if inv.query || link_uncacheable || sources != 1 || inv.out_dir.is_empty() || !inv.has_dep_info
+    {
         inv.cacheable = false;
     }
     inv
@@ -159,8 +181,11 @@ fn take_named_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) ->
     } else if let Some(value) = take(b"--emit") {
         inv.has_dep_info = inv.has_dep_info || contains(&value, b"dep-info");
         inv.key_args.push(concat(b"--emit=", &value));
-    } else if take(b"-L").is_some() {
-        // Q-RS-6: only `-L x` and `-L=x` are dropped; a glued `-Lx` stays in the key
+    } else if let Some(value) = take(b"-L") {
+        // Q-RS-6: only `-L x` and `-L=x` are dropped; a glued `-Lx` stays in the key.
+        // ADOPTED Q-RS-15: a link's key keeps them
+        inv.link_key_args.push(concat(b"-L=", &value));
+        inv.lib_dirs.push(value);
     } else {
         return false;
     }
@@ -171,6 +196,10 @@ fn take_named_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) ->
 /// `opt=x` and `-Copt=x` both become `-C=opt=x`).
 fn take_codegen_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) {
     let mut full = args[*i].to_vec();
+    if full.len() > 2 && full.starts_with(b"-L") && full[2] != b'=' {
+        // ADOPTED Q-RS-15: a glued `-Lx` is searched too (it is in `key_args`, Q-RS-6)
+        inv.lib_dirs.push(full[2..].to_vec());
+    }
     if TWO_TOKEN_OPTIONS.contains(&&full[..]) && *i + 1 < args.len() {
         *i += 1;
         full.push(b'=');
@@ -183,8 +212,17 @@ fn take_codegen_option(args: &[&[u8]], i: &mut usize, inv: &mut RustInvocation) 
     } else if let Some(stem) = full.strip_prefix(b"-C=extra-filename=") {
         // Q-RS-7: not in the key
         inv.extra_filename = stem.to_vec();
-    } else if !full.starts_with(b"-C=metadata=") {
-        // Q-RS-7: `-C metadata` is dropped from the key (the branch above this one)
+    } else if full.starts_with(b"-C=metadata=") {
+        // Q-RS-7: `-C metadata` is dropped from a library's key. ADOPTED Q-RS-15: a link's
+        // symbols carry it, so a link's key keeps it
+        inv.link_key_args.push(full);
+    } else {
+        if let Some(linker) = full.strip_prefix(b"-C=linker=") {
+            inv.linker = linker.to_vec();
+        }
+        if let Some(v) = full.strip_prefix(b"-C=split-debuginfo=") {
+            inv.split_debuginfo = v == b"packed" || v == b"unpacked";
+        }
         if let Some(value) = full.strip_prefix(CRATE_TYPE) {
             // ADOPTED Q-RS-5: legacy compares the whole value, so `lib,cdylib` was cached
             inv.links = inv.links
@@ -272,8 +310,23 @@ mod tests {
             "linker=clang",
             "-L",
             "native=/b/build/x/out",
+            "-Lnative=/glued",
+            "-C",
+            "metadata=ff",
         ]);
-        assert!(inv.links && !inv.cacheable);
+        // ADOPTED Q-RS-15: a link is cacheable, and keeps what a library's key drops
+        assert!(inv.links);
+        assert_eq!(inv.cacheable, !cfg!(target_vendor = "apple"));
+        assert_eq!(inv.linker, b"clang");
+        assert_eq!(
+            inv.link_key_args,
+            [&b"-L=native=/b/build/x/out"[..], b"-C=metadata=ff"]
+        );
+        assert_eq!(
+            inv.lib_dirs,
+            [&b"native=/b/build/x/out"[..], b"native=/glued"]
+        );
+        assert!(has(&inv.key_args, "-Lnative=/glued") && has(&inv.key_args, "-C=linker=clang"));
 
         let inv = parse(&["-", "--crate-type", "lib"]);
         assert!(!inv.cacheable && inv.query);
@@ -307,12 +360,22 @@ mod tests {
         assert!(lib(&["--crate-type=rlib"]).cacheable);
         assert!(lib(&["--crate-type=staticlib"]).cacheable);
         // no --crate-type means bin
+        // ADOPTED Q-RS-15: cacheable, but not on Apple hosts or with split debuginfo
+        let linkable = !cfg!(target_vendor = "apple");
         let inv = lib(&[]);
-        assert!(inv.links && !inv.cacheable);
+        assert!(inv.links && inv.cacheable == linkable);
         for t in ["bin", "proc-macro", "cdylib", "dylib"] {
             let inv = lib(&["--crate-type", t]);
-            assert!(inv.links && !inv.cacheable, "{t}");
+            assert!(inv.links && inv.cacheable == linkable, "{t}");
         }
+        for v in ["packed", "unpacked"] {
+            let inv = lib(&["--crate-type", "bin", "-C", &format!("split-debuginfo={v}")]);
+            assert!(inv.split_debuginfo && !inv.cacheable, "{v}");
+            // a library's split debuginfo stays in the rlib's directory as before
+            assert!(lib(&["--crate-type=lib", &format!("-Csplit-debuginfo={v}")]).cacheable);
+        }
+        let inv = lib(&["--crate-type", "bin", "-C", "split-debuginfo=off"]);
+        assert!(!inv.split_debuginfo && inv.cacheable == linkable);
         // -o, incremental, no dep-info, no out-dir, two sources, a query
         assert!(!lib(&["--crate-type=lib", "-o", "x"]).cacheable);
         let inv = lib(&["--crate-type=lib", "-C", "incremental=/tmp/i"]);
@@ -439,11 +502,13 @@ mod tests {
             "lib,,proc-macro",
             "staticlib,dylib",
         ] {
+            // ADOPTED Q-RS-15: cached as a link, not as a library
+            let linkable = !cfg!(target_vendor = "apple");
             let inv = lib(&["--crate-type", v]);
-            assert!(inv.links && !inv.cacheable, "separate {v}");
+            assert!(inv.links && inv.cacheable == linkable, "separate {v}");
             let joined = format!("--crate-type={v}");
             let inv = lib(&[&joined]);
-            assert!(inv.links && !inv.cacheable, "joined {v}");
+            assert!(inv.links && inv.cacheable == linkable, "joined {v}");
             assert!(has(&inv.key_args, &joined));
         }
         for v in ["lib,rlib", "lib,staticlib", "lib"] {
@@ -452,7 +517,7 @@ mod tests {
         // an element must match whole
         assert!(lib(&["--crate-type", "libbin"]).cacheable);
         // several --crate-type flags: any linking one counts
-        assert!(!lib(&["--crate-type", "lib", "--crate-type=cdylib"]).cacheable);
+        assert!(lib(&["--crate-type", "lib", "--crate-type=cdylib"]).links);
     }
 
     /// Q-RS-6: a glued `-L` stays in the key.

@@ -123,7 +123,8 @@ fn uncached_outcomes() {
     assert_eq!(take_log(&ws.log), log1("query", ""));
     assert!(d.take_log().is_empty());
 
-    // a binary links: under a slot, status passed through
+    // a binary links, with split debuginfo, which keeps it uncached (ADOPTED Q-RS-15): under
+    // a slot, status passed through
     let bin: Vec<OsString> = [
         "--crate-name",
         "foo",
@@ -133,6 +134,8 @@ fn uncached_outcomes() {
         "--emit=dep-info,link",
         "--out-dir",
         "out",
+        "-C",
+        "split-debuginfo=packed",
     ]
     .iter()
     .map(OsString::from)
@@ -161,7 +164,7 @@ fn uncached_outcomes() {
     assert_eq!(take_log(&ws.log), log1("uncacheable", "foo-abc"));
     assert_eq!(lines(&d.take_log()), ["HELLO 2", "SLOT -", "DONE -"]);
     // Q-RS-5: a comma-separated crate type that links
-    let mut lc = ws.lib_args(&[]);
+    let mut lc = ws.lib_args(&["-Csplit-debuginfo=unpacked"]);
     lc[5] = OsString::from("lib,cdylib");
     ws.wrap(&d.sock, &lc, &[]);
     assert_eq!(take_log(&ws.log), log1("linked", "foo-abc"));
@@ -188,6 +191,142 @@ fn uncached_outcomes() {
 
     // rustc mode never writes EKACACHE_LOG_ARGS
     assert!(!args_log.exists());
+}
+
+/// An ELF64 file whose one `PT_NOTE` segment holds a GNU build ID, followed by `tail`.
+fn elf_with_build_id(tail: &str) -> Vec<u8> {
+    let mut b = vec![0u8; 64 + 56];
+    b[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&1u16.to_le_bytes());
+    b[64..68].copy_from_slice(&4u32.to_le_bytes());
+    b[72..80].copy_from_slice(&120u64.to_le_bytes());
+    b[96..104].copy_from_slice(&36u64.to_le_bytes());
+    b[112..120].copy_from_slice(&4u64.to_le_bytes());
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&20u32.to_le_bytes());
+    b.extend_from_slice(&3u32.to_le_bytes());
+    b.extend_from_slice(b"GNU\0");
+    b.extend_from_slice(&[7; 20]);
+    b.extend_from_slice(tail.as_bytes());
+    b
+}
+
+/// ADOPTED Q-RS-15 (§Linking crates): a crate that links is stored and hit. The build's output
+/// paths are same-width placeholders in the stored file and stderr and come back as this
+/// build's; another width, another wrapper environment or another native library is another
+/// key; a file with a GNU build ID that named an output path is not stored.
+#[test]
+fn links_are_cached() {
+    if cfg!(target_vendor = "apple") {
+        eprintln!("links are not cached on Apple hosts: skipped");
+        return;
+    }
+    let ws = Ws::new();
+    let d = Server::fake();
+    std::fs::create_dir_all(ws.root.join("native")).unwrap();
+    std::fs::write(ws.root.join("native/libz.a"), "z1").unwrap();
+    let mut args = ws.lib_args(&["-L", "native=native"]);
+    args[5] = OsString::from("bin");
+    let out_a = format!("/nix/store/{}-app-1.0", "a".repeat(32));
+    let out_b = format!("/nix/store/{}-app-1.1", "b".repeat(32));
+    let out_c = format!("/nix/store/{}-app-1.10", "c".repeat(32));
+    let placeholder = format!("/nix/store/{}-eeeeeee", "e".repeat(32));
+    let run = |out: &str, extra: &[(&str, &str)]| {
+        let rpath = format!("rpath={out}/lib");
+        let warn = format!("note: linking for {out}\n");
+        let ldflags = format!("-rpath {out}/lib -L/nix/store/x-zlib/lib");
+        let mut env = vec![
+            ("out", out),
+            ("NIX_LDFLAGS", ldflags.as_str()),
+            ("FAKE_RLIB_EXTRA", rpath.as_str()),
+            ("FAKE_STDERR", warn.as_str()),
+        ];
+        env.extend_from_slice(extra);
+        let o = ws.wrap(&d.sock, &args, &env);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o, d.take_log())
+    };
+    let rlib = ws.out.join("libfoo-abc.rlib");
+
+    let (o, log) = run(&out_a, &[]);
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    assert_eq!(o.stderr, format!("note: linking for {out_a}\n").as_bytes());
+    let k1 = k1_of(&log);
+    let put_o = |log: &[harness::Req]| -> Vec<u8> {
+        log.iter()
+            .find(|r| r.verb == "PUT" && r.arg.starts_with(b"o/"))
+            .and_then(|r| r.value.clone())
+            .unwrap()
+    };
+    let stored = String::from_utf8(put_o(&log)).unwrap();
+    assert!(
+        stored.contains(&format!("rpath={placeholder}/lib")),
+        "{stored}"
+    );
+    assert!(!stored.contains(&out_a), "{stored}");
+    let put_e = log
+        .iter()
+        .find(|r| r.verb == "PUT" && r.arg.starts_with(b"e/"))
+        .and_then(|r| r.value.clone())
+        .unwrap();
+    assert_eq!(
+        put_e,
+        format!("note: linking for {placeholder}\n").as_bytes()
+    );
+
+    // another derivation with an output path of the same width: a hit, with its own path
+    ws.clear_out();
+    let runs = ws.rustc_runs();
+    let (o, log) = run(&out_b, &[]);
+    assert_eq!(take_log(&ws.log), log1("cached", "foo-abc"));
+    assert_eq!(ws.rustc_runs(), runs);
+    assert_eq!(k1_of(&log), k1);
+    assert_eq!(o.stderr, format!("note: linking for {out_b}\n").as_bytes());
+    let restored = std::fs::read_to_string(&rlib).unwrap();
+    assert!(
+        restored.ends_with(&format!("rpath={out_b}/lib")),
+        "{restored}"
+    );
+
+    // another width, another wrapper variable, another native library: other keys
+    let (_, log) = run(&out_c, &[]);
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    assert_ne!(k1_of(&log), k1);
+    let (_, log) = run(&out_a, &[("NIX_HARDENING_ENABLE", "pie")]);
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    assert_ne!(k1_of(&log), k1);
+    std::fs::write(ws.root.join("native/libz.a"), "z2").unwrap();
+    let (_, log) = run(&out_a, &[]);
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    assert_ne!(k1_of(&log), k1);
+    // and the same again is a hit
+    run(&out_a, &[]);
+    assert_eq!(take_log(&ws.log), log1("cached", "foo-abc"));
+
+    // a GNU build ID over a file that names $out: nothing stored (under a key not used yet)
+    std::fs::write(ws.root.join("native/libz.a"), "z3").unwrap();
+    std::fs::write(ws.root.join("elf"), elf_with_build_id("")).unwrap();
+    let elf = ws.p("elf");
+    let (_, log) = run(&out_a, &[("FAKE_RLIB_FROM", elf.as_str())]);
+    assert_eq!(
+        take_log(&ws.log),
+        log1("compiled-unstored", "foo-abc not-cached:build-id")
+    );
+    assert!(!log.iter().any(|r| r.verb == "PUT"));
+    // without $out in it, it is stored as it is
+    let (_, log) = run(
+        &out_a,
+        &[("FAKE_RLIB_FROM", elf.as_str()), ("FAKE_RLIB_EXTRA", "")],
+    );
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    assert!(put_o(&log).windows(4).any(|w| w == b"GNU\0"));
 }
 
 /// §Lookup and §Compile and store: miss, store, hit; the adopted DONE-after-PUTs order.
@@ -847,6 +986,16 @@ fn cargo_workspace_twice() {
             .count()
     };
     assert_eq!(libs(&l1, "compiled"), 2, "{l1:?}");
+    // ADOPTED Q-RS-15: the binary is stored too, except on Apple hosts
+    let app = if cfg!(target_vendor = "apple") {
+        ("linked", "cached")
+    } else {
+        ("compiled", "cached")
+    };
+    assert!(
+        l1.iter().any(|(o, s)| o == app.0 && s.starts_with("app-")),
+        "{l1:?}"
+    );
     assert!(
         l1.iter()
             .all(|(o, _)| ["compiled", "linked", "query"].contains(&o.as_str())),
@@ -857,10 +1006,17 @@ fn cargo_workspace_twice() {
     let second = build(true);
     let l2 = take_log(&log);
     assert_eq!(libs(&l2, "cached"), 2, "{l2:?}");
-    // nothing but hits for what is cacheable; the binary links, cargo's probes are queries
+    // nothing but hits for what is cacheable, the binary included (not on Apple hosts, where
+    // it links); cargo's probes are queries
+    let second_app = if cfg!(target_vendor = "apple") {
+        "linked"
+    } else {
+        app.1
+    };
     assert!(
-        l2.iter()
-            .all(|(o, s)| o == "cached" || (o == "linked" && s.starts_with("app")) || o == "query"),
+        l2.iter().all(|(o, s)| o == "cached"
+            || (o == second_app && s.starts_with("app"))
+            || o == "query"),
         "{l2:?}"
     );
     // macOS defaults to `split-debuginfo=unpacked`, which leaves each crate's object files next
@@ -888,4 +1044,139 @@ fn cargo_workspace_twice() {
     assert_eq!(second, plain);
     let out = Command::new(w.join("target/debug/app")).output().unwrap();
     assert_eq!(out.stdout, b"42 a\n");
+}
+
+/// ADOPTED Q-RS-15 with cargo, a real linker and a linker wrapper that, like Nix's, puts
+/// `$out/lib` into every RUNPATH: a build under another `$out` of the same width hits for every
+/// library, build script, proc-macro and binary, and its outputs are byte for byte those of an
+/// uncached build under that `$out`.
+#[test]
+fn cargo_links_across_outputs() {
+    if cfg!(target_vendor = "apple") {
+        eprintln!("links are not cached on Apple hosts: skipped");
+        return;
+    }
+    if !have_rustc() || Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("no rustc or cargo on PATH: skipped");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let w = root.join("ws");
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"b\", \"pm\", \"app\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("b/src/lib.rs", "pub fn b() -> u32 {\n    41\n}\n"),
+        (
+            "pm/Cargo.toml",
+            "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        ),
+        (
+            "pm/src/lib.rs",
+            "extern crate proc_macro;\n#[proc_macro]\npub fn one(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"1\".parse().unwrap()\n}\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { path = \"../b\" }\npm = { path = \"../pm\" }\n",
+        ),
+        (
+            "app/build.rs",
+            "fn main() {\n    println!(\"cargo:rustc-env=BUILT=yes\");\n}\n",
+        ),
+        (
+            "app/src/main.rs",
+            "fn main() {\n    println!(\"{} {}\", b::b() + pm::one!(), env!(\"BUILT\"));\n}\n",
+        ),
+    ];
+    for (rel, text) in files {
+        let p = w.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    // the linker wrapper: what Nix's cc-wrapper does with NIX_LDFLAGS
+    let linker = root.join("cc-wrapper");
+    std::fs::write(&linker, "#!/bin/sh\nexec cc \"$@\" $NIX_LDFLAGS\n").unwrap();
+    std::fs::set_permissions(&linker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = root.join("rustcwrap");
+    symlink(EC, &wrapper).unwrap();
+    let d = Server::fake();
+    let log = root.join("ec.log");
+    let build = |out: &str, wrap: bool| {
+        let _ = std::fs::remove_dir_all(w.join("target"));
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "--offline", "--quiet"])
+            .current_dir(&w)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &root)
+            .env("CARGO_HOME", root.join("cargo-home"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TERM_COLOR", "never")
+            .env("RUSTFLAGS", format!("-Clinker={}", linker.display()))
+            .env("out", out)
+            .env("NIX_LDFLAGS", format!("-Wl,-rpath,{out}/lib"))
+            .env("EKACACHE_SOCK", &d.sock)
+            .env("EKACACHE_LOG", &log);
+        if wrap {
+            cmd.env("RUSTC_WRAPPER", &wrapper);
+        }
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut snap = snapshot(&w.join("target/debug/deps"));
+        for exe in ["app"] {
+            snap.insert(
+                exe.into(),
+                (std::fs::read(w.join("target/debug").join(exe)).unwrap(), 0),
+            );
+        }
+        let build_dir = w.join("target/debug/build");
+        for e in std::fs::read_dir(&build_dir).unwrap() {
+            let e = e.unwrap();
+            for f in std::fs::read_dir(e.path()).unwrap() {
+                let f = f.unwrap();
+                let name = f.file_name().into_string().unwrap();
+                if name.starts_with("build_script_build-") {
+                    snap.insert(name, (std::fs::read(f.path()).unwrap(), 0));
+                }
+            }
+        }
+        snap
+    };
+    let out_a = format!("/nix/store/{}-app-1.0", "a".repeat(32));
+    let out_b = format!("/nix/store/{}-app-1.1", "b".repeat(32));
+    let plain_b = build(&out_b, false);
+    assert!(
+        plain_b.iter().any(|(k, (v, _))| k.starts_with("libpm-")
+            && v.windows(out_b.len()).any(|x| x == out_b.as_bytes())),
+        "the proc-macro names $out"
+    );
+
+    build(&out_a, true);
+    let l1 = take_log(&log);
+    for unit in ["app-", "build_script_build-", "pm-", "b-"] {
+        assert!(
+            l1.iter()
+                .any(|(o, s)| o == "compiled" && s.starts_with(unit)),
+            "{unit} {l1:?}"
+        );
+    }
+    let second = build(&out_b, true);
+    let l2 = take_log(&log);
+    assert!(
+        l2.iter().all(|(o, _)| o == "cached" || o == "query"),
+        "{l2:?}"
+    );
+    assert!(
+        l2.iter().filter(|(o, _)| o == "cached").count() >= 4,
+        "{l2:?}"
+    );
+    assert_eq!(second, plain_b);
+    let run = Command::new(w.join("target/debug/app")).output().unwrap();
+    assert_eq!(run.stdout, b"42 yes\n");
 }
