@@ -4,7 +4,8 @@ rustc mode (`rustcwrap`, cargo's `RUSTC_WRAPPER` convention, and launcher mode f
 named `rustc`) caches library crate compilations in ecd with the same two-key scheme as cc
 mode. k1 is computed under the `rs/` prefix. The crate root is the primary source, rustc's
 dep-info provides the manifest inputs, and every output rustc names in the dep-info is stored
-as one packed blob. This document specifies which invocations are cacheable, the k1 field
+as one packed blob. The Rust port also caches crates that link (adopted Q-RS-15, §Linking
+crates). This document specifies which invocations are cacheable, the k1 field
 list, dep-info parsing, the blob format, and the lookup/store sequence, so that a Rust
 implementation can be a byte-compatible replacement. Hasher framing, `Store::Key`, the
 manifest format and k2 are in `behaviors/ec-keys.md`. The socket protocol is in
@@ -45,36 +46,45 @@ the first matching rule applies:
    | `--crate-name` | `crate_name = value` | `--crate-name=<value>` |
    | `--extern` | if `value` contains `=`: append the text after the first `=` to `externs` | `--extern=<value>`. Rust port: `--extern=<name>`, the text before the first `=`, when `value` contains `=` (§Relocatable keys) |
    | `--emit` | `has_dep_info \|= value contains "dep-info"` | `--emit=<value>` |
-   | `-L` (only `-L x` or `-L=x`) | dropped | none |
+   | `-L` (only `-L x` or `-L=x`) | dropped. Rust port: `-L=<value>` is appended to `link_key_args` and `value` to `lib_dirs` (adopted Q-RS-15) | none |
 
 2. `--print`, `--print=…`, `-`, `-vV` or `--version` → `query = true`.
 3. `-o` → `cacheable = false`. Its value token is then classified on its own.
 4. Does not start with `-` and ends with `.rs` → `source = arg`, `++sources`.
 5. Anything else → **`TakeCodegenOption`** (`:165-182`):
+   - Rust port (adopted Q-RS-15): if `arg` is longer than 2 bytes, starts with `-L` and its
+     third byte is not `=`, `arg[2..]` is appended to `lib_dirs`. The rules below still apply
+     (the glued `-L` enters `key_args`, Q-RS-6).
    - `full = arg`. If `arg` is one of the two-token options
      `-C --cfg --check-cfg --cap-lints --edition --target --crate-type -Z -W -A -D -F --error-format --json --diagnostic-width --remap-path-prefix -l`
      and a next token exists: `full = arg + "=" + next` (consumed). Else, if `arg` starts with
      `-C` but not `-C=`: insert `=` after `-C` (`-Copt-level=3` → `-C=opt-level=3`).
    - `full` starts with `-C=incremental=` → `cacheable = false`. Not added to the key.
    - `full` starts with `-C=extra-filename=` → `extra_filename` = the rest. Not added to the key.
-   - `full` starts with `-C=metadata=` → dropped.
+   - `full` starts with `-C=metadata=` → dropped. Rust port: appended to `link_key_args`
+     (adopted Q-RS-15).
    - otherwise (Rust port: per comma-separated element, adopted Q-RS-5): `links |= full ∈ {--crate-type=bin, --crate-type=proc-macro,
      --crate-type=cdylib, --crate-type=dylib}`, `has_crate_type |= full starts with
-     "--crate-type="`, and `full` is appended to `key_args`.
+     "--crate-type="`, and `full` is appended to `key_args`. Rust port (adopted Q-RS-15):
+     `full` starting with `-C=linker=` also sets `linker` to the rest, and `full` starting
+     with `-C=split-debuginfo=` sets `split_debuginfo` to whether the rest is `packed` or
+     `unpacked`. A later option replaces an earlier one's value.
 
 After the scan: `links |= !has_crate_type` (no `--crate-type` means bin). The invocation is
 **cacheable** only if all of these hold:
 
 - not `query`;
-- not `links`;
+- not `links`. Rust port (adopted Q-RS-15): a crate that links is cacheable unless the host is
+  macOS (`target_vendor = "apple"`) or `split_debuginfo` is set;
 - exactly one `.rs` source;
 - `--out-dir` given;
 - some `--emit` value contains `dep-info`;
 - no `-o`;
 - no `-C incremental=…`.
 
-So `lib`, `rlib` and `staticlib` crates compiled by cargo are cached. Binaries, build
-scripts, tests (`--test`, no `--crate-type`), proc-macros, cdylibs and dylibs are not.
+So `lib`, `rlib` and `staticlib` crates compiled by cargo are cached. In the C++ jig,
+binaries, build scripts, tests (`--test`, no `--crate-type`), proc-macros, cdylibs and dylibs
+are not. The Rust port caches them too on Linux, as §Linking crates specifies.
 
 Test vectors: `jig_test.cc` `TestRustInvocation`.
 
@@ -101,10 +111,12 @@ Fields, in order (framing in `ec-keys.md`):
 | 6… | `Key(a)` for each `a` in `key_args`, in argv order |
 | … | `"extern:" + (InputId(path) or "?")` for each path in `externs`, in order |
 | … | `CARGO_PKG_NAME=<v>`, `CARGO_PKG_VERSION=<v>`, `CARGO_CFG_TARGET_FEATURE=<v>`, `RUSTFLAGS=<v>`, `CARGO_ENCODED_RUSTFLAGS=<v>`: five fields, `<v>` = `Env(var)`, empty when unset. Rust port: `MaskBuildTop(Env(var))` (§Relocatable keys), and a sixth field `NIX_RUSTFLAGS=<v>` in the same form (adopted Q-RS-13) |
+| … | Rust port, a crate that links only: the link fields (§Linking crates, adopted Q-RS-15) |
 | last | the source file's raw bytes |
 
 k1 text = `"rs/" + hex` (`keys.h`, `TestManifest`). The manifest key is `m/rs/<hex>`. Unlike cc
-mode, no field passes through `MaskOut`.
+mode, no field passes through `MaskOut`. For a crate that links, the Rust port passes the
+`key_args` fields and the env fields through `MaskOutputs` (§Linking crates).
 
 `StdlibIds` (`:243-273`): `real = canonical(OnPath(rustc))`. If that fails, the result is
 `?`. Roots are `real/../..` plus `sysroot` if one was given. For each root, for each entry
@@ -126,6 +138,10 @@ are kept), run one `PrefetchIdentities`, and concatenate `(InputId or "?") + ","
    value is then discarded. The result (hit, `object-gone`, stderr bytes) is the same.
 3. Otherwise fall through to the compile. Files written by a partial `UnpackFiles` are left
    in place and overwritten by rustc.
+
+For a crate that links, the Rust port applies `UnmaskOutputs` to the `e/` value and to the body
+of every record of the blob (resizing nothing: the placeholders are as wide as the paths)
+before the dep-info rewriting of §Relocatable keys and the unpack (§Linking crates).
 
 The miss subject in EKACACHE_LOG is `<label> <why>`. `label` = `crate_name + extra_filename`, or
 `source` if there is no crate name. `why` = the FindResult error, or `object-gone` when the
@@ -152,6 +168,13 @@ manifest validated but the blob was missing or failed to unpack.
    2. `o/<k2>` = `PackFiles(info.outputs, extra_filename)`
    3. `e/<k2>` = captured stderr, **raw: no `MaskOut`** (Q-RS-2)
 8. Log `compiled`, return 0.
+
+For a crate that links, the Rust port (§Linking crates) passes the values of the `$env:`
+manifest lines through `MaskOutputs`, applies `MaskOutputs` to the body of every record of the
+blob after the dep-info rewriting and to the stored stderr (the stderr written while rustc ran
+is unchanged), and stores nothing when a record whose body `MaskOutputs` changed has a GNU
+build ID: it then logs `compiled-unstored` with the subject `<label> not-cached:build-id` and
+returns 0.
 
 rustc mode never writes `r/` or `d/`.
 
@@ -354,6 +377,106 @@ Test vectors: `crates/ekacache-core/src/build_top.rs`,
 `crates/ekacache/src/rustc/pack.rs` `rewrite_dep_info_touches_only_dep_info`,
 `crates/ekacache/src/rustc/dylib_id.rs` (`out_entries_and_their_layout_shift_do_not_count`,
 `real_proc_macro_in_two_derivations`), `key.rs` `proc_macro_dylibs_by_normalised_contents`.
+
+## Linking crates
+
+**Adopted change (2026-12-25, Q-RS-15).** The Rust port caches a crate that links (`links`:
+a binary, test, build script, proc-macro, cdylib or dylib) on every host but macOS, unless
+`-C split-debuginfo=packed` or `=unpacked` is given (§Argument classification). Everything
+above applies to it, with the additions below. A library crate's key and stored values are
+unchanged.
+
+### Output paths
+
+A Nix linker wrapper writes the build's own output into every RUNPATH (`-rpath $out/lib` from
+`NIX_LDFLAGS`), so every link names an output path that changes with each derivation. The
+port replaces each output path with a placeholder of the same width, so that the stored files
+stay valid, and puts the paths of the build that hits back in.
+
+- **Outputs.** The names are `out`, then each word of `$outputs` (split on space, tab and
+  newline, empty words dropped) not seen before. Output `i` counts from 0 in that order, and
+  only the first 32 are considered. Output `i` is masked when the variable named by it is set
+  to a store path root: `IsStorePath(p)`, `len(p) > len(STORE) + 34`, `p[len(STORE) + 33] ==
+  '-'`, and no `/` after `STORE/`.
+- **Placeholder.** `P(i, p)` = `STORE + "/"` + 31 × `e` + (`e` when `i` is 0, otherwise byte `i`
+  of `0123456789abcdfghijklmnpqrsvwxyz`) + `-` + `e` × `(len(p) − len(STORE) − 34)`. It is as
+  long as `p`. A Nix store hash never contains `e`, so no real path is a placeholder, and output
+  0's placeholder hash is the one `MaskOut` uses.
+- **`MaskOutputs(bytes)`**: for each masked output in order, every non-overlapping occurrence
+  (left to right) of `p` replaced by `P(i, p)`. **`UnmaskOutputs(bytes)`** is the reverse, each
+  `P(i, p)` replaced by this build's `p`.
+
+The placeholders are in the key (`outputs=` below), so a hit always comes from a build whose
+outputs have the same names, order and widths. A version bump that keeps the width of the
+name (`app-1.0` to `app-1.1`) hits; one that does not (`app-1.9` to `app-1.10`) misses.
+
+### Key
+
+After the env fields and before the source bytes, k1 has these fields, in order:
+
+| Field | Value |
+|---|---|
+| … | `Key(a)` for each `a` in `link_key_args`, in argv order: the separate `-L` values and `-C metadata`, which a library's key drops (Q-RS-6, Q-RS-7). A link's symbols carry `-C metadata`, and its search path decides which native library is linked |
+| `linker=` | `ToolId(OnPath(linker))`, where `linker` is the value of the last `-C linker=`, or `cc` (rustc's default for the Linux targets) when there is none |
+| `LIBRARY_PATH=` | `MaskBuildTop(Env("LIBRARY_PATH"))`, empty when unset |
+| `env=` | `MaskBuildTop(KeyEnvironment(environ, links = true))` (`ec-cc-mode.md` §KeyEnvironment): the variables a nixpkgs cc and bintools wrapper reads, as cc mode keys them for links |
+| `outputs=` | `<name>=P(i, p)\n` for each masked output, in order; just `outputs=` when there is none |
+| `native=` | one field per directory of `-L native=PATH`, `-L all=PATH` or `-L PATH` in `lib_dirs`, in argv order. A value is `KIND=PATH` when the text before its first `=` is `dependency`, `crate`, `native`, `framework` or `all`, otherwise a `PATH` of kind `all`. The field is `"native=" + Key(PATH) + "\n"`, then for each entry of the directory whose name ends in `.a` or `.so` or contains `.so.`, and which is a regular file once symlinks are followed, in bytewise order of name: `name + "\t" + (InputId(PATH/name) or "?") + "\n"`. A directory that cannot be read lists nothing |
+
+Every field from the `key_args` on, except `outputs=` and the extern ids, passes through
+`MaskOutputs` (after `MaskBuildTop` where that applies). rustc's dep-info names neither the
+libraries it links nor the static libraries it bundles, so the `native=` fields are what keys
+them: a `-sys` crate's build script leaves its static library in its `OUT_DIR`, which cargo
+passes to every dependent as `-L native=`.
+
+`linker`, `split_debuginfo` and `lib_dirs` change nothing for a library crate. `rs-schema`
+stays 10: a link was never stored before, and its key has fields no library key has.
+
+### Stored values
+
+- `$env:` lines: the value is `MaskOutputs(MaskBuildTop(value))` when stored and when compared.
+- `o/<k2>`: `MaskOutputs` over the body of every record, after the dep-info rewriting.
+- `e/<k2>`: `MaskOutputs(captured stderr)`.
+
+A hit reverses each (§Lookup). Restored files are byte for byte what the link would have
+written in this build, as long as the output path reached them only as bytes of its own:
+because the placeholder has the path's width, no length, offset or alignment in the file
+changes.
+
+### Build IDs
+
+A GNU build ID is a hash the linker computes over the file, so it would still be the storing
+build's after `UnmaskOutputs`. A record has a GNU build ID when its body starts with `\x7fELF`,
+`ELFCLASS64` and little-endian data, and one of its `PT_NOTE` program headers covers a note
+whose name is `GNU\0` and whose type is 3 (`NT_GNU_BUILD_ID`). Notes are walked from
+`p_offset` while 12 header bytes fit in `p_filesz` (and the file); the descriptor and the next
+note start at the next multiple of 8 from the file's start when `p_align` is 8, else of 4. A
+body that does not parse has no build ID.
+
+When `MaskOutputs` changes a record that has one, nothing is stored (§Compile and store).
+nixpkgs' bintools wrapper adds `--build-id` when `NIX_SET_BUILD_ID=1`, which the
+`separateDebugInfo` setup hook sets, so such packages' links are compiled every time.
+
+### Known gaps
+
+- **Transitive crates.** cargo passes `--extern` for direct dependencies only; rustc finds the
+  rest through `-L dependency=`, and those rlibs are not in the key. A direct dependency's rlib
+  records the crate hash (SVH) of each of its own dependencies, and rustc refuses a dependency
+  whose hash differs, so the key pins them through it. A dependency whose object code changes
+  while its crate hash does not, such as a `-sys` crate whose bundled C library was built by
+  another C compiler, is not seen. Library crates have the same gap.
+- **Objects named in link arguments.** `-C link-arg=foo.o` and `-C link-args` are keyed as
+  text; the files they name are not hashed.
+- **Partial hashes of `$out`.** Only whole output paths are masked. nixpkgs'
+  `reproducible-builds` setup hook adds `-frandom-seed=<part of $out's hash>` to
+  `NIX_CFLAGS_COMPILE`, which is in `env=`, so under nixpkgs' stdenv a link only hits within the
+  same derivation.
+- **Other inputs of the linker wrapper.** Variables that are not `NIX_*`, `LIBRARY_PATH` or
+  one of `KeyEnvironment`'s compiler variables, and files the wrapper reads, are not keyed.
+
+Test vectors: `crates/ekacache/src/rustc/link.rs` (`outputs_are_masked_to_the_same_width`,
+`native_search_directories`, `gnu_build_ids`, `real_links_differ_only_in_the_output_path`),
+`crates/ekacache/tests/rustc_mode.rs` (`links_are_cached`, `cargo_links_across_outputs`).
 
 ## Quirks
 
@@ -577,6 +700,29 @@ every output before writing the stored stderr; an uncached run inherits stderr).
 the captured copy for `e/<k2>` (`ec-dispatch.md` §Run, `TeeStderr`). The bytes written and stored
 are unchanged; only when they are written changes. cc mode keeps writing after the compile:
 make and ninja do not read the compiler's stderr while it runs.
+
+### Q-RS-15: Crates that link are never cached
+
+**Current behavior**: `links` makes an invocation uncacheable (§Argument classification), so
+binaries, tests, build scripts, proc-macros, cdylibs and dylibs run uncached, logged `linked`.
+cc mode caches links; rustc mode does not, because a link embeds absolute store paths, among
+them the build's own `$out` in RUNPATH.
+
+**Impact**: those crates are compiled in every build. Measured on this repository's workspace
+(release, all targets, 64 cores): a warm build still took 45.7 s of the cold build's 76.5 s,
+spent in its 73 linking crates (1015 s of CPU, against 3.5 s for the 150 hits). Build scripts
+and proc-macros are also on the critical path: nothing that depends on them starts before
+they are built.
+
+**Recommendation**: **ADOPTED (signed off 2026-12-25).** Cache them, keyed by what the linker
+reads, with the build's output paths as same-width placeholders (§Linking crates). Not on
+macOS, where links get a `.dSYM` and an ad-hoc signature, or with split debuginfo, whose files
+dep-info does not name. Compatibility: library keys unchanged; links log `cached`,
+`compiled`, `failed` or `compiled-unstored` instead of `linked`. Measured on the same
+workspace: a warm build took 3.4 s with all 224 crates hits, and so did a build under another
+`$out` of the same width; under one of another width the 74 linking crates compiled (42 s).
+The 367 files of `target/release` restored under the other `$out` were identical to those of
+an uncached build under it.
 
 ---
 
