@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `ec gocacheprog` keys cgo package archives and other native outputs on the C environment as
+  well as Go's action ID: the resolved `CC`, `CXX` and `FC`, and the `NIX_*`, `PKG_CONFIG*`
+  and compiler search path variables, with the build's output paths masked. Go's action ID
+  does not cover headers from `pkg-config` or a Nix compiler wrapper, so a shared cache could
+  link a cgo package built against another library version. Pure-Go packages are keyed as
+  before. cgo entries an older `ec` stored are not used, and an older `ec` misses on the new
+  ones. Headers elsewhere in a package's own source tree are still not covered; see the
+  book's "cgo packages".
 - rustc mode caches crates that link on Linux: binaries, tests, build scripts,
   proc-macros, cdylibs and dylibs. Their key adds the linker, its `NIX_*` environment, the
   `-L` paths and the libraries in them. The package's output paths, which a Nix linker
