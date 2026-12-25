@@ -118,8 +118,9 @@ const COMPILER_VARS: [&[u8]; 6] = [
     b"COMPILER_PATH",
 ];
 
-/// `NIX_*` names that differ between two runs of one build, or say nothing about its outputs.
-const VOLATILE: [&[u8]; 10] = [
+/// `NIX_*` names that differ between two runs of one build, or say nothing about its outputs
+/// (also left out of `ec gocacheprog`'s C environment, adopted Q-GO-9).
+pub const VOLATILE: [&[u8]; 10] = [
     b"NIX_BUILD_TOP",
     b"NIX_BUILD_CORES",
     b"NIX_LOG_FD",
