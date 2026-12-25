@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- rustc mode caches crates that link on Linux: binaries, tests, build scripts,
+  proc-macros, cdylibs and dylibs. Their key adds the linker, its `NIX_*` environment, the
+  `-L` paths and the libraries in them. The package's output paths, which a Nix linker
+  wrapper writes into every RUNPATH, are stored as placeholders of the same length, so a
+  link hits in another derivation whose output path is as long. A warm build of this
+  workspace no longer compiles anything. Links with a GNU build ID that names `$out`
+  (`separateDebugInfo` packages) and links with split debuginfo are still compiled every
+  time.
 - Crates that use a proc-macro directly (`serde` with `derive`, `tokio` with `macros`, …) now
   hit across derivations on Linux. The proc-macro's `.so` names the package's `$out/lib` in its
   run path, which gave those crates a new key in every derivation; `ec` now identifies it
