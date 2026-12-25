@@ -66,6 +66,7 @@ is reachable, so the safety properties are not holding vacuously.
 | blocks | `witnessTornSpanBlock`, `witnessDeadSpan` | a block indexed from a span whose recipe was never written; a failed span marked dead |
 | twokey | `witnessReplay`, `witnessCachedFailure` | a replayed hit, and a replayed deterministic failure |
 | gocache | `witnessHit` | a get that returns a body |
+| gocache | `witnessNativeHit` | a get that returns a native body (Q-GO-9) |
 | builder_rpc | `witnessSubmitSuccess` | `submit` exits 0. Needs `--max-samples=200000` |
 | remote | `witnessCrossHostHit`, `witnessCoalesced`, `witnessBatch`, `witnessBreakerOpen`, `witnessDropped`, `witnessDenied` | a host served another host's build; a GET waiting on another connection's fetch; a batch of two keys in flight; an open breaker; a dropped upload; a read-only host's uploads denied |
 | remote | `witnessScratchHit`, `witnessReadOnlyReadThrough`, `witnessLocalDenied` | an untrusted build served its own scratch value; a read-only socket served a value read through from the central server; a PUT dropped on a read-only socket |
