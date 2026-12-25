@@ -12,6 +12,7 @@ pub mod driver;
 pub mod family;
 pub mod fixup;
 pub mod gocache;
+pub mod gocache_cgo;
 pub mod launcher;
 pub mod log;
 pub mod nix_store;

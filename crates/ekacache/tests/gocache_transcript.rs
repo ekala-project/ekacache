@@ -3,7 +3,7 @@
 //! §Tests`).
 //!
 //! Every request/response pair of the spec has a test here, plus the adopted JSON handling
-//! (Q-GO-1, -3, -4), the kept quirks (Q-GO-2, -5, -6, -7, -8), ADOPTED Q-CLIENT-2, and the
+//! (Q-GO-1, -3, -4), native outputs keyed on the C environment (Q-GO-9), the kept quirks (Q-GO-2, -5, -6, -7, -8), ADOPTED Q-CLIENT-2, and the
 //! recorded `cmd/go` sessions in `fixtures/gocache/` replayed against their recorded responses.
 //! Nothing here needs a real ecd.
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
@@ -735,6 +735,220 @@ fn refused_put_is_reported() {
     assert_eq!(s.fake.requests().len(), 1);
     assert!(s.fake.kv().is_empty());
     assert_eq!(log_rows(&s.log), [format!("go\tcompiled\t{}", hex(ACT))]);
+}
+
+// ---- ADOPTED Q-GO-9: native outputs keyed on the C environment ----
+
+/// A cgo package archive: Go's objects, then a gcc-built ELF member.
+fn cgo_archive() -> Vec<u8> {
+    let member = |name: &str, data: &[u8]| {
+        let mut m = format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            0,
+            0,
+            0,
+            644,
+            data.len()
+        )
+        .into_bytes();
+        m.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            m.push(b'\n');
+        }
+        m
+    };
+    let mut a = b"!<arch>\n".to_vec();
+    a.extend(member("__.PKGDEF", b"go object linux amd64\n"));
+    a.extend(member("_go_.o", b"go object linux amd64 x"));
+    a.extend(member("_x001.o", b"\x7fELF\x02\x01\x01\x00rest"));
+    a
+}
+
+/// The `go/ac/` key the child computes: its environment is `PATH`, `EKACACHE_SOCK`,
+/// `GOCACHEPROG_DIR`, `EKACACHE_LOG` and `extra`, and only `PATH` and `extra` reach `CEnv`.
+fn ac_key(extra: &[(&str, &str)]) -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut pairs = vec![("PATH", path.as_str())];
+    pairs.extend_from_slice(extra);
+    let env = ekacache_core::env::Env::from_pairs(&pairs);
+    let cenv = ekacache::gocache_cgo::cenv(&env);
+    text(&ekacache::gocache_cgo::salted_key(
+        hex(ACT).as_bytes(),
+        &cenv,
+    ))
+}
+
+#[test]
+fn adopted_native_put_then_get() {
+    let s = setup();
+    let body = cgo_archive();
+    let flags = [(
+        "NIX_CFLAGS_COMPILE",
+        "-isystem /nix/store/aaa-libseccomp-dev/include",
+    )];
+    let run = |stdin: &str, extra: &[(&'static str, &'static str)]| {
+        let mut r = s.run();
+        for (k, v) in extra {
+            r = r.env(k, OsStr::new(v));
+        }
+        r.stdin(stdin.as_bytes())
+    };
+    let out = run(&put(1, ACT, OUT, &body), &flags);
+    assert_eq!(
+        ok(&out),
+        format!("{{\"ID\":1,\"DiskPath\":\"{}\"}}\n", s.disk_path(OUT))
+    );
+    // §put: go/o/, then go/ac/ under this CEnv, then the marker
+    let ac = ac_key(&flags);
+    let reqs = s.fake.requests();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    assert!(
+        reqs[0].starts_with(&format!("PUT {} ", o_key(OUT))),
+        "{reqs:?}"
+    );
+    assert!(reqs[1].starts_with(&format!("PUT {ac} ")), "{reqs:?}");
+    assert!(
+        reqs[2].starts_with(&format!("PUT {} ", a_key(ACT))),
+        "{reqs:?}"
+    );
+    assert_eq!(s.fake.get(&o_key(OUT)).unwrap(), body);
+    assert_eq!(s.fake.get(&ac).unwrap(), OUT);
+    assert_eq!(s.fake.get(&a_key(ACT)).unwrap(), b"cgo");
+    assert_eq!(log_rows(&s.log), [format!("go\tcompiled\t{}", hex(ACT))]);
+
+    // §get in the same C environment: a hit, through go/ac/
+    std::fs::remove_dir_all(&s.dp).unwrap();
+    let out = run(&get(2, ACT), &flags);
+    assert_eq!(
+        ok(&out),
+        format!(
+            "{{\"ID\":2,\"OutputID\":\"{}\",\"Size\":{},\"DiskPath\":\"{}\"}}\n",
+            b64(OUT),
+            body.len(),
+            s.disk_path(OUT)
+        )
+    );
+    assert_eq!(
+        s.fake.requests()[3..],
+        [
+            format!("GET {}", a_key(ACT)),
+            format!("GET {ac}"),
+            format!("GET {}", o_key(OUT))
+        ]
+    );
+    assert_eq!(std::fs::read(s.disk_path(OUT)).unwrap(), body);
+
+    // in another C environment (another header directory): a Miss, and no log line
+    let other = [(
+        "NIX_CFLAGS_COMPILE",
+        "-isystem /nix/store/bbb-libseccomp-dev/include",
+    )];
+    let out = run(&get(3, ACT), &other);
+    assert_eq!(ok(&out), "{\"ID\":3,\"Miss\":true}\n");
+    assert_eq!(
+        s.fake.requests()[6..],
+        [
+            format!("GET {}", a_key(ACT)),
+            format!("GET {}", ac_key(&other))
+        ]
+    );
+    // the build directory and output paths do not count
+    let moved = [
+        ("NIX_BUILD_TOP", "/tmp/nix-build-7"),
+        (
+            "NIX_CFLAGS_COMPILE",
+            "-isystem /nix/store/aaa-libseccomp-dev/include",
+        ),
+        ("NIX_LOG_FD", "2"),
+    ];
+    assert_eq!(ac_key(&moved), ac);
+    let out = run(&get(4, ACT), &moved);
+    assert!(ok(&out).contains("\"OutputID\""));
+    assert_eq!(log_rows(&s.log).len(), 3);
+}
+
+#[test]
+fn adopted_native_body_behind_a_plain_pointer_misses() {
+    let s = setup();
+    // as an older ec stored it: go/a/ names the OutputID directly
+    s.fake.insert(&a_key(ACT), OUT);
+    s.fake.insert(&o_key(OUT), &cgo_archive());
+    let out = s.session(&get(1, ACT));
+    assert_eq!(ok(&out), "{\"ID\":1,\"Miss\":true}\n");
+    assert_eq!(
+        s.fake.requests(),
+        [format!("GET {}", a_key(ACT)), format!("GET {}", o_key(OUT))]
+    );
+    assert!(files(&s.dp).is_empty());
+    assert!(log_rows(&s.log).is_empty());
+    // a pure-Go body behind the same pointer still hits
+    s.fake.insert(&o_key(OUT), b"!<arch>\n");
+    let out = s.session(&get(2, ACT));
+    assert!(ok(&out).contains("\"Size\":8,"));
+}
+
+#[test]
+fn adopted_native_marker_without_go_ac_misses() {
+    let s = setup();
+    s.fake.insert(&a_key(ACT), b"cgo");
+    let out = s.session(&get(1, ACT));
+    assert_eq!(ok(&out), "{\"ID\":1,\"Miss\":true}\n");
+    assert_eq!(
+        s.fake.requests(),
+        [
+            format!("GET {}", a_key(ACT)),
+            format!("GET {}", ac_key(&[]))
+        ]
+    );
+}
+
+#[test]
+fn adopted_native_executables_and_thin_archives() {
+    for body in [&b"\x7fELF\x02\x01\x01 an executable"[..], b"!<thin>\n/x.o"] {
+        let s = setup();
+        let out = s.session(&put(1, ACT, OUT, body));
+        assert!(out.status.success());
+        assert_eq!(s.fake.get(&a_key(ACT)).unwrap(), b"cgo");
+        assert_eq!(s.fake.get(&ac_key(&[])).unwrap(), OUT);
+    }
+}
+
+#[test]
+fn adopted_native_put_refused() {
+    // ADOPTED Q-CLIENT-2: the first refused PUT ends the sequence; nothing points at the body
+    let s = setup();
+    s.fake.refuse_puts();
+    let out = s.session(&format!(
+        "{}{}",
+        put(1, ACT, OUT, &cgo_archive()),
+        get(2, ACT)
+    ));
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        text(&out.stderr),
+        format!("ec: cache put {} failed\n", o_key(OUT))
+    );
+    assert!(replies(&out).ends_with("{\"ID\":2,\"Miss\":true}\n"));
+    assert_eq!(s.fake.requests().len(), 1);
+    assert!(s.fake.kv().is_empty());
+}
+
+#[test]
+fn adopted_native_not_live() {
+    // not live: the DiskPath file and the reply as for any put, nothing sent
+    let tmp = tempfile::tempdir().unwrap();
+    let dp = tmp.path().join("dp");
+    let out = Run::new(OsStr::new(EC), None)
+        .env("GOCACHEPROG_DIR", dp.as_os_str())
+        .stdin(format!("{}{}", put(1, ACT, OUT, &cgo_archive()), get(2, ACT)).as_bytes());
+    assert_eq!(
+        ok(&out),
+        format!(
+            "{{\"ID\":1,\"DiskPath\":\"{}/{}\"}}\n{{\"ID\":2,\"Miss\":true}}\n",
+            dp.display(),
+            hex(OUT)
+        )
+    );
 }
 
 // ---- recorded cmd/go traffic ----
