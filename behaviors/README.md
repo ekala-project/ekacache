@@ -45,7 +45,7 @@ that source; ec and ecd behave the same.
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..17 |
 | [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..15 |
-| [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..8 |
+| [ec-gocacheprog.md](ec-gocacheprog.md) | GOCACHEPROG over ecd | Q-GO-1..9 |
 | [ec-cache-commands.md](ec-cache-commands.md) | `ec cache put/get/put-dir/get-dir`, `ec slot`, directory blobs | Q-DIR-1..7 |
 | [ec-nix-store.md](ec-nix-store.md) | `ec nix-store`: builder-rpc-v0 client, offline store, derivations | Q-NIX-1..17 |
 | [ec-driver-policy.md](ec-driver-policy.md) | the compiler driver policy (`ekacache.json`, rpaths, runtimes) | Q-DRV-1..17 |
@@ -158,6 +158,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | Change | Specified in | Compatibility |
 |---|---|---|
 | rustc mode caches crates that link (binaries, tests, build scripts, proc-macros, cdylibs, dylibs), except on macOS and with `-C split-debuginfo=packed\|unpacked`. Their key adds the separate `-L` values, `-C metadata`, the linker, `LIBRARY_PATH`, cc mode's link environment and the libraries in the native search directories; the build's output paths (`$out`, `$outputs`) are same-width placeholders in the key, env-dep values, stored files and stderr; a file with a GNU build ID that named an output path is not stored (Q-RS-15) | ec-rustc-mode.md §Argument classification, §Request key, §Lookup, §Compile and store, §Linking crates, Q-RS-15; environment.md | library keys and values unchanged (`rs-schema=10`). Links log `cached`/`compiled`/`failed`/`compiled-unstored` instead of `linked` |
+| `ec gocacheprog` keys a native output (an ELF or Mach-O body, a thin archive, or an `ar` archive with such a member or a malformed one: cgo package archives and executables) on a fingerprint of the C environment as well as Go's ActionID: `go/ac/<H(action, CEnv)>` holds the OutputID and `go/a/<action>` holds `cgo`. CEnv hashes the resolved `CC`/`CXX`/`FC`, the `NIX_*` (less volatile names), `PKG_CONFIG*` and compiler path variables, with the build's outputs masked. A native body reached through a plain `go/a/` pointer is a miss (Q-GO-9) | ec-gocacheprog.md §Adopted: the C environment in keys for native outputs, §Key and value layout, Q-GO-9; ec-keys.md; environment.md | pure-Go entries unchanged. cgo packages miss once and are then shared per C environment (one pname in corepkgs, whose `-frandom-seed` is in it). Older ec readers miss on the marker; native entries older writers store are refused |
 
 ## Proposed changes awaiting sign-off
 
