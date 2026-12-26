@@ -712,7 +712,8 @@ pub(crate) mod tests {
     }
 
     /// ADOPTED Q-RS-12, with the real toolchain: a proc-macro linked with `-rpath $out/lib` for
-    /// two `$out` of different lengths has one id; a changed macro has another.
+    /// two `$out` of different lengths has one id; a changed macro has another. Linked with
+    /// `-z separate-code`, x86's default, so that only the string segment's tail moves.
     #[test]
     fn real_proc_macro_in_two_derivations() {
         let have = std::process::Command::new("rustc")
@@ -744,6 +745,11 @@ pub(crate) mod tests {
                     "--edition=2021",
                 ])
                 .arg(format!("-Clink-arg=-Wl,-rpath,{out}/lib"))
+                // GNU ld defaults to `-z separate-code` only on x86. Without it (aarch64) the
+                // text and rodata share the string segment, move with `.dynstr`, and their
+                // PC-relative references change: a miss, as the spec allows. Pin the layout
+                // this test is about on every architecture.
+                .arg("-Clink-arg=-Wl,-z,separate-code")
                 .arg("--out-dir")
                 .arg(&od)
                 .arg(&src)
