@@ -16,6 +16,15 @@ fn ec(args: &[&str]) -> Output {
     Command::new(EC).args(args).output_busy().unwrap()
 }
 
+/// Waits until the program just written or copied to `path` can be executed. `ec` execs it
+/// itself, where `output_busy` cannot retry an `ETXTBSY`, so run it once directly first.
+fn ready(path: &std::path::Path) {
+    Command::new(path)
+        .stdout(std::process::Stdio::null())
+        .status_busy()
+        .unwrap();
+}
+
 #[test]
 fn usage() {
     let o = ec(&[]);
@@ -80,6 +89,7 @@ fn launcher_go_sets_gocacheprog() {
     let go = dir.path().join("go");
     std::fs::write(&go, "#!/bin/sh\necho \"${GOCACHEPROG-unset}\"\n").unwrap();
     std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ready(&go);
     let sock = dir.path().join("sock");
     let go = go.to_str().unwrap();
     let run = |sock: &std::path::Path, preset: Option<&str>| {
@@ -101,6 +111,7 @@ fn launcher_go_sets_gocacheprog() {
     // `go-1.22` strips to `go`, `gofmt` does not
     let go2 = dir.path().join("go-1.22");
     std::fs::copy(go, &go2).unwrap();
+    ready(&go2);
     let o = Command::new(EC)
         .arg(&go2)
         .env("EKACACHE_SOCK", &sock)
@@ -121,6 +132,7 @@ fn self_path_is_absolute_not_resolved() {
     let go = dir.path().join("go");
     std::fs::write(&go, "#!/bin/sh\necho \"$GOCACHEPROG\"\n").unwrap();
     std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ready(&go);
     std::fs::write(dir.path().join("sock"), "").unwrap();
     let o = Command::new("./ec")
         .args(["./go"])
