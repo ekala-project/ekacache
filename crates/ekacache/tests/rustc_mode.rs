@@ -1062,7 +1062,7 @@ fn cargo_links_across_outputs() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let w = root.join("ws");
+    let ws = root.join("ws");
     let files = [
         (
             "Cargo.toml",
@@ -1095,7 +1095,7 @@ fn cargo_links_across_outputs() {
         ),
     ];
     for (rel, text) in files {
-        let p = w.join(rel);
+        let p = ws.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, text).unwrap();
     }
@@ -1108,10 +1108,10 @@ fn cargo_links_across_outputs() {
     let d = Server::fake();
     let log = root.join("ec.log");
     let build = |out: &str, wrap: bool| {
-        let _ = std::fs::remove_dir_all(w.join("target"));
+        let _ = std::fs::remove_dir_all(ws.join("target"));
         let mut cmd = Command::new("cargo");
         cmd.args(["build", "--offline", "--quiet"])
-            .current_dir(&w)
+            .current_dir(&ws)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &root)
@@ -1128,14 +1128,12 @@ fn cargo_links_across_outputs() {
         }
         let o = cmd.output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let mut snap = snapshot(&w.join("target/debug/deps"));
-        for exe in ["app"] {
-            snap.insert(
-                exe.into(),
-                (std::fs::read(w.join("target/debug").join(exe)).unwrap(), 0),
-            );
-        }
-        let build_dir = w.join("target/debug/build");
+        let mut snap = snapshot(&ws.join("target/debug/deps"));
+        snap.insert(
+            "app".into(),
+            (std::fs::read(ws.join("target/debug/app")).unwrap(), 0),
+        );
+        let build_dir = ws.join("target/debug/build");
         for e in std::fs::read_dir(&build_dir).unwrap() {
             let e = e.unwrap();
             for f in std::fs::read_dir(e.path()).unwrap() {
@@ -1177,6 +1175,6 @@ fn cargo_links_across_outputs() {
         "{l2:?}"
     );
     assert_eq!(second, plain_b);
-    let run = Command::new(w.join("target/debug/app")).output().unwrap();
+    let run = Command::new(ws.join("target/debug/app")).output().unwrap();
     assert_eq!(run.stdout, b"42 yes\n");
 }

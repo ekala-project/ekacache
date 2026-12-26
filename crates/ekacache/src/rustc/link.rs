@@ -454,6 +454,12 @@ mod tests {
     /// found.
     #[test]
     fn real_links_differ_only_in_the_output_path() {
+        // links are cached on Linux only (§Linking crates): on macOS they get a .dSYM and an
+        // ad-hoc signature, and ld64's LC_UUID hashes the whole image
+        if cfg!(target_vendor = "apple") {
+            eprintln!("links are not cached on Apple hosts: skipped");
+            return;
+        }
         let have = std::process::Command::new("rustc")
             .arg("--version")
             .output()
