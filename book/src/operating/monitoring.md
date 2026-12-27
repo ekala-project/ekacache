@@ -6,7 +6,7 @@
 
 ```console
 $ ec stats
-ecd 0.2.0 at 127.0.0.1:9643, up 3d 4h
+ecd 0.3.0 at 127.0.0.1:9643, up 3d 4h
 
 Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts
 Slots:    6 of 16 in use, 0 waiting
