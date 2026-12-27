@@ -8,7 +8,8 @@
 //! - §Reading /metrics: one HTTP/1.1 `GET` to the admin endpoint (`ecd-remote.md §Admin
 //!   endpoint`), its body parsed by [`Page::parse`] (`ecd-remote.md §Metrics`).
 //! - §Reading STATS: the socket's `STATS` line (`ecd-protocol.md §STATS`), [`Stats::parse`].
-//! - §Output: [`render_page`] and [`render_stats`].
+//! - §Output: [`render_page`] and [`render_stats`], with the query outcomes (adopted
+//!   2026-12-27, `ecd-protocol.md §Query outcomes`) in [`queries`].
 //!
 //! Everything here runs only when asked for; the compile path never reaches it.
 
@@ -331,29 +332,48 @@ const STATS_FIELDS: [&[u8]; 10] = [
     b"gets", b"hits", b"puts", b"ids", b"slots", b"waiting", b"keys", b"packs", b"bytes", b"live",
 ];
 
-/// A `STATS` line's base fields.
+/// The tools of `ecd-protocol.md §Query outcomes`: the STATS field prefix and metric label,
+/// and the report's name.
+const TOOLS: [(&str, &str); 3] = [("cc", "C/C++"), ("rustc", "Rust"), ("go", "Go")];
+/// The outcomes, hits first: the STATS field suffix, the metric's `outcome` label, and the
+/// miss reason as `EKACACHE_LOG` spells it.
+const OUTCOMES: [(&str, &str, &str); 4] = [
+    ("hits", "hit", ""),
+    ("new", "new_key", "new-key"),
+    ("changed", "inputs_changed", "inputs-changed"),
+    ("gone", "object_gone", "object-gone"),
+];
+
+/// Each tool's query outcomes, in [`TOOLS`] and [`OUTCOMES`] order.
+type Queries = [[i64; 4]; 3];
+
+/// A `STATS` line's base fields, and the query outcomes (0 when absent).
 #[derive(Debug, PartialEq, Eq)]
-pub struct Stats([i64; 10]);
+pub struct Stats([i64; 10], Queries);
 
 impl Stats {
     /// §Reading STATS: every base field as `<name>=<integer>` among the space-separated words;
-    /// other words are ignored.
+    /// the query fields are taken when present, and other words are ignored.
     #[must_use]
     pub fn parse(line: &[u8]) -> Option<Self> {
         let mut got = [None; 10];
+        let mut queries = Queries::default();
         for word in line.split(|&c| c == b' ') {
             let Some(eq) = word.iter().position(|&c| c == b'=') else {
                 continue;
             };
-            if let Some(i) = STATS_FIELDS.iter().position(|f| *f == &word[..eq]) {
-                got[i] = parse_int(&word[eq + 1..]);
+            let (name, value) = (&word[..eq], &word[eq + 1..]);
+            if let Some(i) = STATS_FIELDS.iter().position(|f| *f == name) {
+                got[i] = parse_int(value);
+            } else if let Some((t, o)) = query_field(name) {
+                queries[t][o] = parse_int(value).unwrap_or(0);
             }
         }
         let mut v = [0; 10];
         for (slot, g) in v.iter_mut().zip(got) {
             *slot = g?;
         }
-        Some(Self(v))
+        Some(Self(v, queries))
     }
 
     fn field(&self, name: &str) -> i64 {
@@ -362,6 +382,15 @@ impl Stats {
             .position(|f| *f == name.as_bytes())
             .map_or(0, |i| self.0[i])
     }
+}
+
+/// `<tool>_<outcome>` as indexes into [`Queries`].
+fn query_field(name: &[u8]) -> Option<(usize, usize)> {
+    TOOLS.iter().enumerate().find_map(|(t, (tool, _))| {
+        let rest = name.strip_prefix(tool.as_bytes())?.strip_prefix(b"_")?;
+        let o = OUTCOMES.iter().position(|(f, _, _)| f.as_bytes() == rest)?;
+        Some((t, o))
+    })
 }
 
 /// `n / unit` rounded half up to tenths, as `<int>.<tenth>` (§Output).
@@ -436,6 +465,44 @@ fn lookups(out: &mut Vec<u8>, gets: i64, hits: i64, puts: i64) {
     );
 }
 
+/// The query section: per tool with queries, the total, hits and rate, then the misses by
+/// reason; `Queries:  none` when no tool has any.
+fn queries(out: &mut Vec<u8>, q: &Queries) {
+    out.push(b'\n');
+    let totals = q.map(|o| o.iter().fold(0i64, |a, &n| a.saturating_add(n.max(0))));
+    if totals.iter().all(|&t| t == 0) {
+        top(out, "Queries", "none");
+        return;
+    }
+    out.extend_from_slice(b"Queries:\n");
+    for ((t, (_, name)), total) in TOOLS.iter().enumerate().zip(totals) {
+        if total == 0 {
+            continue;
+        }
+        let hits = q[t][0].clamp(0, total);
+        let noun = if total == 1 { "query" } else { "queries" };
+        let value = format!(
+            "{total} {noun}, {} ({}%)",
+            count(hits, "hit"),
+            percent(hits, total)
+        );
+        line(out, name, &value);
+        let misses = total - hits;
+        if misses == 0 {
+            continue;
+        }
+        let reasons: Vec<String> = OUTCOMES
+            .iter()
+            .zip(q[t])
+            .skip(1)
+            .filter(|(_, n)| *n > 0)
+            .map(|((_, _, reason), n)| format!("{n} {reason}"))
+            .collect();
+        let noun = if misses == 1 { "miss" } else { "misses" };
+        let _ = writeln!(out, "{:16}{misses} {noun}: {}", "", reasons.join(", "));
+    }
+}
+
 /// `<live> of <bytes> (<pct>%)`: pack bytes also hold record framing and entries since
 /// replaced or dropped, so live bytes are a share of them.
 fn live(out: &mut Vec<u8>, live: i64, bytes: i64) {
@@ -454,6 +521,7 @@ pub fn render_stats(out: &mut Vec<u8>, socket: &[u8], s: &Stats) {
     lookups(out, s.field("gets"), s.field("hits"), s.field("puts"));
     let (slots, waiting) = (s.field("slots"), s.field("waiting"));
     top(out, "Slots", &format!("{slots} in use, {waiting} waiting"));
+    queries(out, &s.1);
     out.extend_from_slice(b"\nStore:\n");
     let entries = format!("{} in {}", s.field("keys"), count(s.field("packs"), "pack"));
     line(out, "Entries", &entries);
@@ -493,6 +561,16 @@ pub fn render_page(out: &mut Vec<u8>, addr: SocketAddr, p: &Page, now: i64) {
             local("ekacache_local_slots_waiting"),
         );
         top(out, "Slots", &slots);
+        let mut q = Queries::default();
+        for (t, (tool, _)) in TOOLS.iter().enumerate() {
+            for (o, (_, outcome, _)) in OUTCOMES.iter().enumerate() {
+                q[t][o] = p.get(
+                    "ekacache_local_queries_total",
+                    &[("tool", tool), ("outcome", outcome)],
+                );
+            }
+        }
+        queries(out, &q);
     }
 
     for (role, title) in [("local", "Store"), ("central", "Central store")] {
@@ -742,6 +820,8 @@ mod tests {
              Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts\n\
              Slots:    6 in use, 0 waiting\n\
              \n\
+             Queries:  none\n\
+             \n\
              Store:\n\
              \x20 Entries:      41877 in 37 packs\n\
              \x20 On disk:      8.2 GiB\n\
@@ -761,6 +841,40 @@ mod tests {
             out.contains("Live:         20 B of 10 B (100.0%)\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn queries_from_stats() {
+        let line = [
+            STATS,
+            b" up_gets=1 up_open=0 cc_hits=0 cc_new=1 cc_changed=0 cc_gone=0 \
+              rustc_hits=402 rustc_new=150 rustc_changed=52 rustc_gone=6 \
+              go_hits=1 go_new=0 go_changed=0 go_gone=0",
+        ]
+        .concat();
+        let s = Stats::parse(&line).unwrap();
+        assert_eq!(s.0, Stats::parse(STATS).unwrap().0);
+        let mut out = Vec::new();
+        render_stats(&mut out, b"s", &s);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "Slots:    6 in use, 0 waiting\n\
+                 \n\
+                 Queries:\n\
+                 \x20 C/C++:        1 query, 0 hits (0.0%)\n\
+                 \x20               1 miss: 1 new-key\n\
+                 \x20 Rust:         610 queries, 402 hits (65.9%)\n\
+                 \x20               208 misses: 150 new-key, 52 inputs-changed, 6 object-gone\n\
+                 \x20 Go:           1 query, 1 hit (100.0%)\n\
+                 \n\
+                 Store:\n"
+            ),
+            "{out}"
+        );
+        // unknown tools and outcomes, and bad values, are ignored
+        let odd = [STATS, b" cc_hits=x d_hits=3 cc_more=1 cc=2"].concat();
+        assert_eq!(Stats::parse(&odd), Stats::parse(STATS));
     }
 
     const PAGE: &str = r#"# HELP ekacache_build_info 1; version the package version, e.g. 0.2.0
@@ -791,6 +905,18 @@ ekacache_local_ids 9120
 ekacache_local_slots 6
 ekacache_local_slots_waiting 0
 ekacache_local_slots_limit 16
+ekacache_local_queries_total{tool="cc",outcome="hit"} 2580
+ekacache_local_queries_total{tool="cc",outcome="inputs_changed"} 110
+ekacache_local_queries_total{tool="cc",outcome="new_key"} 410
+ekacache_local_queries_total{tool="cc",outcome="object_gone"} 20
+ekacache_local_queries_total{tool="go",outcome="hit"} 9800
+ekacache_local_queries_total{tool="go",outcome="inputs_changed"} 0
+ekacache_local_queries_total{tool="go",outcome="new_key"} 0
+ekacache_local_queries_total{tool="go",outcome="object_gone"} 0
+ekacache_local_queries_total{tool="rustc",outcome="hit"} 0
+ekacache_local_queries_total{tool="rustc",outcome="inputs_changed"} 0
+ekacache_local_queries_total{tool="rustc",outcome="new_key"} 0
+ekacache_local_queries_total{tool="rustc",outcome="object_gone"} 0
 "#;
 
     fn render(page: &str, now: i64) -> String {
@@ -809,6 +935,11 @@ ekacache_local_slots_limit 16
              \n\
              Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts\n\
              Slots:    6 of 16 in use, 0 waiting\n\
+             \n\
+             Queries:\n\
+             \x20 C/C++:        3120 queries, 2580 hits (82.7%)\n\
+             \x20               540 misses: 410 new-key, 110 inputs-changed, 20 object-gone\n\
+             \x20 Go:           9800 queries, 9800 hits (100.0%)\n\
              \n\
              Store:\n\
              \x20 Entries:      41877 in 37 packs\n\
