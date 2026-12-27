@@ -2,53 +2,67 @@
 
 ## Unreleased
 
-- `ec stats` shows, per tool (C/C++, Rust, Go), how many compiles asked the cache, how many
-  hit, and why the rest missed (`new-key`, `inputs-changed`, `object-gone`). The raw lookup
-  rate underrates this, since one compile makes several lookups. `ecd` counts these queries
-  for every build on the machine. They appear as twelve `<tool>_<outcome>` fields at the end
-  of the `STATS` line and as `ekacache_local_queries_total{tool,outcome}` in `/metrics`.
-- Crates that use a proc-macro directly (`serde` with `derive`, `tokio` with `macros`, …) now
-  hit across derivations on Linux. The proc-macro's `.so` names the package's `$out/lib` in its
-  run path, which gave those crates a new key in every derivation; `ec` now identifies it
-  without the `$out` entries.
-- rustc keys include `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper adds to rustc's arguments.
-  With `RUSTC_WRAPPER=rustcwrap` in front of that wrapper, a crate built without debug
-  information could be replayed into a `separateDebugInfo` build. rustc entries miss once
-  (`rs-schema=10`).
-- cc mode no longer stores the links rustc makes through `cc`: a random directory name made
-  each one a miss that could never hit again.
-- On a rustc miss, `ec` passes rustc's messages through while rustc runs instead of after it
-  exits. cargo starts a crate's dependents when rustc reports its metadata, so with `ec` every
-  miss used to hold its dependents back until codegen finished.
+## 0.3.0 (2026-12-27)
 
-- `ec stats` shows `ecd`'s lookups and hit rate, slots and store use, from the admin endpoint
-  when `admin_listen` is set, and otherwise from the socket.
-- Trusted and untrusted builds on one machine: the config's `local` section gives the local
-  `ecd` more Unix sockets, each with namespaces it reads and at most one it writes, and local
-  namespaces with their own budgets. A socket with no write namespace answers PUTs `OK` and
-  drops them. Only `main`, the usual store, is uploaded upstream. The NixOS module's `trust`
-  options map an untrusted socket into every build and install a `pre-build-hook` that gives
-  a trusted user's command the trusted socket. See the book's "Trusted and untrusted builds".
-  Without `local`, nothing changes.
-- Documented that write-once results do not stop a build from redirecting a cached compile:
-  a replaced manifest that lists nothing validates and points at a result key the build can
-  fill. The fix is to keep untrusted writers off the socket trusted builds read.
-- The local `ecd` never replaces a stored result: a PUT of an `o/`, `e/`, `d/`, `r/`, `b/` or
-  `go/o/` key that is already stored is dropped (and still answered `OK`), so a build that can
-  reach the socket can no longer overwrite an entry other builds replay. Manifests and Go action
-  entries are replaced as before, and the central store is unchanged. Dropped PUTs are counted
-  in `ekacache_store_puts_dropped_total`.
-- rustc and cc keys no longer depend on the build directory: `--extern` is keyed by crate name
+Upgrading from 0.2.0: rustc entries miss once (`rs-schema=10`), as do cc entries written
+outside `/build`. Stores need no migration.
+
+### New
+
+- `ec stats` shows `ecd`'s lookups, slots and store use, from the admin endpoint when
+  `admin_listen` is set, and otherwise from the socket. Per tool (C/C++, Rust, Go), it shows how
+  many compiles asked the cache, how many hit, and why the rest missed (`new-key`,
+  `inputs-changed`, `object-gone`). The raw lookup rate underrates the hit rate, because one
+  compile makes several lookups. `ecd` counts these queries for every build on the machine.
+  The counts are the twelve `<tool>_<outcome>` fields at the end of the `STATS` line, and
+  `ekacache_local_queries_total{tool,outcome}` in `/metrics`.
+- Trusted and untrusted builds on one machine. The config's `local` section gives the local
+  `ecd` more Unix sockets. Each socket has the namespaces it reads and at most one that it
+  writes. Local namespaces can have their own budgets. A socket with no write namespace
+  answers PUTs `OK` and drops them. Only `main`, the usual store, is uploaded upstream. The
+  NixOS module's `trust` options map an untrusted socket into every build. They also install
+  a `pre-build-hook` that gives a trusted user's command the trusted socket. See the book's
+  "Trusted and untrusted builds". Without `local`, nothing changes.
+- NixOS module: it applies the new `overlay.nix`, so `pkgs.ekacache` and `pkgs.ekacached`
+  exist wherever the module is imported. `package` defaults to `pkgs.ekacached`.
+
+### More hits
+
+- rustc and cc keys no longer depend on the build directory. `--extern` is keyed by crate name
   and content, and a `NIX_BUILD_TOP` other than `/build` is keyed as `/build`. Crates and C
   compiles in different Nix build directories (macOS, unsandboxed builds) now share entries.
-  On macOS a proc-macro dylib is identified without its install name, UUID and signature, so
-  crates that use derive macros hit too. rustc entries from 0.2.0 miss once (`rs-schema=9`), as
-  do cc entries written outside `/build`. A cc `-D`/`-U` define keeps the build directory in the
-  key, because the program may read it at run time. A Rust crate that keeps a build path from
-  `env!` as a run-time value is not detected: outside a Linux sandbox, a hit from another build
-  directory gives it that other directory.
-- NixOS module: applies the new `overlay.nix`, so `pkgs.ekacache` and `pkgs.ekacached` exist
-  wherever the module is imported; `package` defaults to `pkgs.ekacached`.
+  A cc `-D`/`-U` define keeps the build directory in the key, because the program may read it
+  at run time. `ec` does not detect a Rust crate that keeps a build path from `env!` as a
+  run-time value. Outside a Linux sandbox, a hit from another build directory gives that crate
+  the other build's directory.
+- Crates that use a proc-macro directly (`serde` with `derive`, `tokio` with `macros`, …) now
+  hit across derivations.
+  - Linux: the proc-macro's `.so` names the package's `$out/lib` in its run path, which gave
+    those crates a new key in every derivation. `ec` now identifies the `.so` without the
+    `$out` entries.
+  - macOS: the dylib is identified without its install name, UUID and signature.
+- cc mode no longer stores the links rustc makes through `cc`. Each one had a random directory
+  name, so it was a miss that could never hit again.
+
+### Faster builds
+
+- On a rustc miss, `ec` passes rustc's messages through while rustc runs, instead of after it
+  exits. cargo starts a crate's dependents when rustc reports its metadata. With `ec`, every
+  miss used to hold its dependents back until codegen finished.
+
+### Safety
+
+- The local `ecd` never replaces a stored result. A PUT of an `o/`, `e/`, `d/`, `r/`, `b/` or
+  `go/o/` key that is already stored is dropped, and still answered `OK`. A build that can
+  reach the socket can no longer overwrite an entry other builds replay. Manifests and Go
+  action entries are replaced as before, and the central store is unchanged. Dropped PUTs are
+  counted in `ekacache_store_puts_dropped_total`.
+- rustc keys include `NIX_RUSTFLAGS`, which nixpkgs' rustc wrapper adds to rustc's arguments.
+  Before this, a crate built without debug information could be replayed into a
+  `separateDebugInfo` build when `RUSTC_WRAPPER=rustcwrap` ran in front of that wrapper.
+- Documented that write-once results do not stop a build from redirecting a cached compile. A
+  replaced manifest that lists nothing validates, and points at a result key the build can
+  fill. The fix is to keep untrusted writers off the socket that trusted builds read.
 
 ## 0.2.0 (2026-12-10)
 
