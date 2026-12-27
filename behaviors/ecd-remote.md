@@ -708,7 +708,7 @@ Each server has a breaker, closed at start.
 ### STATS
 
 With `upstream` configured, the local STATS line has these fields after the store's, before
-the `\n`:
+the query counts (2026-12-27, ecd-protocol.md §STATS):
 
 ```
  up_gets=%d up_hits=%d up_fails=%d up_queued=%d up_puts=%d up_dropped=%d up_open=%d
@@ -884,6 +884,7 @@ The local role:
 | `ekacache_local_slots` | gauge | | STATS `slots` |
 | `ekacache_local_slots_waiting` | gauge | | STATS `waiting` |
 | `ekacache_local_slots_limit` | gauge | | the slot limit |
+| `ekacache_local_queries_total` | counter | `tool`, `outcome` | (2026-12-27) front-end queries by how they ended (ecd-protocol.md §Query outcomes): `tool` `cc`, `rustc`, `go`; `outcome` `hit`, `new_key`, `inputs_changed`, `object_gone`. All twelve series, zeros included |
 | `ekacache_local_puts_denied_total` | counter | | (2026-12-23) PUTs dropped on a socket with no `write` namespace; only when `local.sockets` is not empty |
 | `ekacache_upstream_gets_total` | counter | | `up_gets` (only with `upstream`, as are the next six) |
 | `ekacache_upstream_hits_total` | counter | | `up_hits` |
