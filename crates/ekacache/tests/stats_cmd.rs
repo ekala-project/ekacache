@@ -19,12 +19,18 @@ use ekacache_testkit::busy::CommandBusyExt as _;
 use common::EC;
 
 const STATS: &str = "gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 \
-                     packs=37 bytes=8811204608 live=8402107392 up_gets=4 up_hits=1";
+                     packs=37 bytes=8811204608 live=8402107392 up_gets=4 up_hits=1 \
+                     cc_hits=2580 cc_new=410 cc_changed=110 cc_gone=20 rustc_hits=0 rustc_new=0 \
+                     rustc_changed=0 rustc_gone=0 go_hits=0 go_new=0 go_changed=0 go_gone=0";
 
 /// What `STATS` above renders as, after the header line.
 const STATS_REPORT: &str = "\n\
     Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts\n\
     Slots:    6 in use, 0 waiting\n\
+    \n\
+    Queries:\n\
+    \x20 C/C++:        3120 queries, 2580 hits (82.7%)\n\
+    \x20               540 misses: 410 new-key, 110 inputs-changed, 20 object-gone\n\
     \n\
     Store:\n\
     \x20 Entries:      41877 in 37 packs\n\
@@ -50,12 +56,18 @@ const PAGE: &str = "# HELP ekacache_build_info 1\n\
     ekacache_local_puts_total 3480\n\
     ekacache_local_slots 6\n\
     ekacache_local_slots_waiting 0\n\
-    ekacache_local_slots_limit 16\n";
+    ekacache_local_slots_limit 16\n\
+    ekacache_local_queries_total{tool=\"rustc\",outcome=\"hit\"} 402\n\
+    ekacache_local_queries_total{tool=\"rustc\",outcome=\"new_key\"} 150\n";
 
 /// What `PAGE` renders as, after the header line.
 const PAGE_REPORT: &str = "\n\
     Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts\n\
     Slots:    6 of 16 in use, 0 waiting\n\
+    \n\
+    Queries:\n\
+    \x20 Rust:         552 queries, 402 hits (72.8%)\n\
+    \x20               150 misses: 150 new-key\n\
     \n\
     Store:\n\
     \x20 Entries:      41877 in 37 packs\n\
@@ -464,6 +476,15 @@ fn against_ecd() {
         .output_busy()
         .unwrap();
     assert_eq!(put.status.code(), Some(0));
+    // a manifest that is not there: one cc query, a new key (ecd-protocol.md §Query outcomes)
+    let get = Command::new(EC)
+        .args(["cache", "get", "m/nope"])
+        .arg(d.sock.with_file_name("got"))
+        .env_clear()
+        .env("EKACACHE_SOCK", &d.sock)
+        .output_busy()
+        .unwrap();
+    assert_eq!(get.status.code(), Some(1), "{}", text(&get.stderr));
 
     // STATS first: it waits for the queued PUT (ecd-protocol.md §STATS), the scrape does not
     let none = d.sock.with_file_name("none.json");
@@ -472,8 +493,10 @@ fn against_ecd() {
     let out = text(&o.stdout);
     for want in [
         format!("ecd at {}\n\n", d.sock.display()),
-        "Lookups:  0 gets, 0 hits, 1 puts\n".into(),
+        "Lookups:  1 gets, 0 hits (0.0%), 1 puts\n".into(),
         "Slots:    0 in use, 0 waiting\n".into(),
+        "\nQueries:\n  C/C++:        1 query, 0 hits (0.0%)\n                1 miss: 1 new-key\n"
+            .into(),
         "  Entries:      1 in 1 pack\n".into(),
     ] {
         assert!(out.contains(&want), "missing {want:?} in\n{out}");
@@ -486,8 +509,10 @@ fn against_ecd() {
     let version = env!("CARGO_PKG_VERSION");
     for want in [
         format!("ecd {version} at {}, up ", d.admin),
-        "Lookups:  0 gets, 0 hits, 1 puts\n".into(),
+        "Lookups:  1 gets, 0 hits (0.0%), 1 puts\n".into(),
         "Slots:    0 of 2 in use, 0 waiting\n".into(),
+        "\nQueries:\n  C/C++:        1 query, 0 hits (0.0%)\n                1 miss: 1 new-key\n"
+            .into(),
         "\nStore:\n  Entries:      1 in 1 pack\n".into(),
         "  Main tier:    ".into(),
         " of 50.0 GiB (0.0%)\n".into(),
