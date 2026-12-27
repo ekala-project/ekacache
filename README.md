@@ -25,7 +25,8 @@ license and copyright are kept, see [LICENSE](LICENSE).
 
 - **ec** (`crates/ekacache`): sits in front of a compiler. It caches C/C++ objects, configure
   probes, links and replayable failures, rustc library crates, and Go build actions
-  (`GOCACHEPROG`). It also provides `cache`, `slot`, `reloc-fixup` and `nix-store` modes.
+  (`GOCACHEPROG`). It also provides `cache`, `slot`, `stats`, `reloc-fixup` and `nix-store`
+  modes. `ec stats` shows the hit rate per tool and why compiles missed.
 - **ecd** (`crates/ekacached`): the per-machine daemon behind the cache socket. It holds an
   append-only pack store and hands out compiler slots, so N sandboxes × `make -jN` don't
   oversubscribe the machine. With a config file (`EKACACHED_CONFIG`) it can also be a
@@ -100,8 +101,10 @@ extra-sandbox-paths = /nix/var/nix/ekacache
 ```
 
 ecd only serves its own user, root, and Nix build users. **Any build that can reach the socket
-can write entries that other builds will replay**, so run it only where you trust everyone who
-can start a build.
+can write entries that other builds will replay**. Stored results are write-once, but a build
+can still replace a manifest. Run it only where you trust everyone who can start a build. If
+you don't, give untrusted builds their own socket; see the book's
+[trusted and untrusted builds](https://ekala-project.github.io/ekacache/setup/trusted-builds.html).
 
 For a cache shared between hosts, see the book's
 [central cache](https://ekala-project.github.io/ekacache/setup/central-cache.html) and
