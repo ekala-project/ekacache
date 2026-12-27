@@ -291,7 +291,7 @@ fn a_put_on_one_host_is_a_hit_on_another() {
         (0, 0),
         "{s}"
     );
-    assert!(s.ends_with("up_dropped=0 up_open=0"), "{s}");
+    assert!(s.contains(" up_dropped=0 up_open=0 cc_hits="), "{s}");
 
     // HAS asks upstream on a local miss and stores nothing
     ca.put(b"o/h", b"h");

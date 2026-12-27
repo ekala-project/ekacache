@@ -15,6 +15,11 @@ use common::{Client, End, InProc, eventually, put_req, show};
 use ekacache_core::frame;
 use ekacached::peer::Auth;
 
+/// The STATS fields of §Query outcomes when no query has been made.
+const NO_QUERIES: &str = " cc_hits=0 cc_new=0 cc_changed=0 cc_gone=0 \
+     rustc_hits=0 rustc_new=0 rustc_changed=0 rustc_gone=0 \
+     go_hits=0 go_new=0 go_changed=0 go_gone=0";
+
 fn path(srv: &InProc, name: &str) -> Vec<u8> {
     [
         srv.root().as_os_str().as_encoded_bytes(),
@@ -109,7 +114,9 @@ fn wire_examples() {
     assert_eq!(c.line(), b"OK\n");
     assert_eq!(
         c.stats(),
-        "gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=29 live=3"
+        format!(
+            "gets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=29 live=3{NO_QUERIES}"
+        )
     );
     assert!(srv.logs.lines().is_empty());
 
@@ -174,7 +181,7 @@ fn hello() {
     let (got, _) = transcript_v0(&srv, b"HELLO 2\nPUT k 1\nxGET k\nSTATS\n");
     assert_eq!(
         show(&got),
-        show(b"OK 2\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=27 live=1\n")
+        show(format!("OK 2\nOK\nOK 1\nxgets=1 hits=1 puts=1 ids=0 slots=0 waiting=0 keys=1 packs=1 bytes=27 live=1{NO_QUERIES}\n").as_bytes())
     );
 }
 
@@ -685,8 +692,65 @@ fn stats_counts() {
     }
     assert_eq!(
         c.stats(),
-        "gets=2 hits=1 puts=1 ids=1 slots=1 waiting=0 keys=1 packs=1 bytes=29 live=3"
+        format!(
+            "gets=2 hits=1 puts=1 ids=1 slots=1 waiting=0 keys=1 packs=1 bytes=29 live=3{NO_QUERIES}"
+        )
     );
+}
+
+/// §Query outcomes (adopted 2026-12-27): each connection settles its query as one outcome,
+/// from the GETs ec sends and what comes after them.
+#[test]
+fn query_outcomes() {
+    let srv = InProc::start(2);
+    let mut c = srv.connect();
+    for (k, v) in [
+        (&b"m/hit"[..], &b"manifest"[..]),
+        (b"o/k2hit", b"object"),
+        (b"m/failed", b"manifest"),
+        (b"r/k2failed", b"1"),
+        (b"m/gone", b"manifest"),
+        (b"m/changed", b"manifest"),
+        (b"m/rs/hit", b"manifest"),
+        (b"o/k2rs", b"blob"),
+        (b"go/a/hit", b"oid"),
+    ] {
+        c.put(k, v);
+    }
+    // the PUTs above settle nothing: no query was open
+    let fields = |s: &str| s[s.find(" cc_hits=").unwrap()..].to_owned();
+    assert_eq!(fields(&c.stats()), NO_QUERIES);
+    let mut c = srv.connect();
+    let gets = |c: &mut Client, keys: &[&[u8]]| {
+        for k in keys {
+            c.get(k);
+        }
+    };
+    // cc: a hit, a cached failure, a new key, an evicted object
+    gets(
+        &mut c,
+        &[b"m/hit", b"r/k2hit", b"o/k2hit", b"d/k2hit", b"e/k2hit"],
+    );
+    gets(
+        &mut c,
+        &[b"m/failed", b"r/k2failed", b"o/k2failed", b"d/k2failed"],
+    );
+    gets(&mut c, &[b"m/new"]);
+    gets(&mut c, &[b"m/gone", b"r/k2gone", b"o/k2gone"]);
+    // changed inputs: the manifest, IDS, then the compile's SLOT settles it
+    gets(&mut c, &[b"m/changed"]);
+    c.send(b"IDS 0\nSLOT b\n");
+    assert_eq!(c.line(), b"OK\n");
+    // rustc and go hits; a go action whose output was evicted
+    gets(&mut c, &[b"m/rs/hit", b"o/k2rs", b"e/k2rs"]);
+    gets(&mut c, &[b"m/rs/new", b"go/a/hit", b"go/o/nope"]);
+    // a manifest hit left open at the hang-up counts as changed inputs
+    gets(&mut c, &[b"m/rs/hit"]);
+    drop(c);
+    let want = " cc_hits=2 cc_new=1 cc_changed=1 cc_gone=1 \
+                rustc_hits=1 rustc_new=1 rustc_changed=1 rustc_gone=0 \
+                go_hits=0 go_new=0 go_changed=0 go_gone=1";
+    assert!(eventually(|| fields(&srv.connect().stats()) == want));
 }
 
 /// A connection is served on its own: one blocked in SLOT does not hold up another.

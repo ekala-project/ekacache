@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::net::NetCtx;
+use crate::queries::{Outcome, Tool};
 use crate::server::Ctx;
 use crate::store::StoreFigures;
 
@@ -342,6 +343,23 @@ fn local_families(o: &mut String, l: &Ctx) {
     ];
     for (name, kind, help, v) in rows {
         single(o, name, kind, help, Val::Int(v));
+    }
+    // 2026-12-27 (ecd-protocol.md §Query outcomes): every tool and outcome, zeros included
+    {
+        let mut f = family(
+            o,
+            "ekacache_local_queries_total",
+            "counter",
+            "front-end queries by how they ended",
+        );
+        for t in Tool::ALL {
+            for oc in Outcome::ALL {
+                f.add(
+                    vec![lab("tool", t.name()), lab("outcome", oc.label())],
+                    Val::Int(l.queries.get(t, oc)),
+                );
+            }
+        }
     }
     // §Local sockets and namespaces: only with sockets besides the command line's
     if l.extra_sockets > 0 {
