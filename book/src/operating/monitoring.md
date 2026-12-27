@@ -11,6 +11,12 @@ ecd 0.2.0 at 127.0.0.1:9643, up 3d 4h
 Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts
 Slots:    6 of 16 in use, 0 waiting
 
+Queries:
+  C/C++:        3120 queries, 2580 hits (82.7%)
+                540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+  Rust:         610 queries, 402 hits (65.9%)
+                208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
+
 Store:
   Entries:      41877 in 37 packs
   Main tier:    8.2 GiB of 50.0 GiB (16.4%)
@@ -27,7 +33,7 @@ The raw `STATS` line is one request on the socket:
 
 ```console
 $ printf 'STATS\n' | nc -U -w1 /nix/var/nix/ekacache/socket
-gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 packs=37 bytes=8811204608 live=8402107392
+gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 packs=37 bytes=8811204608 live=8402107392 cc_hits=2580 cc_new=410 cc_changed=110 cc_gone=20 rustc_hits=402 rustc_new=150 rustc_changed=52 rustc_gone=6 go_hits=0 go_new=0 go_changed=0 go_gone=0
 ```
 
 On Linux, the peer check applies, so run this as `ecd`'s user or as root.
@@ -58,9 +64,23 @@ follow:
 | `up_dropped` | uploads dropped: queue full, server skipped, denied, the value gone or unreadable |
 | `up_open` | servers being skipped right now after repeated failures |
 
-`hits / gets` is a rough hit rate, but every compile makes more than one lookup (manifest,
-then results), so it is not the same as the fraction of compiles that hit. The counters
-reset when `ecd` restarts.
+Last come twelve `<tool>_<outcome>` fields: query outcomes for `cc`, `rustc` and `go`.
+
+`hits / gets` is not the share of compiles that hit: every compile makes more than one
+lookup (the manifest, then several results), and some of those miss even on a hit. The
+query counts are per compile that asked the cache, and they are what the `Queries` section
+of `ec stats` shows:
+
+| Outcome | Meaning |
+|---|---|
+| `hits` | the result was found and replayed (a cached failure counts) |
+| `new` | nothing stored for this request yet (`new-key` in the [per-compile log](#per-compile-log)) |
+| `changed` | the manifest was found, but a file it lists has changed (`inputs-changed`; also `appeared`, `env-changed` and `incbin`) |
+| `gone` | the manifest was found, but its result was evicted (`object-gone`) |
+
+`ecd` counts them, so they cover every build on the machine. Invocations that never ask the
+cache (`uncacheable`, `linked`, `query`) are not included; the per-compile log has those.
+The counters reset when `ecd` restarts.
 
 `waiting` above zero with `slots` at the limit means the machine is busy and compiles are
 queueing, which is what slots are for. If it persists while nothing is compiling, see
@@ -96,6 +116,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | `ekacache_store_*{role}` | per store (`local` or `central`): keys, packs, bytes and budget per `tier`, live bytes, failed checksums, compressed blocks that did not decode back when written (`verify_errors`); writes of a result already stored, dropped (`puts_dropped_total`, local store only); blocks, their stored and raw bytes, and lookups of values whose block was evicted (`dangling`); writes answered but not yet stored, their bytes and the part of them in memory (`queue_puts`, `queue_bytes`, `queue_memory_bytes`), and writes that failed after they were answered (`queue_failed_total`) |
 | `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
+| `ekacache_local_queries_total{tool,outcome}` | queries per `tool` (`cc`, `rustc`, `go`) by `outcome` (`hit`, `new_key`, `inputs_changed`, `object_gone`) |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
 | `ekacache_net_*` | connections, refusals, TLS errors, `denied`, `busy`, upload memory |
 | `ekacache_net_*{identity}` | per identity: requests by `verb`, hits, bytes received and sent, rate-limit refusals and time spent throttled |
@@ -103,6 +124,11 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 Some useful expressions:
 
 ```promql
+# share of compiles that hit, per tool
+sum by (tool) (rate(ekacache_local_queries_total{outcome="hit"}[1h]))
+  / sum by (tool) (rate(ekacache_local_queries_total[1h]))
+# why compiles miss
+sum by (outcome) (increase(ekacache_local_queries_total{outcome!="hit"}[1d]))
 # central hit rate per identity
 rate(ekacache_net_hits_total[5m]) / on(identity) rate(ekacache_net_requests_total{verb="get"}[5m])
 # who is being rate limited

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `ec stats` shows, per tool (C/C++, Rust, Go), how many compiles asked the cache, how many
+  hit, and why the rest missed (`new-key`, `inputs-changed`, `object-gone`). The raw lookup
+  rate underrates this, since one compile makes several lookups. `ecd` counts these queries
+  for every build on the machine. They appear as twelve `<tool>_<outcome>` fields at the end
+  of the `STATS` line and as `ekacache_local_queries_total{tool,outcome}` in `/metrics`.
 - Crates that use a proc-macro directly (`serde` with `derive`, `tokio` with `macros`, …) now
   hit across derivations on Linux. The proc-macro's `.so` names the package's `$out/lib` in its
   run path, which gave those crates a new key in every derivation; `ec` now identifies it

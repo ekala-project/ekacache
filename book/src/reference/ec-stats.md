@@ -1,6 +1,7 @@
 # ec stats
 
-Show what `ecd` is doing: lookups and hit rate, slots in use, and how full the store is.
+Show what `ecd` is doing: lookups, how many compiles hit and why the others missed, slots in
+use, and how full the store is.
 
 ```text
 usage: ec stats [--admin <ip:port>]
@@ -12,6 +13,12 @@ ecd 0.2.0 at 127.0.0.1:9643, up 3d 4h
 
 Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts
 Slots:    6 of 16 in use, 0 waiting
+
+Queries:
+  C/C++:        3120 queries, 2580 hits (82.7%)
+                540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+  Rust:         610 queries, 402 hits (65.9%)
+                208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
 
 Store:
   Entries:      41877 in 37 packs
@@ -45,6 +52,12 @@ and falls back to the socket.
    Lookups:  18234 gets, 15022 hits (82.4%), 3480 puts
    Slots:    6 in use, 0 waiting
 
+   Queries:
+     C/C++:        3120 queries, 2580 hits (82.7%)
+                   540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+     Rust:         610 queries, 402 hits (65.9%)
+                   208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
+
    Store:
      Entries:      41877 in 37 packs
      On disk:      8.2 GiB
@@ -62,8 +75,9 @@ ec: stats: http://127.0.0.1:9643/metrics: Connection refused (os error 111); ask
 | Line | Meaning |
 |---|---|
 | `up` | time since `ecd` started; the counters below count from then. `, draining` follows during a [shutdown with a config](../setup/central-cache.md#shutting-down) |
-| `Lookups` | lookups (`gets`), the ones that found their entry (`hits`) and stores (`puts`). Each compile makes several lookups, so the rate is not the share of compiles that hit; the [per-compile log](../operating/monitoring.md#per-compile-log) has that |
+| `Lookups` | lookups (`gets`), the ones that found their entry (`hits`) and stores (`puts`). Each compile makes several lookups, and some miss even when the compile hits, so this rate is not the share of compiles that hit. `Queries` has that |
 | `Slots` | compile slots in use, of the limit (`EKACACHED_SLOTS`), and requests waiting for one |
+| `Queries` | per tool (C/C++, Rust, Go), the compiles that asked the cache and how many hit. The misses are split by reason, named as in the [per-compile log](../operating/monitoring.md#per-compile-log): `new-key` (never stored; expected for new code or flags), `inputs-changed` (a file the stored compile read has changed, or for Rust an environment variable), `object-gone` (the result was evicted; a store that is too small shows here). Invocations that never ask the cache (`uncacheable`, links that run) are not counted; `Queries:  none` means none yet |
 | `Entries` | entries in the index, and the pack files holding them |
 | `Main tier`, `Cold tier` | bytes of pack files in each [tier](../operating/store.md), against its budget (`EKACACHED_SIZE`, `EKACACHED_COLD_SIZE`) |
 | `Live` | bytes of stored values (and blocks) still in use, out of all pack bytes. The rest is record framing and entries since replaced, freed when their pack is evicted |
@@ -71,8 +85,8 @@ ec: stats: http://127.0.0.1:9643/metrics: Connection refused (os error 111); ask
 | `Duplicates` | stores of a result that was already stored, dropped ([write-once results](../setup/security.md#results-are-write-once)) |
 | `Errors` | checksum errors (a disk going bad), dangling lookups (a value whose block was evicted), verify errors (a compressed block that did not decode back) and failed writes (usually a full disk). See [Monitoring](../operating/monitoring.md#the-daemon-log) |
 
-A central server shows a `Central store:` section, with no lookups, slots, write queue or
-duplicates.
+A central server shows a `Central store:` section, with no lookups, slots, queries, write
+queue or duplicates.
 
 ## Exit status
 
