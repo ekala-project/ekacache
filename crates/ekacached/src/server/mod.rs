@@ -24,6 +24,9 @@
 //! [`Access`]. GET and HAS search its `read` namespaces in order, and a PUT goes to its `write`
 //! namespace, or is read, dropped and answered `OK` when it has none. The socket on the command
 //! line reads and writes `main`, the store it always had.
+//!
+//! Adopted 2026-12-27 (§Query outcomes): each connection follows its open query
+//! ([`crate::queries`]) and STATS ends with the outcome counts.
 
 pub mod bufio;
 
@@ -45,6 +48,7 @@ use crate::goerr::GoErr;
 use crate::identity::Identities;
 use crate::log::Logger;
 use crate::peer::Auth;
+use crate::queries::{Queries, Tracker};
 use crate::slots::{Acquire, Slots};
 use crate::store::{Body, QueuedPut, Store, ValueReader, is_crc_error, validate_put};
 use crate::upstream::Upstream;
@@ -117,6 +121,8 @@ pub struct Ctx {
     puts: AtomicI64,
     /// PUTs dropped on a socket with no `write` namespace
     puts_denied: AtomicI64,
+    /// §Query outcomes, over every local socket
+    pub queries: Queries,
 }
 
 impl Ctx {
@@ -134,6 +140,7 @@ impl Ctx {
             hits: AtomicI64::new(0),
             puts: AtomicI64::new(0),
             puts_denied: AtomicI64::new(0),
+            queries: Queries::default(),
         }
     }
 
@@ -174,8 +181,10 @@ impl Ctx {
             .as_ref()
             .map(|u| u.stats_suffix())
             .unwrap_or_default();
+        // §Query outcomes (2026-12-27): twelve fields at the end
+        let queries = self.queries.stats_suffix();
         format!(
-            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}{up}\n"
+            "gets={gets} hits={hits} puts={puts} ids={ids} slots={out} waiting={waiting} {store}{up}{queries}\n"
         )
         .into_bytes()
     }
@@ -267,8 +276,10 @@ pub async fn serve_conn_with(mut stream: UnixStream, ctx: Arc<Ctx>, access: Arc<
         ahead: Ahead::None,
         ver: 0,
         access,
+        query: Tracker::default(),
     };
     let Hangup = conn.run().await;
+    conn.query.settle(&ctx.queries);
     for (build, n) in std::mem::take(&mut conn.held) {
         for _ in 0..n {
             ctx.slots.release(&build);
@@ -303,6 +314,8 @@ struct Conn<'a> {
     ver: u32,
     /// what this socket's connections may read and write
     access: Arc<Access>,
+    /// §Query outcomes: the query this connection has open
+    query: Tracker,
 }
 
 /// A GET hit as [`Conn::lookup`] found it.
@@ -369,6 +382,10 @@ impl Conn<'_> {
             | (Request::Has(_), Ahead::Has(_))
             | (_, Ahead::None) => {}
             _ => self.ahead = Ahead::None,
+        }
+        // §Query outcomes: IDS (the manifest's validation) and GET keep a query open
+        if !matches!(req, Request::Get(_) | Request::Ids(_)) {
+            self.query.settle(&ctx.queries);
         }
         match req {
             Request::Hello(n) => {
@@ -489,6 +506,7 @@ impl Conn<'_> {
                 break;
             }
         }
+        self.query.get(&ctx.queries, key, found.is_some());
         self.reply_get(found).await
     }
 

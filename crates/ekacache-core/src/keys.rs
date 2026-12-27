@@ -106,6 +106,48 @@ pub mod slot {
     pub fn go_output(hex: &[u8]) -> Vec<u8> {
         prefixed(b"go/o/", hex)
     }
+
+    /// What a key names, as far as ecd's query counts care (`ecd-protocol.md` §Query
+    /// outcomes).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// `m/<hex>`: a cc manifest
+        CcManifest,
+        /// `m/rs/<hex>`: a rustc manifest
+        RustcManifest,
+        /// `r/<k2>`
+        ExitStatus,
+        /// `o/<k2>`
+        Object,
+        /// `go/a/<hex>`
+        GoAction,
+        /// `go/o/<hex>`
+        GoOutput,
+        /// anything else
+        Other,
+    }
+
+    /// The [`Kind`] of a server-side key, from its prefix alone.
+    #[must_use]
+    pub fn kind(key: &[u8]) -> Kind {
+        if let Some(rest) = key.strip_prefix(b"m/") {
+            if rest.starts_with(b"rs/") {
+                Kind::RustcManifest
+            } else {
+                Kind::CcManifest
+            }
+        } else if key.starts_with(b"r/") {
+            Kind::ExitStatus
+        } else if key.starts_with(b"o/") {
+            Kind::Object
+        } else if key.starts_with(b"go/a/") {
+            Kind::GoAction
+        } else if key.starts_with(b"go/o/") {
+            Kind::GoOutput
+        } else {
+            Kind::Other
+        }
+    }
 }
 
 /// Names `KeyEnvironment` always keeps.
@@ -183,6 +225,31 @@ mod tests {
             b"r/af1349b9f5f9a1a6a0404dea36dcc949"
         );
         assert_eq!(slot::go_action(b"ab"), b"go/a/ab");
+    }
+
+    #[test]
+    fn kinds_round_trip_the_writers() {
+        use slot::{Kind, kind};
+        let d = Hasher::new().finish();
+        let k2 = ResultKey::new(&d);
+        let cc = slot::manifest(&RequestKey::new(Tool::Cc, &d));
+        let rs = slot::manifest(&RequestKey::new(Tool::Rustc, &d));
+        assert_eq!(kind(&cc), Kind::CcManifest);
+        assert_eq!(kind(&rs), Kind::RustcManifest);
+        assert_eq!(kind(&slot::exit_status(&k2)), Kind::ExitStatus);
+        assert_eq!(kind(&slot::object(&k2)), Kind::Object);
+        assert_eq!(kind(&slot::go_action(b"ab")), Kind::GoAction);
+        assert_eq!(kind(&slot::go_output(b"ab")), Kind::GoOutput);
+        for other in [
+            slot::stderr(&k2),
+            slot::depfile(&k2),
+            slot::blob(b"ab"),
+            b"go/x".to_vec(),
+            b"m".to_vec(),
+            b"".to_vec(),
+        ] {
+            assert_eq!(kind(&other), Kind::Other, "{other:?}");
+        }
     }
 
     #[test]

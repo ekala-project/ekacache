@@ -24,6 +24,7 @@ pub mod log;
 pub mod metrics;
 pub mod net;
 pub mod peer;
+pub mod queries;
 pub mod server;
 pub mod slots;
 pub mod store;

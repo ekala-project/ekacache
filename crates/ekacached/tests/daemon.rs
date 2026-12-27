@@ -374,6 +374,9 @@ fn admin_endpoint_and_drain_with_a_config() {
         "ekacache_store_namespace_keys{role=\"local\",namespace=\"o\"} 1\n",
         "ekacache_local_puts_total 1\n",
         "ekacache_local_slots_limit 3\n",
+        "# TYPE ekacache_local_queries_total counter\n",
+        "ekacache_local_queries_total{tool=\"cc\",outcome=\"hit\"} 0\n",
+        "ekacache_local_queries_total{tool=\"rustc\",outcome=\"object_gone\"} 0\n",
     ] {
         assert!(m.contains(want), "missing {want:?} in\n{m}");
     }
