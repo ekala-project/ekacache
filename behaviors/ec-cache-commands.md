@@ -293,7 +293,9 @@ then sends `STATS\n` and reads one line.
 | ecd closes the connection before sending a whole line, as the peer check does on Linux | `ec: stats: <socket> hung up; on Linux, run as root or as ecd's user` | 1 |
 | the line, split on single spaces, lacks one of the ten base fields as `<name>=<integer>` | `ec: stats: <socket>: bad reply` | 1 |
 
-Other fields, such as the `up_*` ones, are ignored.
+(Adopted 2026-12-27.) The query fields (`<tool>_<outcome>`, [ecd-protocol.md
+§STATS](ecd-protocol.md#stats)) are taken when present as `<name>=<integer>`; one that is
+missing or not an integer counts as 0. Other fields, such as the `up_*` ones, are ignored.
 
 ### Output
 
@@ -320,6 +322,12 @@ ecd at <socket>
 Lookups:  <gets> gets, <hits> hits (<rate>%), <puts> puts
 Slots:    <slots> in use, <waiting> waiting
 
+Queries:
+  C/C++:        <queries> quer(y|ies), <hits> hit(s) (<pct>%)
+                <misses> miss(es): <n> new-key, <n> inputs-changed, <n> object-gone
+  Rust:         …
+  Go:           …
+
 Store:
   Entries:      <keys> in <packs> pack(s)
   On disk:      <bytes>
@@ -333,6 +341,9 @@ ecd <version> at <ip:port>, up <uptime>
 
 Lookups:  <gets> gets, <hits> hits (<rate>%), <puts> puts
 Slots:    <slots> of <limit> in use, <waiting> waiting
+
+Queries:
+  …as from STATS
 
 Store:
   Entries:      <keys> in <packs> pack(s)
@@ -350,7 +361,8 @@ Store:
   or `<s>s`. A negative difference is `0s`. The header ends with `, draining` when
   `ekacache_draining` is 1.
 - `Lookups` and `Slots` come from the `ekacache_local_*` samples. They are printed, after a
-  blank line, only when the page has `ekacache_local_gets_total`.
+  blank line, only when the page has `ekacache_local_gets_total`, and so is the `Queries`
+  section, from the `ekacache_local_queries_total` samples.
 - There is one store section for each role among the `role` labels of `ekacache_store_keys`:
   `local` first, titled `Store:`, then `central`, titled `Central store:`. A blank line comes
   before each section.
@@ -368,6 +380,21 @@ Store:
     (`ekacache_store_verify_errors_total`) and `<n> failed write(s)`
     (`ekacache_store_queue_failed_total`).
 - A sample the page does not have counts as 0.
+
+The `Queries` section (adopted 2026-12-27) comes after a blank line, from the STATS query
+fields or the `ekacache_local_queries_total` samples ([ecd-protocol.md §Query
+outcomes](ecd-protocol.md#query-outcomes-adopted-2026-12-27)). A negative count counts as 0.
+
+- A tool's queries are the sum of its four counts. The tools are `cc` (`C/C++`), `rustc`
+  (`Rust`) and `go` (`Go`), in that order. Only tools with at least one query get a line.
+  If no tool has one, the section is the single top line `Queries:  none`.
+- Otherwise the section starts with `Queries:`, then each tool's line, whose value is
+  `<queries> <noun>, <hits> hit(s) (<pct>%)`. `<noun>` is `query` when there is one and
+  `queries` otherwise. `<pct>` is `100 × hits / queries`.
+- When `<misses>` (queries minus hits) is above 0, a second line follows: 16 spaces, then
+  `<misses> miss` (`misses` unless it is 1), `: `, and the non-zero ones, in this order and
+  joined by `, `, of `<n> new-key`, `<n> inputs-changed` and `<n> object-gone`. These are
+  the miss reasons as the per-compile log spells them.
 
 ---
 

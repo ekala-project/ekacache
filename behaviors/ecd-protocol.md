@@ -366,6 +366,53 @@ was received has been stored or has failed (ecd-store.md §Put queue). So `keys`
 `bytes` and `live` include every PUT answered before the STATS, as they did when a PUT was
 stored before its `OK`.
 
+(Adopted 2026-12-27.) The line ends with the twelve counts of §Query outcomes, after the
+store's fields and after the `up_*` fields when there is an upstream
+([ecd-remote.md §Upstream §STATS](ecd-remote.md#stats-1)), before the `\n`:
+
+```
+ cc_hits=%d cc_new=%d cc_changed=%d cc_gone=%d rustc_hits=%d rustc_new=%d rustc_changed=%d rustc_gone=%d go_hits=%d go_new=%d go_changed=%d go_gone=%d
+```
+
+`<tool>_<outcome>` is the number of `<tool>`'s queries that ended in `<outcome>`: `hits`
+(hit), `new` (new key), `changed` (inputs changed), `gone` (object gone). Before it reads
+them, STATS settles its own connection's open query, if any.
+
+### Query outcomes (adopted 2026-12-27)
+
+The `gets` and `hits` counters count every GET, and one compile makes several: a cc hit
+fetches `r/`, `o/`, `d/` and `e/`, and `r/` and often `d/` miss. ecd also counts **queries**:
+one per lookup a front end makes, with how it ended. The counts are shared by every local
+socket (ecd-remote.md §Local sockets and namespaces), start at 0 and are never reset. The
+central role does not count queries.
+
+A GET opens a query when its key is ([ec-keys.md §Key types and prefixes](ec-keys.md#key-types-and-prefixes)):
+
+| Key | Tool |
+|---|---|
+| `m/rs/…` | `rustc` |
+| any other `m/…` | `cc` |
+| `go/a/…` | `go` |
+
+Each connection has at most one open query. Requests settle it:
+
+| Request on the connection | Effect |
+|---|---|
+| a GET that opens a query | settles the open query as below (no request), then: a miss counts as **new key**; a hit leaves the new query open |
+| `GET r/…`, found, while a `cc` query is open | marks it as having a cached failure |
+| `GET o/…` while a `cc` or `rustc` query is open, or `GET go/o/…` while a `go` query is open | counts it as **hit** if the GET found the key or the query is marked, else **object gone**; nothing is open after |
+| any other GET, and IDS | no effect |
+| HELLO, HAS, PUT, SLOT, DONE or STATS, and the end of the connection | settles the open query: **hit** if marked, else **inputs changed** |
+
+A GET is a hit here when it is counted in `hits`. The outcomes follow what ec does on each
+path (ec-cc-mode.md §Lookup, ec-rustc-mode.md §Lookup, ec-gocacheprog.md §get): a manifest
+miss is `new-key`; a manifest that does not validate is followed by the compile, not by a
+result GET (`inputs-changed`, `appeared`, `env-changed`, `incbin`); and a missing result is
+`object-gone`. ecd judges only from the replies, so a few queries are counted differently
+from ec's log: a cc link with an `r/` entry and no `o/`, or a compile that wants a depfile
+when the entry has none, counts as a hit, though ec recompiles it as `object-gone`. A
+verbatim `ec cache get` of a key with one of these prefixes counts as a query too.
+
 ## Every hang-up
 
 | # | Trigger | Bytes already sent for this request | Logged |

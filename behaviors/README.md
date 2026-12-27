@@ -153,6 +153,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | cc mode does not cache a compile or link whose arguments name a path component `rustc` plus six ASCII letters or digits: rustc's per-link directory, whose random name made every such link a miss (Q-CC-17) | ec-cc-mode.md §Additional uncacheable cases rule D, Q-CC-17 | cc keys unchanged; rustc's links run uncached (`linked`) instead of storing entries that never hit |
 | On a rustc miss, stderr is forwarded as rustc writes it rather than after it exits, so cargo sees the `.rmeta` artifact line early and pipelining works; the captured copy stored in `e/` is unchanged (Q-RS-14) | ec-rustc-mode.md §Compile and store, Q-RS-14; ec-dispatch.md §Run | keys, stored values and the bytes on stderr unchanged; only their timing |
 
+## Adopted changes (signed off 2026-12-27)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| ecd counts front-end queries per tool (`cc`, `rustc`, `go`) and outcome (hit, new key, inputs changed, object gone). Each connection follows the query a `GET m/…` or `GET go/a/…` opens through the result GET (`o/`, `r/`, `go/o/`) or the request that ends it. STATS ends with twelve `<tool>_<outcome>` fields, `/metrics` gains `ekacache_local_queries_total{tool,outcome}`, and `ec stats` prints a `Queries` section with each tool's hit rate and misses by reason | ecd-protocol.md §STATS, §Query outcomes; ecd-remote.md §Upstream §STATS, §Metrics; ec-cache-commands.md §Reading STATS, §Output | keys, values and every other reply unchanged. A STATS reader that matches the whole line, or expects `up_*` last, must allow the new fields. ec ignores unknown STATS fields, and a missing query field counts as 0 |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps
