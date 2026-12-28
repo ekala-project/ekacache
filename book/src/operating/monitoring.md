@@ -14,8 +14,10 @@ Slots:    6 of 16 in use, 0 waiting
 Queries:
   C/C++:        3120 queries, 2580 hits (82.7%)
                 540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+                saved 12h 34m CPU, 9h 2m wall over 2400 timed hits
   Rust:         610 queries, 402 hits (65.9%)
                 208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
+                saved 1d 1h CPU, 4h 10m wall over 402 timed hits
 
 Store:
   Entries:      41877 in 37 packs
@@ -33,7 +35,7 @@ The raw `STATS` line is one request on the socket:
 
 ```console
 $ printf 'STATS\n' | nc -U -w1 /nix/var/nix/ekacache/socket
-gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 packs=37 bytes=8811204608 live=8402107392 cc_hits=2580 cc_new=410 cc_changed=110 cc_gone=20 rustc_hits=402 rustc_new=150 rustc_changed=52 rustc_gone=6 go_hits=0 go_new=0 go_changed=0 go_gone=0
+gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 packs=37 bytes=8811204608 live=8402107392 cc_hits=2580 cc_new=410 cc_changed=110 cc_gone=20 rustc_hits=402 rustc_new=150 rustc_changed=52 rustc_gone=6 go_hits=0 go_new=0 go_changed=0 go_gone=0 cc_timed=2400 cc_saved_cpu_us=45296250000 cc_saved_wall_us=32520000000 rustc_timed=402 rustc_saved_cpu_us=90061500000 rustc_saved_wall_us=15000000000
 ```
 
 On Linux, the peer check applies, so run this as `ecd`'s user or as root.
@@ -82,6 +84,23 @@ of `ec stats` shows:
 cache (`uncacheable`, `linked`, `query`) are not included; the per-compile log has those.
 The counters reset when `ecd` restarts.
 
+Then six fields of time saved, for `cc` and `rustc`:
+
+| Field | Meaning |
+|---|---|
+| `<tool>_timed` | hits whose entry records what its compile cost |
+| `<tool>_saved_cpu_us` | the compiler CPU time of those compiles, in microseconds |
+| `<tool>_saved_wall_us` | their wall-clock time, in microseconds |
+
+Every compile that `ec` stores also stores its cost: the compiler's CPU time (its
+subprocesses, such as `cc1` and `as`, included) and its wall-clock time, measured where it
+ran. On a hit, `ecd` adds that cost to the tool's total. The total is machine time not spent,
+not build time saved: hits that run in parallel each count in full, and the time the hit
+itself took is not taken off. Entries stored by an earlier version have no cost, so they count in
+`<tool>_hits` but not in `<tool>_timed`; compare the two to see how much the total covers.
+Costs travel with the entries, so a hit from a [central cache](../setup/central-cache.md)
+counts what the compile cost on the host that stored it.
+
 `waiting` above zero with `slots` at the limit means the machine is busy and compiles are
 queueing, which is what slots are for. If it persists while nothing is compiling, see
 [Troubleshooting](troubleshooting.md#builds-hang).
@@ -117,6 +136,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | `ekacache_store_namespace_keys`, `ekacache_store_namespace_live_bytes` | per namespace on a central store, per entry kind (`o`, `r`, `m`, …) on a local one |
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit |
 | `ekacache_local_queries_total{tool,outcome}` | queries per `tool` (`cc`, `rustc`, `go`) by `outcome` (`hit`, `new_key`, `inputs_changed`, `object_gone`) |
+| `ekacache_local_timed_hits_total{tool}`, `ekacache_local_saved_cpu_seconds_total{tool}`, `ekacache_local_saved_wall_seconds_total{tool}` | per `tool` (`cc`, `rustc`): hits with a known cost, and the compiler CPU and wall-clock time they saved |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
 | `ekacache_net_*` | connections, refusals, TLS errors, `denied`, `busy`, upload memory |
 | `ekacache_net_*{identity}` | per identity: requests by `verb`, hits, bytes received and sent, rate-limit refusals and time spent throttled |
@@ -129,6 +149,8 @@ sum by (tool) (rate(ekacache_local_queries_total{outcome="hit"}[1h]))
   / sum by (tool) (rate(ekacache_local_queries_total[1h]))
 # why compiles miss
 sum by (outcome) (increase(ekacache_local_queries_total{outcome!="hit"}[1d]))
+# compiler CPU hours saved per day, per tool
+sum by (tool) (increase(ekacache_local_saved_cpu_seconds_total[1d])) / 3600
 # central hit rate per identity
 rate(ekacache_net_hits_total[5m]) / on(identity) rate(ekacache_net_requests_total{verb="get"}[5m])
 # who is being rate limited
