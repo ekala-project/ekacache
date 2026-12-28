@@ -21,7 +21,9 @@ use common::EC;
 const STATS: &str = "gets=18234 hits=15022 puts=3480 ids=9120 slots=6 waiting=0 keys=41877 \
                      packs=37 bytes=8811204608 live=8402107392 up_gets=4 up_hits=1 \
                      cc_hits=2580 cc_new=410 cc_changed=110 cc_gone=20 rustc_hits=0 rustc_new=0 \
-                     rustc_changed=0 rustc_gone=0 go_hits=0 go_new=0 go_changed=0 go_gone=0";
+                     rustc_changed=0 rustc_gone=0 go_hits=0 go_new=0 go_changed=0 go_gone=0 \
+                     cc_timed=2000 cc_saved_cpu_us=3723000000 cc_saved_wall_us=61000000 \
+                     rustc_timed=0 rustc_saved_cpu_us=0 rustc_saved_wall_us=0";
 
 /// What `STATS` above renders as, after the header line.
 const STATS_REPORT: &str = "\n\
@@ -31,6 +33,7 @@ const STATS_REPORT: &str = "\n\
     Queries:\n\
     \x20 C/C++:        3120 queries, 2580 hits (82.7%)\n\
     \x20               540 misses: 410 new-key, 110 inputs-changed, 20 object-gone\n\
+    \x20               saved 1h 2m CPU, 1m 1s wall over 2000 timed hits\n\
     \n\
     Store:\n\
     \x20 Entries:      41877 in 37 packs\n\
@@ -58,7 +61,10 @@ const PAGE: &str = "# HELP ekacache_build_info 1\n\
     ekacache_local_slots_waiting 0\n\
     ekacache_local_slots_limit 16\n\
     ekacache_local_queries_total{tool=\"rustc\",outcome=\"hit\"} 402\n\
-    ekacache_local_queries_total{tool=\"rustc\",outcome=\"new_key\"} 150\n";
+    ekacache_local_queries_total{tool=\"rustc\",outcome=\"new_key\"} 150\n\
+    ekacache_local_timed_hits_total{tool=\"rustc\"} 400\n\
+    ekacache_local_saved_cpu_seconds_total{tool=\"rustc\"} 90061.500000\n\
+    ekacache_local_saved_wall_seconds_total{tool=\"rustc\"} 7200.000000\n";
 
 /// What `PAGE` renders as, after the header line.
 const PAGE_REPORT: &str = "\n\
@@ -68,6 +74,7 @@ const PAGE_REPORT: &str = "\n\
     Queries:\n\
     \x20 Rust:         552 queries, 402 hits (72.8%)\n\
     \x20               150 misses: 150 new-key\n\
+    \x20               saved 1d 1h CPU, 2h 0m wall over 400 timed hits\n\
     \n\
     Store:\n\
     \x20 Entries:      41877 in 37 packs\n\
