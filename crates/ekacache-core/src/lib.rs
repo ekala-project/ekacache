@@ -11,6 +11,7 @@
 
 pub mod build_top;
 pub mod bytes;
+pub mod cost;
 pub mod env;
 #[cfg(feature = "frame")]
 pub mod frame;
