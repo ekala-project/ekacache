@@ -105,6 +105,7 @@ Server-side keys (the only place the prefixes are written, `keys.h:53-62`, and `
 | `e/<k2>` | rustc | captured stderr, unmasked |
 | `d/<k2>` | cc, success, only when the build asked for a depfile | `MaskOut(MaskForReplay(depfile text))` |
 | `r/<k2>` | cc, deterministic compile failure only | decimal exit status, e.g. `1` |
+| `t/<k2>` | cc, rustc (every store, adopted 2026-12-28) | the compile's cost: `<cpu_us> <wall_us>\n` (§Compile cost) |
 | `b/<hex>` | `ec cache put-dir` | one file: `Stored(bytes)`; `<hex>` = `HashOf(Stored(bytes))` |
 | `go/a/<hex>` | gocacheprog | raw OutputID bytes; `<hex>` = lowercase hex of the base64-decoded Go ActionID |
 | `go/o/<hex>` | gocacheprog | the object body; `<hex>` = lowercase hex of the OutputID |
@@ -365,6 +366,28 @@ text `e670e1a0104f0d5abffd4c4fe35ada39`, the rustc text `rs/e670e1a0104f0d5abffd
 and the manifest key `m/rs/e670e1a0104f0d5abffd4c4fe35ada39`.
 
 ---
+
+## Compile cost (adopted 2026-12-28)
+
+Every cc and rustc store also writes `t/<k2>`: what running the compiler cost, so ecd can add
+up the time its hits saved (`ecd-protocol.md` §Time saved). The value is ASCII:
+
+```
+<cpu_us> <wall_us>\n
+```
+
+- `<cpu_us>` is the compiler's CPU time, user plus system, with the descendants it waited
+  for; `<wall_us>` is its wall-clock time (`ec-dispatch.md` §Run step 6). Both are in
+  microseconds, written in decimal with no sign or leading zeros, and stop at
+  18446744073709551615.
+- One space between the two, one `\n` after the second, nothing else. A reader treats any
+  other value, or one over 42 bytes, as no cost.
+- The cost is of the run that stored the entry, measured on that machine and under its load.
+  A later store of the same k2 replaces it.
+- `t/` is not in k1 or k2 and nothing in a lookup depends on it. An entry without one (stored
+  before 2026-12-28, or whose `t/` was evicted) is a hit as before, with no time saved.
+
+Example: a compile that used 1.5 s of CPU in 2 s writes `1500000 2000000\n`.
 
 ## Manifest
 

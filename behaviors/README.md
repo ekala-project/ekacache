@@ -159,6 +159,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 |---|---|---|
 | ecd counts front-end queries per tool (`cc`, `rustc`, `go`) and outcome (hit, new key, inputs changed, object gone). Each connection follows the query a `GET m/…` or `GET go/a/…` opens through the result GET (`o/`, `r/`, `go/o/`) or the request that ends it. STATS ends with twelve `<tool>_<outcome>` fields, `/metrics` gains `ekacache_local_queries_total{tool,outcome}`, and `ec stats` prints a `Queries` section with each tool's hit rate and misses by reason | ecd-protocol.md §STATS, §Query outcomes; ecd-remote.md §Upstream §STATS, §Metrics; ec-cache-commands.md §Reading STATS, §Output | keys, values and every other reply unchanged. A STATS reader that matches the whole line, or expects `up_*` last, must allow the new fields. ec ignores unknown STATS fields, and a missing query field counts as 0 |
 
+## Adopted changes (signed off 2026-12-28)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| Compile cost and time saved: ec waits for the compiler with `wait4` and every cc and rustc store also PUTs `t/<k2>` = `<cpu_us> <wall_us>\n`, the run's CPU time (descendants included) and wall time. Lookups ask for `t/` before the result (cc `r/ t/ o/ d/ e/`, rustc `t/ o/ e/`). ecd gives an open query the cost its found `t/` GET holds and adds it to the tool's time saved when the query settles as a hit: STATS ends with six `cc_*`/`rustc_*` fields (`timed`, `saved_cpu_us`, `saved_wall_us`), `/metrics` gains `ekacache_local_timed_hits_total`, `ekacache_local_saved_cpu_seconds_total` and `ekacache_local_saved_wall_seconds_total{tool}`, and `ec stats` prints a `saved` line per tool | ec-keys.md §Key types and prefixes, §Compile cost; ec-dispatch.md §Run; ec-cc-mode.md §Lookup, §Artifact slots under k2, §Failure, §Success; ec-rustc-mode.md §Lookup, §Compile and store; ecd-protocol.md §STATS, §Time saved; ecd-remote.md §Upstream §STATS, §Metrics; ec-cache-commands.md §Reading STATS, §Output | keys and the other stored values unchanged; one more small entry per store and one more GET per hit. Entries stored before have no `t/` and count as hits with no time. A STATS reader that matches the whole line must allow the new fields |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps

@@ -295,7 +295,9 @@ then sends `STATS\n` and reads one line.
 
 (Adopted 2026-12-27.) The query fields (`<tool>_<outcome>`, [ecd-protocol.md
 §STATS](ecd-protocol.md#stats)) are taken when present as `<name>=<integer>`; one that is
-missing or not an integer counts as 0. Other fields, such as the `up_*` ones, are ignored.
+missing or not an integer counts as 0. So are the time-saved fields (adopted 2026-12-28,
+`cc_*` and `rustc_*` of `timed`, `saved_cpu_us` and `saved_wall_us`). Other fields, such as
+the `up_*` ones, are ignored.
 
 ### Output
 
@@ -325,6 +327,7 @@ Slots:    <slots> in use, <waiting> waiting
 Queries:
   C/C++:        <queries> quer(y|ies), <hits> hit(s) (<pct>%)
                 <misses> miss(es): <n> new-key, <n> inputs-changed, <n> object-gone
+                saved <cpu> CPU, <wall> wall over <timed> timed hit(s)
   Rust:         …
   Go:           …
 
@@ -395,6 +398,15 @@ outcomes](ecd-protocol.md#query-outcomes-adopted-2026-12-27)). A negative count 
   `<misses> miss` (`misses` unless it is 1), `: `, and the non-zero ones, in this order and
   joined by `, `, of `<n> new-key`, `<n> inputs-changed` and `<n> object-gone`. These are
   the miss reasons as the per-compile log spells them.
+- (Adopted 2026-12-28.) For `cc` and `rustc`, when `<timed>` is above 0, a last line
+  follows: 16 spaces, then `saved <cpu> CPU, <wall> wall over <timed> timed hit(s)`
+  ([ecd-protocol.md §Time saved](ecd-protocol.md#time-saved-adopted-2026-12-28)). From
+  STATS, `<timed>` is `<tool>_timed`, and `<cpu>` and `<wall>` are `<tool>_saved_cpu_us`
+  and `<tool>_saved_wall_us` in whole seconds (rounded down). From `/metrics` they are
+  `ekacache_local_timed_hits_total`, and the whole seconds of
+  `ekacache_local_saved_cpu_seconds_total` and `ekacache_local_saved_wall_seconds_total`,
+  each with the label `tool`. A duration is written as the uptime is: `<d>d <h>h`,
+  `<h>h <m>m`, `<m>m <s>s` or `<s>s`.
 
 ---
 

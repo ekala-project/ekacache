@@ -326,6 +326,12 @@ argument follow them (`:676-683`). Vector: `-O2 -c foo.c -o out/foo.o -MD -MF ou
    `appeared:<path>` (`ec-keys.md`).
 2. One pipelined `GetMany` of exactly these four keys, in this order:
    `r/<k2>`, `o/<k2>`, `d/<k2>`, `e/<k2>`.
+
+   **Adopted change (2026-12-28):** the Rust port MUST ask for five keys, with `t/<k2>`
+   between `r/` and `o/`: `r/<k2>`, `t/<k2>`, `o/<k2>`, `d/<k2>`, `e/<k2>`. ec ignores the
+   `t/` reply. It is asked for so that ecd sees the compile's cost before the `GET o/` that
+   settles the query (`ecd-protocol.md` §Time saved), and so that read-ahead brings it from an
+   upstream together with the rest (`ecd-remote.md` §Read-ahead).
 3. `status = 0`. If **not** links and `r/` is present:
    `status = (int) ParseUint(r_value).value_or(1)` (`:222`). `ParseUint` trims spaces and tabs
    only, accepts decimal digits only, and fails on anything else: empty, a sign, a newline,
@@ -349,6 +355,7 @@ framed with zstd before it) is in `ec-cache-client.md` §Value encoding.
 | `e/<k2>` | every store | `MaskOut(captured compiler stderr)`, possibly empty |
 | `d/<k2>` | success and `wants_depfile` | `MaskOut(MaskForReplay(dep_text))`: the build system's depfile as the compiler wrote it, after the GCC/clang adjustments in §Running the compiler |
 | `r/<k2>` | deterministic failure | `std::to_string(status)`: ASCII decimal, no sign, no newline, for example `1` |
+| `t/<k2>` | every store (adopted 2026-12-28) | the compile's cost, `<cpu_us> <wall_us>\n` (`ec-keys.md` §Compile cost) |
 
 A success never writes `r/`, and a failure never writes `o/` or `d/`.
 
@@ -466,6 +473,7 @@ For non-links, `build_time` is true if any input that is not a store path
    1. `m/<k1>` = manifest text
    2. `r/<k2>` = `to_string(status)`
    3. `e/<k2>` = `MaskOut(stderr)`
+   4. (adopted 2026-12-28) `t/<k2>` = the cost of the compiler run (`ec-keys.md` §Compile cost)
 
    Outcome `compiled-error` (`kMissStoredFail`).
 4. Return `run.status`.
@@ -482,6 +490,7 @@ For non-links, `build_time` is true if any input that is not a store path
    2. `o/<k2>` = `MaskOut(object)`
    3. `e/<k2>` = `MaskOut(stderr)`
    4. if `wants_depfile`: `d/<k2>` = `MaskOut(MaskForReplay(dep_text))`
+   5. (adopted 2026-12-28) `t/<k2>` = the cost of the compiler run (`ec-keys.md` §Compile cost)
 
    Outcome `compiled` (`kMissStored`). Return 0.
 

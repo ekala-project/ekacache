@@ -708,7 +708,7 @@ Each server has a breaker, closed at start.
 ### STATS
 
 With `upstream` configured, the local STATS line has these fields after the store's, before
-the query counts (2026-12-27, ecd-protocol.md §STATS):
+the query counts and the time saved (2026-12-27 and 2026-12-28, ecd-protocol.md §STATS):
 
 ```
  up_gets=%d up_hits=%d up_fails=%d up_queued=%d up_puts=%d up_dropped=%d up_open=%d
@@ -885,6 +885,9 @@ The local role:
 | `ekacache_local_slots_waiting` | gauge | | STATS `waiting` |
 | `ekacache_local_slots_limit` | gauge | | the slot limit |
 | `ekacache_local_queries_total` | counter | `tool`, `outcome` | (2026-12-27) front-end queries by how they ended (ecd-protocol.md §Query outcomes): `tool` `cc`, `rustc`, `go`; `outcome` `hit`, `new_key`, `inputs_changed`, `object_gone`. All twelve series, zeros included |
+| `ekacache_local_timed_hits_total` | counter | `tool` | (2026-12-28) hits whose compile cost was known (ecd-protocol.md §Time saved): STATS `<tool>_timed`; `tool` `cc`, `rustc`, both series, zeros included, as for the next two |
+| `ekacache_local_saved_cpu_seconds_total` | counter | `tool` | (2026-12-28) compiler CPU time the hits replayed: STATS `<tool>_saved_cpu_us`, in seconds with six decimals |
+| `ekacache_local_saved_wall_seconds_total` | counter | `tool` | (2026-12-28) compiler wall-clock time the hits replayed: STATS `<tool>_saved_wall_us`, in seconds with six decimals |
 | `ekacache_local_puts_denied_total` | counter | | (2026-12-23) PUTs dropped on a socket with no `write` namespace; only when `local.sockets` is not empty |
 | `ekacache_upstream_gets_total` | counter | | `up_gets` (only with `upstream`, as are the next six) |
 | `ekacache_upstream_hits_total` | counter | | `up_hits` |
