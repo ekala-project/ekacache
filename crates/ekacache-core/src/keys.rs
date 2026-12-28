@@ -1,7 +1,7 @@
 //! Key types and server-side prefixes (`behaviors/ec-keys.md §Key types and prefixes`), and
 //! `KeyEnvironment` (`behaviors/ec-keys.md §k1 field sequences`, `cc_mode.cc:556-580`).
 //!
-//! The functions in `slot` are the **only** place the prefixes `m/ o/ e/ d/ r/ b/ go/a/ go/o/`
+//! The functions in `slot` are the **only** place the prefixes `m/ o/ e/ d/ r/ t/ b/ go/a/ go/o/`
 //! and `rs/` are spelled.
 
 use crate::hasher::Digest;
@@ -91,6 +91,12 @@ pub mod slot {
     pub fn exit_status(k2: &ResultKey) -> Vec<u8> {
         prefixed(b"r/", k2.text())
     }
+    /// `t/<k2>`: what the compile that stored the entry cost (adopted 2026-12-28,
+    /// [`crate::cost`]).
+    #[must_use]
+    pub fn cost(k2: &ResultKey) -> Vec<u8> {
+        prefixed(b"t/", k2.text())
+    }
     /// `b/<hex>`: one `put-dir` file blob.
     #[must_use]
     pub fn blob(hex: &[u8]) -> Vec<u8> {
@@ -119,6 +125,8 @@ pub mod slot {
         ExitStatus,
         /// `o/<k2>`
         Object,
+        /// `t/<k2>`
+        Cost,
         /// `go/a/<hex>`
         GoAction,
         /// `go/o/<hex>`
@@ -140,6 +148,8 @@ pub mod slot {
             Kind::ExitStatus
         } else if key.starts_with(b"o/") {
             Kind::Object
+        } else if key.starts_with(b"t/") {
+            Kind::Cost
         } else if key.starts_with(b"go/a/") {
             Kind::GoAction
         } else if key.starts_with(b"go/o/") {
@@ -238,6 +248,7 @@ mod tests {
         assert_eq!(kind(&rs), Kind::RustcManifest);
         assert_eq!(kind(&slot::exit_status(&k2)), Kind::ExitStatus);
         assert_eq!(kind(&slot::object(&k2)), Kind::Object);
+        assert_eq!(kind(&slot::cost(&k2)), Kind::Cost);
         assert_eq!(kind(&slot::go_action(b"ab")), Kind::GoAction);
         assert_eq!(kind(&slot::go_output(b"ab")), Kind::GoOutput);
         for other in [
