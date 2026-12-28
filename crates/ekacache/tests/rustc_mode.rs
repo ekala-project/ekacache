@@ -13,6 +13,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 
+use ekacache_core::cost::Cost;
 use ekacache_core::env::Env;
 use ekacache_core::manifest::{env_id, env_line, result_key_of};
 use ekacache_core::store_path::Store;
@@ -223,9 +224,13 @@ fn miss_store_hit() {
             format!("PUT m/{k1}"),
             format!("PUT o/{k2}"),
             format!("PUT e/{k2}"),
+            format!("PUT t/{k2}"),
             "DONE -".to_owned(),
         ]
     );
+    // adopted 2026-12-28 (§Compile cost): the compile's cost, last
+    let cost = Cost::parse(put_value(&log, &format!("t/{k2}"))).unwrap();
+    assert!(cost.wall_us > 0, "{cost:?}");
     assert_eq!(put_value(&log, &format!("m/{k1}")), manifest.as_bytes());
     let mut blob = record("libfoo@.rlib", &ws.out.join("libfoo-abc.rlib"));
     blob.extend(record("foo@.d", &ws.out.join("foo-abc.d")));
@@ -255,6 +260,7 @@ fn miss_store_hit() {
         [
             "HELLO 2".to_owned(),
             format!("GET m/{k1}"),
+            format!("GET t/{k2}"),
             format!("GET o/{k2}"),
             format!("GET e/{k2}"),
         ]
@@ -302,10 +308,11 @@ fn miss_store_hit() {
     // the lookup pipelines `GET e/` behind `GET o/` even when the blob is gone
     let log = lines(&d.take_log());
     assert_eq!(
-        log[..4],
+        log[..5],
         [
             "HELLO 2".to_owned(),
             format!("GET m/{k1}"),
+            format!("GET t/{k2}"),
             format!("GET o/{k2}"),
             format!("GET e/{k2}"),
         ]

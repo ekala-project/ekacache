@@ -280,10 +280,13 @@ pub fn compile_and_store(
             u64::try_from(status).map_or_else(|_| status.to_string().into_bytes(), itoa);
         let k2 = &manifest.result_key;
         let stderr = store.mask_out(&obs.run.captured);
+        // adopted 2026-12-28 (ec-cc-mode.md §Compile cost): last, after what it describes
+        let cost = obs.run.cost.encode();
         let puts = [
             (slot::manifest(k1), &manifest.text[..]),
             (slot::exit_status(k2), &status_text[..]),
             (slot::stderr(k2), &stderr[..]),
+            (slot::cost(k2), &cost[..]),
         ];
         if !twokey::store(client, &puts) {
             return (status, Outcome::MissFail, missed);
@@ -322,6 +325,9 @@ pub fn compile_and_store(
     if let Some(d) = &depfile {
         puts.push((slot::depfile(k2), &d[..]));
     }
+    // adopted 2026-12-28 (ec-cc-mode.md §Compile cost): last, after what it describes
+    let cost = obs.run.cost.encode();
+    puts.push((slot::cost(k2), &cost[..]));
     if !twokey::store(client, &puts) {
         return (0, Outcome::MissUnstored, missed);
     }

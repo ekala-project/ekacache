@@ -15,6 +15,11 @@
 //!   `127` + `ec: fork failed\n` for the first and a silent `127` for the second (Q-DISPATCH-4,
 //!   Q-DISPATCH-5).
 //!
+//! Adopted 2026-12-28 (`behaviors/ec-dispatch.md` §Process execution, `ec-keys.md` §Compile
+//! cost): the wait is `wait4`, which also returns the child's resource use, and `run` reports
+//! the child's CPU time (its waited-for descendants included) and its wall-clock time from
+//! before `fork` to after the wait. Nothing observable changes.
+//!
 //! Between `fork` and `exec` the child calls only `dup2`, `execvp` and `_exit`, and stores the
 //! prepared environment pointer: everything it needs is allocated before `fork`, so this is
 //! sound in a multi-threaded test process as well.
@@ -22,6 +27,9 @@
 use std::ffi::{CString, c_char};
 use std::os::fd::{AsRawFd, OwnedFd};
 
+use std::time::{Duration, Instant};
+
+use ekacache_core::cost::Cost;
 use ekacache_core::env::Env;
 
 use crate::sys;
@@ -112,13 +120,15 @@ pub enum Capture {
 }
 
 /// `RunResult`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RunResult {
     /// `WEXITSTATUS`, `128 + signal`, `127` when `fork` or `exec` failed, `1` when `waitpid`
     /// failed (Q-DISPATCH-6).
     pub status: i32,
     /// The captured stream; `ec: fork failed\n` after a failed `fork` (Q-DISPATCH-4).
     pub captured: Vec<u8>,
+    /// Adopted 2026-12-28: what the child cost. Zero CPU time when `fork` or `waitpid` failed.
+    pub cost: Cost,
 }
 
 /// `pipe2(O_CLOEXEC)`.
@@ -161,6 +171,7 @@ pub fn run<A: AsRef<[u8]>>(
         Capture::Stderr | Capture::Stdout | Capture::TeeStderr => cloexec_pipe(),
     };
 
+    let started = Instant::now();
     // SAFETY: fork has no preconditions; the child below only calls async-signal-safe
     // functions on memory prepared above.
     #[allow(unsafe_code)]
@@ -173,6 +184,7 @@ pub fn run<A: AsRef<[u8]>>(
         return RunResult {
             status: EXEC_FAILED,
             captured,
+            cost: Cost::default(),
         };
     }
     if pid == 0 {
@@ -204,10 +216,14 @@ pub fn run<A: AsRef<[u8]>>(
         }
     }
     let mut wstatus: libc::c_int = 0;
+    // SAFETY: rusage is plain old data; all zeroes is a valid value.
+    #[allow(unsafe_code)]
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: waitpid on our own child with a valid status pointer.
+        // SAFETY: wait4 on our own child with valid status and rusage pointers. It is waitpid
+        // that also fills in the child's resource use (adopted 2026-12-28).
         #[allow(unsafe_code)]
-        let rc = unsafe { libc::waitpid(pid, &raw mut wstatus, 0) };
+        let rc = unsafe { libc::wait4(pid, &raw mut wstatus, 0, &raw mut usage) };
         if rc >= 0 {
             break;
         }
@@ -216,15 +232,31 @@ pub fn run<A: AsRef<[u8]>>(
             return RunResult {
                 status: 1,
                 captured,
+                cost: Cost::new(Duration::ZERO, started.elapsed()),
             };
         }
     }
+    let cost = Cost::new(
+        timeval(usage.ru_utime) + timeval(usage.ru_stime),
+        started.elapsed(),
+    );
     let status = if libc::WIFEXITED(wstatus) {
         libc::WEXITSTATUS(wstatus)
     } else {
         SIGNAL_BASE + libc::WTERMSIG(wstatus)
     };
-    RunResult { status, captured }
+    RunResult {
+        status,
+        captured,
+        cost,
+    }
+}
+
+/// A `timeval` of resource use as a duration; a negative field counts as zero.
+fn timeval(t: libc::timeval) -> Duration {
+    let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+    let micros = u64::try_from(t.tv_usec).unwrap_or(0);
+    Duration::from_secs(secs) + Duration::from_micros(micros)
 }
 
 /// `TeeStderr`: write `bytes` to ec's stderr now, ignoring errors (as the callers that write
@@ -318,23 +350,29 @@ mod tests {
     fn capture_streams() {
         let e = env();
         let r = sh("echo out; echo err >&2; exit 2", Capture::Stderr, &e);
-        assert_eq!(
-            r,
-            RunResult {
-                status: 2,
-                captured: b"err\n".to_vec()
-            }
-        );
+        assert_eq!((r.status, &r.captured[..]), (2, &b"err\n"[..]));
         let r = sh("echo out; echo err >&2", Capture::Stdout, &e);
-        assert_eq!(
-            r,
-            RunResult {
-                status: 0,
-                captured: b"out\n".to_vec()
-            }
-        );
+        assert_eq!((r.status, &r.captured[..]), (0, &b"out\n"[..]));
         let r = sh("echo out", Capture::Inherit, &e);
         assert!(r.captured.is_empty());
+    }
+
+    /// Adopted 2026-12-28: the child's CPU time, its descendants' included, and its wall time.
+    #[test]
+    fn cost_is_measured() {
+        let e = env();
+        // a busy grandchild: sh waits for it, so its CPU time is in sh's resource use
+        let r = sh(
+            "sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'",
+            Capture::Inherit,
+            &e,
+        );
+        assert_eq!(r.status, 0);
+        assert!(r.cost.cpu_us > 0, "{:?}", r.cost);
+        assert!(r.cost.wall_us > 0, "{:?}", r.cost);
+        let idle = sh("sleep 0.2", Capture::Inherit, &e);
+        assert!(idle.cost.wall_us >= 200_000, "{:?}", idle.cost);
+        assert!(idle.cost.cpu_us < idle.cost.wall_us, "{:?}", idle.cost);
     }
 
     #[test]
@@ -355,7 +393,12 @@ mod tests {
             "head -c 100000 /dev/zero >&2",
         ] {
             let tee = sh(script, Capture::TeeStderr, &e);
-            assert_eq!(tee, sh(script, Capture::Stderr, &e), "{script}");
+            let plain = sh(script, Capture::Stderr, &e);
+            assert_eq!(
+                (tee.status, tee.captured),
+                (plain.status, plain.captured),
+                "{script}"
+            );
         }
     }
 
@@ -363,13 +406,7 @@ mod tests {
     fn exec_failure_is_a_silent_127() {
         let e = env();
         let r = run(b"/nonexistent/prog", &[b"x"], Capture::Stderr, &e);
-        assert_eq!(
-            r,
-            RunResult {
-                status: 127,
-                captured: Vec::new()
-            }
-        );
+        assert_eq!((r.status, r.captured), (127, Vec::new()));
         let r = run(
             b"ec-no-such-program-on-path",
             &[] as &[&[u8]],
@@ -384,13 +421,7 @@ mod tests {
         let e = env();
         // `sh` found through PATH, `$0` is the name as given
         let r = run(b"sh", &[&b"-c"[..], b"echo $0"], Capture::Stdout, &e);
-        assert_eq!(
-            r,
-            RunResult {
-                status: 0,
-                captured: b"sh\n".to_vec()
-            }
-        );
+        assert_eq!((r.status, r.captured), (0, b"sh\n".to_vec()));
     }
 
     #[test]
@@ -442,13 +473,7 @@ mod tests {
         // where std::process::Command would reset it to SIG_DFL
         let e = env();
         let r = sh("kill -PIPE $$; echo alive", Capture::Stdout, &e);
-        assert_eq!(
-            r,
-            RunResult {
-                status: 0,
-                captured: b"alive\n".to_vec()
-            }
-        );
+        assert_eq!((r.status, r.captured), (0, b"alive\n".to_vec()));
     }
 
     #[test]
@@ -457,6 +482,7 @@ mod tests {
             deterministic(&RunResult {
                 status,
                 captured: text.to_vec(),
+                ..RunResult::default()
             })
         };
         assert!(ok(1, b"error: x"));

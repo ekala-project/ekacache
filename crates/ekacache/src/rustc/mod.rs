@@ -18,7 +18,8 @@
 //! 2026-12-24: a proc-macro `.so` is keyed by `ElfDylibId` without its `$out` run path
 //! (Q-RS-12, `key`), and `NIX_RUSTFLAGS` is a key field (Q-RS-13); `rs-schema=10`.
 //! On a miss rustc's stderr is forwarded as it is written, not after the compile
-//! (Q-RS-14), so cargo's pipelining keeps working.
+//! (Q-RS-14), so cargo's pipelining keeps working. 2026-12-28: a store also writes the
+//! compile's cost to `t/<k2>`, and a hit asks for it before `o/` (§Compile cost).
 //! Kept quirks: Q-RS-1 (failures are never cached), Q-RS-2 (no `MaskOut`), Q-RS-4 (an empty
 //! blob is stored and replayed), Q-RS-6 (a glued `-L` is in the key), Q-RS-7 (out-dir and
 //! metadata are not), Q-RS-8 (`@` rewriting on restore).
@@ -112,11 +113,13 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         Err(why) => missed.extend_from_slice(why),
     }
     // ADOPTED (§Lookup, 2026-11-21): `o/` and `e/` in one round trip, `e/` read even when the
-    // blob then misses
+    // blob then misses. Adopted 2026-12-28: `t/` first, for ecd's time saved; its reply is
+    // ignored
     let hit = result.as_ref().ok().and_then(|k2| {
         let mut got = client
-            .get_many(&[slot::object(k2), slot::stderr(k2)])
+            .get_many(&[slot::cost(k2), slot::object(k2), slot::stderr(k2)])
             .into_iter();
+        let _cost = got.next();
         let blob = got.next().flatten()?;
         let stderr = got.next().flatten().unwrap_or_default();
         let blob = match build_top {
@@ -258,13 +261,16 @@ fn compile_and_store(
             // ADOPTED 2026-12-14: stored as `/build`, put back by the hit
             blob = pack::rewrite_dep_info(&blob, &|t| bt.mask(t).into_owned());
         }
-        // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw
+        // ADOPTED 2026-12-08: one pipelined PutMany; Q-RS-2: stderr is stored raw. Adopted
+        // 2026-12-28 (§Compile cost): the compile's cost last
+        let cost = run.cost.encode();
         let stored = twokey::store(
             client,
             &[
                 (slot::manifest(l.k1), &manifest.text[..]),
                 (slot::object(k2), &blob[..]),
                 (slot::stderr(k2), &run.captured[..]),
+                (slot::cost(k2), &cost[..]),
             ],
         );
         let outcome = if stored {
