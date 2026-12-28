@@ -9,7 +9,8 @@
 //!   endpoint`), its body parsed by [`Page::parse`] (`ecd-remote.md §Metrics`).
 //! - §Reading STATS: the socket's `STATS` line (`ecd-protocol.md §STATS`), [`Stats::parse`].
 //! - §Output: [`render_page`] and [`render_stats`], with the query outcomes (adopted
-//!   2026-12-27, `ecd-protocol.md §Query outcomes`) in [`queries`].
+//!   2026-12-27, `ecd-protocol.md §Query outcomes`) and the time saved (adopted 2026-12-28,
+//!   `ecd-protocol.md §Time saved`) in [`queries`].
 //!
 //! Everything here runs only when asked for; the compile path never reaches it.
 
@@ -347,9 +348,20 @@ const OUTCOMES: [(&str, &str, &str); 4] = [
 /// Each tool's query outcomes, in [`TOOLS`] and [`OUTCOMES`] order.
 type Queries = [[i64; 4]; 3];
 
-/// A `STATS` line's base fields, and the query outcomes (0 when absent).
+/// The time saved (adopted 2026-12-28): the STATS field suffix and the metric, in
+/// [`Saved`] order. Go has none.
+const SAVED: [(&str, &str); 3] = [
+    ("timed", "ekacache_local_timed_hits_total"),
+    ("saved_cpu_us", "ekacache_local_saved_cpu_seconds_total"),
+    ("saved_wall_us", "ekacache_local_saved_wall_seconds_total"),
+];
+
+/// Each tool's timed hits, CPU and wall-clock microseconds saved, in [`TOOLS`] order.
+type Saved = [[i64; 3]; 3];
+
+/// A `STATS` line's base fields, the query outcomes and the time saved (0 when absent).
 #[derive(Debug, PartialEq, Eq)]
-pub struct Stats([i64; 10], Queries);
+pub struct Stats([i64; 10], Queries, Saved);
 
 impl Stats {
     /// §Reading STATS: every base field as `<name>=<integer>` among the space-separated words;
@@ -358,6 +370,7 @@ impl Stats {
     pub fn parse(line: &[u8]) -> Option<Self> {
         let mut got = [None; 10];
         let mut queries = Queries::default();
+        let mut saved = Saved::default();
         for word in line.split(|&c| c == b' ') {
             let Some(eq) = word.iter().position(|&c| c == b'=') else {
                 continue;
@@ -367,13 +380,15 @@ impl Stats {
                 got[i] = parse_int(value);
             } else if let Some((t, o)) = query_field(name) {
                 queries[t][o] = parse_int(value).unwrap_or(0);
+            } else if let Some((t, w)) = saved_field(name) {
+                saved[t][w] = parse_int(value).unwrap_or(0);
             }
         }
         let mut v = [0; 10];
         for (slot, g) in v.iter_mut().zip(got) {
             *slot = g?;
         }
-        Some(Self(v, queries))
+        Some(Self(v, queries, saved))
     }
 
     fn field(&self, name: &str) -> i64 {
@@ -390,6 +405,15 @@ fn query_field(name: &[u8]) -> Option<(usize, usize)> {
         let rest = name.strip_prefix(tool.as_bytes())?.strip_prefix(b"_")?;
         let o = OUTCOMES.iter().position(|(f, _, _)| f.as_bytes() == rest)?;
         Some((t, o))
+    })
+}
+
+/// `<tool>_<figure>` of the time saved as indexes into [`Saved`]; not for `go`.
+fn saved_field(name: &[u8]) -> Option<(usize, usize)> {
+    TOOLS[..2].iter().enumerate().find_map(|(t, (tool, _))| {
+        let rest = name.strip_prefix(tool.as_bytes())?.strip_prefix(b"_")?;
+        let w = SAVED.iter().position(|(f, _)| f.as_bytes() == rest)?;
+        Some((t, w))
     })
 }
 
@@ -466,8 +490,8 @@ fn lookups(out: &mut Vec<u8>, gets: i64, hits: i64, puts: i64) {
 }
 
 /// The query section: per tool with queries, the total, hits and rate, then the misses by
-/// reason; `Queries:  none` when no tool has any.
-fn queries(out: &mut Vec<u8>, q: &Queries) {
+/// reason, then the time saved; `Queries:  none` when no tool has any.
+fn queries(out: &mut Vec<u8>, q: &Queries, saved: &Saved) {
     out.push(b'\n');
     let totals = q.map(|o| o.iter().fold(0i64, |a, &n| a.saturating_add(n.max(0))));
     if totals.iter().all(|&t| t == 0) {
@@ -488,19 +512,35 @@ fn queries(out: &mut Vec<u8>, q: &Queries) {
         );
         line(out, name, &value);
         let misses = total - hits;
-        if misses == 0 {
-            continue;
+        if misses > 0 {
+            misses_line(out, &q[t], misses);
         }
-        let reasons: Vec<String> = OUTCOMES
-            .iter()
-            .zip(q[t])
-            .skip(1)
-            .filter(|(_, n)| *n > 0)
-            .map(|((_, _, reason), n)| format!("{n} {reason}"))
-            .collect();
-        let noun = if misses == 1 { "miss" } else { "misses" };
-        let _ = writeln!(out, "{:16}{misses} {noun}: {}", "", reasons.join(", "));
+        // adopted 2026-12-28: only for a tool with timed hits
+        let [timed, cpu, wall] = saved[t];
+        if timed > 0 {
+            let _ = writeln!(
+                out,
+                "{:16}saved {} CPU, {} wall over {}",
+                "",
+                uptime(cpu / 1_000_000),
+                uptime(wall / 1_000_000),
+                count(timed, "timed hit")
+            );
+        }
     }
+}
+
+/// A tool's second line: its misses by reason.
+fn misses_line(out: &mut Vec<u8>, counts: &[i64; 4], misses: i64) {
+    let reasons: Vec<String> = OUTCOMES
+        .iter()
+        .zip(counts)
+        .skip(1)
+        .filter(|(_, n)| **n > 0)
+        .map(|((_, _, reason), n)| format!("{n} {reason}"))
+        .collect();
+    let noun = if misses == 1 { "miss" } else { "misses" };
+    let _ = writeln!(out, "{:16}{misses} {noun}: {}", "", reasons.join(", "));
 }
 
 /// `<live> of <bytes> (<pct>%)`: pack bytes also hold record framing and entries since
@@ -521,7 +561,7 @@ pub fn render_stats(out: &mut Vec<u8>, socket: &[u8], s: &Stats) {
     lookups(out, s.field("gets"), s.field("hits"), s.field("puts"));
     let (slots, waiting) = (s.field("slots"), s.field("waiting"));
     top(out, "Slots", &format!("{slots} in use, {waiting} waiting"));
-    queries(out, &s.1);
+    queries(out, &s.1, &s.2);
     out.extend_from_slice(b"\nStore:\n");
     let entries = format!("{} in {}", s.field("keys"), count(s.field("packs"), "pack"));
     line(out, "Entries", &entries);
@@ -570,7 +610,19 @@ pub fn render_page(out: &mut Vec<u8>, addr: SocketAddr, p: &Page, now: i64) {
                 );
             }
         }
-        queries(out, &q);
+        // the page has whole seconds; the report works in microseconds as STATS does
+        let mut saved = Saved::default();
+        for (t, (tool, _)) in TOOLS[..2].iter().enumerate() {
+            for (w, (_, metric)) in SAVED.iter().enumerate() {
+                let v = p.get(metric, &[("tool", tool)]);
+                saved[t][w] = if w == 0 {
+                    v
+                } else {
+                    v.saturating_mul(1_000_000)
+                };
+            }
+        }
+        queries(out, &q, &saved);
     }
 
     for (role, title) in [("local", "Store"), ("central", "Central store")] {
@@ -849,7 +901,9 @@ mod tests {
             STATS,
             b" up_gets=1 up_open=0 cc_hits=0 cc_new=1 cc_changed=0 cc_gone=0 \
               rustc_hits=402 rustc_new=150 rustc_changed=52 rustc_gone=6 \
-              go_hits=1 go_new=0 go_changed=0 go_gone=0",
+              go_hits=1 go_new=0 go_changed=0 go_gone=0 \
+              cc_timed=0 cc_saved_cpu_us=0 cc_saved_wall_us=0 \
+              rustc_timed=300 rustc_saved_cpu_us=7384000000 rustc_saved_wall_us=3000000000",
         ]
         .concat();
         let s = Stats::parse(&line).unwrap();
@@ -866,6 +920,7 @@ mod tests {
                  \x20               1 miss: 1 new-key\n\
                  \x20 Rust:         610 queries, 402 hits (65.9%)\n\
                  \x20               208 misses: 150 new-key, 52 inputs-changed, 6 object-gone\n\
+                 \x20               saved 2h 3m CPU, 50m 0s wall over 300 timed hits\n\
                  \x20 Go:           1 query, 1 hit (100.0%)\n\
                  \n\
                  Store:\n"
@@ -873,8 +928,24 @@ mod tests {
             "{out}"
         );
         // unknown tools and outcomes, and bad values, are ignored
-        let odd = [STATS, b" cc_hits=x d_hits=3 cc_more=1 cc=2"].concat();
+        let odd = [
+            STATS,
+            b" cc_hits=x d_hits=3 cc_more=1 cc=2 go_timed=4 cc_saved_cpu_us=y",
+        ]
+        .concat();
         assert_eq!(Stats::parse(&odd), Stats::parse(STATS));
+        // a timed hit with no time worth a second still says so
+        let line = [STATS, b" cc_hits=1 cc_timed=1 cc_saved_cpu_us=999999"].concat();
+        let mut out = Vec::new();
+        render_stats(&mut out, b"s", &Stats::parse(&line).unwrap());
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(
+                "\x20 C/C++:        1 query, 1 hit (100.0%)\n\
+                 \x20               saved 0s CPU, 0s wall over 1 timed hit\n"
+            ),
+            "{out}"
+        );
     }
 
     const PAGE: &str = r#"# HELP ekacache_build_info 1; version the package version, e.g. 0.2.0
@@ -917,6 +988,12 @@ ekacache_local_queries_total{tool="rustc",outcome="hit"} 0
 ekacache_local_queries_total{tool="rustc",outcome="inputs_changed"} 0
 ekacache_local_queries_total{tool="rustc",outcome="new_key"} 0
 ekacache_local_queries_total{tool="rustc",outcome="object_gone"} 0
+ekacache_local_timed_hits_total{tool="cc"} 2400
+ekacache_local_timed_hits_total{tool="rustc"} 0
+ekacache_local_saved_cpu_seconds_total{tool="cc"} 45296.250000
+ekacache_local_saved_cpu_seconds_total{tool="rustc"} 0.000000
+ekacache_local_saved_wall_seconds_total{tool="cc"} 4000.500000
+ekacache_local_saved_wall_seconds_total{tool="rustc"} 0.000000
 "#;
 
     fn render(page: &str, now: i64) -> String {
@@ -939,6 +1016,7 @@ ekacache_local_queries_total{tool="rustc",outcome="object_gone"} 0
              Queries:\n\
              \x20 C/C++:        3120 queries, 2580 hits (82.7%)\n\
              \x20               540 misses: 410 new-key, 110 inputs-changed, 20 object-gone\n\
+             \x20               saved 12h 34m CPU, 1h 6m wall over 2400 timed hits\n\
              \x20 Go:           9800 queries, 9800 hits (100.0%)\n\
              \n\
              Store:\n\
