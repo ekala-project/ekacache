@@ -293,13 +293,35 @@ fn a_put_on_one_host_is_a_hit_on_another() {
     );
     assert!(s.contains(" up_dropped=0 up_open=0 cc_hits="), "{s}");
 
+    // §Time saved (2026-12-28): a hit served from the central store counts the cost it got
+    // from there; t/ is uploaded and read through like any key
+    ca.put(b"m/ts", b"manifest");
+    ca.put(b"t/k2ts", b"300 400\n");
+    ca.put(b"o/k2ts", b"object");
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 5));
+    for k in [&b"m/ts"[..], b"r/k2ts", b"t/k2ts", b"o/k2ts"] {
+        cb.get(k);
+    }
+    let s = cb.stats();
+    assert_eq!(
+        (
+            field(&s, "cc_hits"),
+            field(&s, "cc_timed"),
+            field(&s, "cc_saved_cpu_us"),
+            field(&s, "cc_saved_wall_us")
+        ),
+        (1, 1, 300, 400),
+        "{s}"
+    );
+
     // HAS asks upstream on a local miss and stores nothing
     ca.put(b"o/h", b"h");
-    assert!(eventually(|| field(&ca.stats(), "up_puts") == 3));
+    assert!(eventually(|| field(&ca.stats(), "up_puts") == 6));
     cb.send(b"HAS o/h\nHAS o/nope\n");
     assert_eq!(cb.line_str(), "1\n");
     assert_eq!(cb.line_str(), "0\n");
-    assert_eq!(field(&cb.stats(), "keys"), 2);
+    // o/k, o/big and the three keys of the timed hit; HAS stored nothing
+    assert_eq!(field(&cb.stats(), "keys"), 5);
 }
 
 /// §Local sockets and namespaces: a read-only socket's miss reads through and fills `main`;

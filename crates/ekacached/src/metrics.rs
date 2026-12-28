@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::net::NetCtx;
-use crate::queries::{Outcome, Tool};
+use crate::queries::{Outcome, Saved, TIMED_TOOLS, Tool};
 use crate::server::Ctx;
 use crate::store::StoreFigures;
 
@@ -28,6 +28,8 @@ enum Val {
     Int(i64),
     /// milliseconds, printed as seconds
     Ms(i64),
+    /// microseconds, printed as seconds
+    Us(i64),
 }
 
 /// A series: its labels (name, value) and its value.
@@ -77,6 +79,11 @@ impl Drop for Family<'_> {
                     let sign = if ms < 0 { "-" } else { "" };
                     let a = ms.unsigned_abs();
                     writeln!(self.out, " {sign}{}.{:03}", a / 1000, a % 1000)
+                }
+                Val::Us(us) => {
+                    let sign = if us < 0 { "-" } else { "" };
+                    let a = us.unsigned_abs();
+                    writeln!(self.out, " {sign}{}.{:06}", a / 1_000_000, a % 1_000_000)
                 }
             };
         }
@@ -361,6 +368,35 @@ fn local_families(o: &mut String, l: &Ctx) {
             }
         }
     }
+    // 2026-12-28 (ecd-protocol.md §Time saved): cc and rustc, zeros included
+    for (name, help, which) in [
+        (
+            "ekacache_local_timed_hits_total",
+            "hits whose compile cost was known",
+            Saved::Timed,
+        ),
+        (
+            "ekacache_local_saved_cpu_seconds_total",
+            "compiler CPU time the hits replayed",
+            Saved::CpuUs,
+        ),
+        (
+            "ekacache_local_saved_wall_seconds_total",
+            "compiler wall-clock time the hits replayed",
+            Saved::WallUs,
+        ),
+    ] {
+        let mut f = family(o, name, "counter", help);
+        for t in TIMED_TOOLS {
+            let v = l.queries.saved(t, which);
+            let v = if which == Saved::Timed {
+                Val::Int(v)
+            } else {
+                Val::Us(v)
+            };
+            f.add(vec![lab("tool", t.name())], v);
+        }
+    }
     // §Local sockets and namespaces: only with sockets besides the command line's
     if l.extra_sockets > 0 {
         single(
@@ -496,10 +532,12 @@ mod tests {
             f.add(vec![("a", b"q\"\\\n".to_vec())], Val::Ms(1500));
         }
         single(&mut o, "y", "counter", "k", Val::Ms(7));
+        single(&mut o, "u", "counter", "k", Val::Us(2_000_042));
         assert_eq!(
             o,
             "# HELP x h\n# TYPE x gauge\nx{a=\"q\\\"\\\\\\n\"} 1.500\nx{a=\"z\"} 2\n\
-             # HELP y k\n# TYPE y counter\ny 0.007\n"
+             # HELP y k\n# TYPE y counter\ny 0.007\n\
+             # HELP u k\n# TYPE u counter\nu 2.000042\n"
         );
     }
 }

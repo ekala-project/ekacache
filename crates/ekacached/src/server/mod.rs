@@ -26,7 +26,9 @@
 //! line reads and writes `main`, the store it always had.
 //!
 //! Adopted 2026-12-27 (§Query outcomes): each connection follows its open query
-//! ([`crate::queries`]) and STATS ends with the outcome counts.
+//! ([`crate::queries`]) and STATS ends with the outcome counts. Adopted 2026-12-28 (§Time
+//! saved): a found `t/` GET of the open query is read again for its cost, and STATS ends with
+//! the time saved.
 
 pub mod bufio;
 
@@ -36,6 +38,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use ekacache_core::cost;
 use ekacache_core::wire::{self, Request};
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::{ReadHalf, WriteHalf};
@@ -503,11 +506,34 @@ impl Conn<'_> {
                 Ns::Extra(_) => Self::lookup(ctx, ns, key, framed).await?,
             };
             if found.is_some() {
+                // §Time saved (2026-12-28): the cost of the open query's compile
+                if self.query.wants_cost(key) {
+                    let value = Self::read_small(ctx, ns, key).await?;
+                    self.query.cost(&value);
+                }
                 break;
             }
         }
         self.query.get(&ctx.queries, key, found.is_some());
         self.reply_get(found).await
+    }
+
+    /// The value of `key` in `ns` for §Time saved, read again in full: empty if it is gone,
+    /// longer than a cost can be, or fails its check. The reply still sends the value as found.
+    async fn read_small(ctx: &Arc<Ctx>, ns: Ns, key: &[u8]) -> Result<Vec<u8>, Hangup> {
+        let (c, k) = (Arc::clone(ctx), key.to_vec());
+        blocking(move || {
+            let mut buf = Vec::new();
+            if let Some(mut v) = c.store_of(ns).get(&k)
+                && usize::try_from(v.len()).is_ok_and(|n| n <= cost::MAX_LEN)
+                && read_chunk(&mut v, &mut buf).is_ok()
+            {
+                return buf;
+            }
+            Vec::new()
+        })
+        .await
+        .ok_or(Hangup)
     }
 
     /// `main`'s part of a GET: the local store, then the upstream with read-ahead.

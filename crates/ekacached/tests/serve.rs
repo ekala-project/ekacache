@@ -15,10 +15,12 @@ use common::{Client, End, InProc, eventually, put_req, show};
 use ekacache_core::frame;
 use ekacached::peer::Auth;
 
-/// The STATS fields of §Query outcomes when no query has been made.
+/// The STATS fields of §Query outcomes and §Time saved when no query has been made.
 const NO_QUERIES: &str = " cc_hits=0 cc_new=0 cc_changed=0 cc_gone=0 \
      rustc_hits=0 rustc_new=0 rustc_changed=0 rustc_gone=0 \
-     go_hits=0 go_new=0 go_changed=0 go_gone=0";
+     go_hits=0 go_new=0 go_changed=0 go_gone=0 \
+     cc_timed=0 cc_saved_cpu_us=0 cc_saved_wall_us=0 \
+     rustc_timed=0 rustc_saved_cpu_us=0 rustc_saved_wall_us=0";
 
 fn path(srv: &InProc, name: &str) -> Vec<u8> {
     [
@@ -749,7 +751,71 @@ fn query_outcomes() {
     drop(c);
     let want = " cc_hits=2 cc_new=1 cc_changed=1 cc_gone=1 \
                 rustc_hits=1 rustc_new=1 rustc_changed=1 rustc_gone=0 \
-                go_hits=0 go_new=0 go_changed=0 go_gone=1";
+                go_hits=0 go_new=0 go_changed=0 go_gone=1 \
+                cc_timed=0 cc_saved_cpu_us=0 cc_saved_wall_us=0 \
+                rustc_timed=0 rustc_saved_cpu_us=0 rustc_saved_wall_us=0";
+    assert!(eventually(|| fields(&srv.connect().stats()) == want));
+}
+
+/// §Time saved (adopted 2026-12-28): a hit adds the cost its `t/` GET found, as ec asks for
+/// it, before the result.
+#[test]
+fn time_saved() {
+    let srv = InProc::start(2);
+    let mut c = srv.connect();
+    for (k, v) in [
+        (&b"m/hit"[..], &b"manifest"[..]),
+        (b"t/k2hit", b"1500 2000\n"),
+        (b"o/k2hit", b"object"),
+        (b"m/failed", b"manifest"),
+        (b"r/k2failed", b"1"),
+        (b"t/k2failed", b"7 9\n"),
+        (b"m/old", b"manifest"),
+        (b"o/k2old", b"object"),
+        (b"m/bad", b"manifest"),
+        (b"t/k2bad", b"junk"),
+        (b"o/k2bad", b"object"),
+        (b"m/gone", b"manifest"),
+        (b"t/k2gone", b"5 5\n"),
+        (b"m/rs/hit", b"manifest"),
+        (b"t/k2rs", b"100 40\n"),
+        (b"o/k2rs", b"blob"),
+    ] {
+        c.put(k, v);
+    }
+    let mut c = srv.connect();
+    let gets = |c: &mut Client, keys: &[&[u8]]| {
+        for k in keys {
+            c.get(k);
+        }
+    };
+    // cc, as ec asks: r/ t/ o/ d/ e/. A hit, a cached failure, an entry stored before t/, one
+    // whose t/ does not parse, and one whose object is gone
+    gets(
+        &mut c,
+        &[
+            b"m/hit", b"r/k2hit", b"t/k2hit", b"o/k2hit", b"d/k2hit", b"e/k2hit",
+        ],
+    );
+    gets(
+        &mut c,
+        &[b"m/failed", b"r/k2failed", b"t/k2failed", b"o/k2failed"],
+    );
+    gets(&mut c, &[b"m/old", b"r/k2old", b"t/k2old", b"o/k2old"]);
+    gets(&mut c, &[b"m/bad", b"r/k2bad", b"t/k2bad", b"o/k2bad"]);
+    gets(&mut c, &[b"m/gone", b"r/k2gone", b"t/k2gone", b"o/k2gone"]);
+    // rustc: t/ o/ e/; a t/ with no query open counts nothing
+    gets(&mut c, &[b"m/rs/hit", b"t/k2rs", b"o/k2rs", b"e/k2rs"]);
+    gets(&mut c, &[b"t/k2rs"]);
+    // the value is sent as stored
+    assert_eq!(c.get(b"t/k2hit").as_deref(), Some(&b"1500 2000\n"[..]));
+    drop(c);
+    let want = " cc_hits=4 cc_new=0 cc_changed=0 cc_gone=1 \
+                rustc_hits=1 rustc_new=0 rustc_changed=0 rustc_gone=0 \
+                go_hits=0 go_new=0 go_changed=0 go_gone=0 \
+                cc_timed=2 cc_saved_cpu_us=1507 cc_saved_wall_us=2009 \
+                rustc_timed=1 rustc_saved_cpu_us=100 rustc_saved_wall_us=40";
+    let fields = |s: &str| s[s.find(" cc_hits=").unwrap()..].to_owned();
     assert!(eventually(|| fields(&srv.connect().stats()) == want));
 }
 
