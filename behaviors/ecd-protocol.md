@@ -378,6 +378,12 @@ store's fields and after the `up_*` fields when there is an upstream
 (hit), `new` (new key), `changed` (inputs changed), `gone` (object gone). Before it reads
 them, STATS settles its own connection's open query, if any.
 
+(Adopted 2026-12-28.) After those come the six figures of §Time saved, before the `\n`:
+
+```
+ cc_timed=%d cc_saved_cpu_us=%d cc_saved_wall_us=%d rustc_timed=%d rustc_saved_cpu_us=%d rustc_saved_wall_us=%d
+```
+
 ### Query outcomes (adopted 2026-12-27)
 
 The `gets` and `hits` counters count every GET, and one compile makes several: a cc hit
@@ -412,6 +418,35 @@ result GET (`inputs-changed`, `appeared`, `env-changed`, `incbin`); and a missin
 from ec's log: a cc link with an `r/` entry and no `o/`, or a compile that wants a depfile
 when the entry has none, counts as a hit, though ec recompiles it as `object-gone`. A
 verbatim `ec cache get` of a key with one of these prefixes counts as a query too.
+
+### Time saved (adopted 2026-12-28)
+
+cc and rustc stores write the compile's cost to `t/<k2>` ([ec-keys.md §Compile
+cost](ec-keys.md#compile-cost-adopted-2026-12-28)), and their lookups ask for it before the
+result: `r/ t/ o/ d/ e/` for cc, `t/ o/ e/` for rustc. ecd adds up the cost of the hits it
+counts in §Query outcomes, which is the compiler time those hits did not spend.
+
+- A `GET t/…` that finds its key while a `cc` or `rustc` query is open gives that query a
+  cost: ecd reads the value again, in full, from the namespace that answered the GET. A value
+  over 42 bytes, or one that does not parse as `<cpu_us> <wall_us>\n`, gives no cost. A later
+  `t/` GET in the same query replaces the cost. A `t/` GET with no query open, or with a `go`
+  query open, has no effect. The reply is the stored value either way.
+- When a query that has a cost is settled as **hit** (by its result GET, or as a cached
+  failure by the request that ends it), `<tool>_timed` goes up by 1, `<tool>_saved_cpu_us`
+  by its CPU time and `<tool>_saved_wall_us` by its wall time. The sums stop at
+  9223372036854775807 rather than wrap. Other outcomes add nothing.
+- A hit whose query had no cost (an entry stored before 2026-12-28, an evicted `t/`, an older
+  ec that does not ask for it) counts in `<tool>_hits` only. `<tool>_timed` against
+  `<tool>_hits` says how much of the total is covered.
+- `go` has no figures: gocacheprog's `put` does not say what an action cost.
+- The figures are the cost of the run that stored each entry, measured on the machine that
+  ran it. They do not subtract what the hit itself took, and they count compiler CPU time
+  saved, not the build's wall time: hits running in parallel each count in full.
+- A `t/` GET counts in `gets` and `hits` like any other GET.
+
+The figures are shared by every local socket, start at 0 and are never reset. The central
+role does not count them, but stores and serves `t/` entries like any other key, so a hit
+served from an upstream counts the cost the storing host measured.
 
 ## Every hang-up
 

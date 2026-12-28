@@ -42,7 +42,7 @@ gives the same digest, so it is not an observable change).
 - `enum Tool { Cc, Rustc }`. `RequestKey::text()` gives `<hex>` or `rs/<hex>`.
 - Prefix constructors: `manifest(k1)`, `object(k2)`, `stderr(k2)`, `depfile(k2)`,
   `retcode(k2)`, `blob(hex)`, `go_action(hex)`, `go_output(hex)`. Each returns `Vec<u8>`, and
-  these are the **only** places the prefixes `m/ o/ e/ d/ r/ b/ go/a/ go/o/ rs/` are spelled.
+  these are the **only** places the prefixes `m/ o/ e/ d/ r/ t/ b/ go/a/ go/o/ rs/` are spelled (`t/` added 2026-12-28).
 - `Key(path)` lexical normalisation and `InputId` (`S:` / `C:` / absent): `ec-keys.md §Key:
   lexical normalisation`, `§InputId`. Test vectors in §Key test vectors and §Composite test
   vector.

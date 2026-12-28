@@ -228,6 +228,14 @@ to 8 bits by `exit`).
    step 3 there too.
 6. `waitpid(pid, &status, 0)`, retried on `EINTR`. Any other error returns with status **1**
    (the default) and what was captured.
+
+   **Adopted change (2026-12-28):** the Rust port MUST wait with `wait4(pid, &status, 0,
+   &usage)` instead, which behaves the same and also gives the child's resource use. The
+   result carries the child's **cost** (`ec-keys.md` §Compile cost): CPU time is
+   `ru_utime + ru_stime` (which includes the descendants the child waited for, such as `cc1`
+   and `as` under a GCC driver), and wall time runs from just before `fork` to the end of the
+   wait. A failed `fork` costs nothing, and a failed wait has CPU time 0. Nothing that ec
+   prints or returns changes.
 7. Status: `WIFEXITED` → `WEXITSTATUS`. Otherwise (killed by a signal) **128 + signal number**.
    ec does not re-raise the signal, so its own death is an ordinary `exit(128+n)`.
 

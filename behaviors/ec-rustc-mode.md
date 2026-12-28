@@ -124,6 +124,11 @@ are kept), run one `PrefetchIdentities`, and concatenate `(InputId or "?") + ","
    order before unpacking. The request order and keys are unchanged; the difference on the
    wire is that `GET e/<k2>` is also sent when the blob is missing or fails to unpack, and its
    value is then discarded. The result (hit, `object-gone`, stderr bytes) is the same.
+
+   **Adopted change (2026-12-28):** the `GetMany` is `GET t/<k2>`, `GET o/<k2>`,
+   `GET e/<k2>`. ec ignores the `t/` reply; it is asked for first so that ecd sees the
+   compile's cost before the `GET o/` that settles the query (`ecd-protocol.md` §Time
+   saved).
 3. Otherwise fall through to the compile. Files written by a partial `UnpackFiles` are left
    in place and overwritten by rustc.
 
@@ -151,6 +156,9 @@ manifest validated but the blob was missing or failed to unpack.
    1. `m/<k1>` = manifest text
    2. `o/<k2>` = `PackFiles(info.outputs, extra_filename)`
    3. `e/<k2>` = captured stderr, **raw: no `MaskOut`** (Q-RS-2)
+   4. (adopted 2026-12-28) `t/<k2>` = the cost of the rustc run (`ec-keys.md` §Compile
+      cost). rustc runs code generation on several threads, so its CPU time can be well
+      above its wall time.
 8. Log `compiled`, return 0.
 
 rustc mode never writes `r/` or `d/`.

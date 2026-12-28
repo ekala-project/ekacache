@@ -79,7 +79,7 @@ macOS (P9) the legacy code has a different path. See 11.
 | `uncacheable.rs` | **adopted rules A–D** | §Additional uncacheable cases |
 | `primary.rs` | `primary_identity` | §Primary identity |
 | `key.rs` | k1 fields, `key_environment`, `toolchain_ids`, `key_args` | §Request key, `ec-keys.md §k1 field sequences` |
-| `lookup.rs` | `lookup` (manifest → k2 → pipelined `r/ o/ d/ e/`), replay | §Lookup and replay |
+| `lookup.rs` | `lookup` (manifest → k2 → pipelined `r/ t/ o/ d/ e/`; `t/` since 2026-12-28), replay | §Lookup and replay |
 | `store.rs` | `compile_and_store`: `RunObserved`, build-time check, failure path, success path | §CompileAndStore |
 | `uncached.rs` | `run_uncached` | §Uncached runs |
 | `mod.rs` | `run(argv0, raw_args, socket, launched)`: the 10-step pipeline | §Pipeline |
