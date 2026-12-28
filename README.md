@@ -26,7 +26,8 @@ license and copyright are kept, see [LICENSE](LICENSE).
 - **ec** (`crates/ekacache`): sits in front of a compiler. It caches C/C++ objects, configure
   probes, links and replayable failures, rustc library crates, and Go build actions
   (`GOCACHEPROG`). It also provides `cache`, `slot`, `stats`, `reloc-fixup` and `nix-store`
-  modes. `ec stats` shows the hit rate per tool and why compiles missed.
+  modes. `ec stats` shows the hit rate per tool, why compiles missed and how much compiler
+  time the hits saved.
 - **ecd** (`crates/ekacached`): the per-machine daemon behind the cache socket. It holds an
   append-only pack store and hands out compiler slots, so N sandboxes × `make -jN` don't
   oversubscribe the machine. With a config file (`EKACACHED_CONFIG`) it can also be a

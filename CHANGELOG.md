@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### New
+
+- Time saved. Every compile that `ec` stores also stores what it cost: the compiler's CPU
+  time, its subprocesses included, and its wall-clock time (a new `t/<k2>` entry). On a hit,
+  `ecd` adds that cost to the tool's total. `ec stats` prints a `saved … CPU, … wall over
+  <n> timed hits` line for C/C++ and Rust. The `STATS` line ends with six more fields
+  (`cc_`/`rustc_` `timed`, `saved_cpu_us`, `saved_wall_us`), and `/metrics` gains
+  `ekacache_local_timed_hits_total`, `ekacache_local_saved_cpu_seconds_total` and
+  `ekacache_local_saved_wall_seconds_total`, labelled by `tool`. Entries stored before this
+  release have no cost, so their hits count but save nothing. Keys are unchanged. Each store
+  adds one small entry, and each hit makes one more lookup.
+
 ## 0.3.0 (2026-12-27)
 
 Upgrading from 0.2.0: rustc entries miss once (`rs-schema=10`), as do cc entries written

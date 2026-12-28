@@ -1,7 +1,7 @@
 # ec stats
 
-Show what `ecd` is doing: lookups, how many compiles hit and why the others missed, slots in
-use, and how full the store is.
+Show what `ecd` is doing: lookups, how many compiles hit and why the others missed, how much
+compiler time the hits saved, slots in use, and how full the store is.
 
 ```text
 usage: ec stats [--admin <ip:port>]
@@ -17,8 +17,10 @@ Slots:    6 of 16 in use, 0 waiting
 Queries:
   C/C++:        3120 queries, 2580 hits (82.7%)
                 540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+                saved 12h 34m CPU, 9h 2m wall over 2400 timed hits
   Rust:         610 queries, 402 hits (65.9%)
                 208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
+                saved 1d 1h CPU, 4h 10m wall over 402 timed hits
 
 Store:
   Entries:      41877 in 37 packs
@@ -55,8 +57,10 @@ and falls back to the socket.
    Queries:
      C/C++:        3120 queries, 2580 hits (82.7%)
                    540 misses: 410 new-key, 110 inputs-changed, 20 object-gone
+                   saved 12h 34m CPU, 9h 2m wall over 2400 timed hits
      Rust:         610 queries, 402 hits (65.9%)
                    208 misses: 150 new-key, 52 inputs-changed, 6 object-gone
+                   saved 1d 1h CPU, 4h 10m wall over 402 timed hits
 
    Store:
      Entries:      41877 in 37 packs
@@ -78,6 +82,7 @@ ec: stats: http://127.0.0.1:9643/metrics: Connection refused (os error 111); ask
 | `Lookups` | lookups (`gets`), the ones that found their entry (`hits`) and stores (`puts`). Each compile makes several lookups, and some miss even when the compile hits, so this rate is not the share of compiles that hit. `Queries` has that |
 | `Slots` | compile slots in use, of the limit (`EKACACHED_SLOTS`), and requests waiting for one |
 | `Queries` | per tool (C/C++, Rust, Go), the compiles that asked the cache and how many hit. The misses are split by reason, named as in the [per-compile log](../operating/monitoring.md#per-compile-log): `new-key` (never stored; expected for new code or flags), `inputs-changed` (a file the stored compile read has changed, or for Rust an environment variable), `object-gone` (the result was evicted; a store that is too small shows here). Invocations that never ask the cache (`uncacheable`, links that run) are not counted; `Queries:  none` means none yet |
+| `saved` | the compiler time the hits did not spend, as CPU time and as wall-clock time, from what each entry's compile cost when it was stored. A hit counts only if its entry records a cost, so entries stored by an earlier version count as hits but save nothing; the number of timed hits says how many counted. Hits that run in parallel each count in full, so this is machine time saved, not build time. Rust's CPU time can be well above its wall time, because rustc generates code on several threads. Go has no `saved` line |
 | `Entries` | entries in the index, and the pack files holding them |
 | `Main tier`, `Cold tier` | bytes of pack files in each [tier](../operating/store.md), against its budget (`EKACACHED_SIZE`, `EKACACHED_COLD_SIZE`) |
 | `Live` | bytes of stored values (and blocks) still in use, out of all pack bytes. The rest is record framing and entries since replaced, freed when their pack is evicted |
