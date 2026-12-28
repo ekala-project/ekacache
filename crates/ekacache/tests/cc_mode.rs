@@ -373,6 +373,54 @@ fn real_compiles_hit() {
     }
 }
 
+/// One STATS field of the daemon's line.
+fn stats_field(d: &Daemon, name: &str) -> i64 {
+    use std::io::{BufRead, BufReader, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(&d.sock).unwrap();
+    s.write_all(b"STATS\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    line.split_whitespace()
+        .find_map(|f| f.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("{name} in {line:?}"))
+        .parse()
+        .unwrap()
+}
+
+/// Adopted 2026-12-28 (ec-cc-mode.md §Compile cost, ecd-protocol.md §Time saved): a compile
+/// stores what it cost, and its hit adds that to the daemon's time saved.
+#[test]
+fn time_saved_end_to_end() {
+    let Some(d) = daemon("EC_RUST_ECD") else {
+        eprintln!("skipped: EC_RUST_ECD not set");
+        return;
+    };
+    let Some(compiler) = gcc().or_else(clang) else {
+        eprintln!("skipped: no gcc/clang");
+        return;
+    };
+    let w = Work::new(&d);
+    w.write("a.c", "int f(void) { return 1; }\n");
+    let (_, log) = w.ec(rust(), &compiler, &["-c", "a.c"]);
+    assert_eq!(log, row("compiled", "a.c new-key"));
+    assert_eq!(stats_field(&d, "cc_timed"), 0);
+    let (_, log) = w.ec(rust(), &compiler, &["-c", "a.c"]);
+    assert_eq!(log, row("cached", "a.c"));
+    assert_eq!(stats_field(&d, "cc_hits"), 1);
+    assert_eq!(stats_field(&d, "cc_timed"), 1);
+    // the driver waits for cc1 and as, so their CPU time is the compile's
+    let (cpu, wall) = (
+        stats_field(&d, "cc_saved_cpu_us"),
+        stats_field(&d, "cc_saved_wall_us"),
+    );
+    assert!(cpu > 0 && wall > 0, "cpu {cpu} wall {wall}");
+    // a second hit adds the same cost again
+    let (_, log) = w.ec(rust(), &compiler, &["-c", "a.c"]);
+    assert_eq!(log, row("cached", "a.c"));
+    assert_eq!(stats_field(&d, "cc_timed"), 2);
+    assert_eq!(stats_field(&d, "cc_saved_cpu_us"), 2 * cpu);
+}
+
 /// The adopted rules A–D and Q-CC-5.
 #[test]
 fn adopted_rules() {
@@ -636,7 +684,8 @@ fn done_after_the_last_put() {
             .filter(|(_, c)| *c == "PUT")
             .map(|(i, _)| i)
             .collect();
-        let want_puts = if outcome == "compiled" { 4 } else { 3 };
+        // m/ o/ e/ d/ or m/ r/ e/, then t/ (adopted 2026-12-28)
+        let want_puts = if outcome == "compiled" { 5 } else { 4 };
         assert_eq!(puts.len(), want_puts, "{seen:?}");
         assert!(puts.iter().all(|&p| slot < p && p < done), "{seen:?}");
         // ADOPTED 2026-12-08: every PUT sent before any reply was read

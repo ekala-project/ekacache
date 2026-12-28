@@ -132,6 +132,7 @@ fn test_base() {
     let run = |status, text: &str| RunResult {
         status,
         captured: b(text),
+        ..RunResult::default()
     };
     assert!(deterministic(&run(1, "x.c:1: error: foo")));
     assert!(!deterministic(&run(137, "")));

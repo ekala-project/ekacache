@@ -102,7 +102,8 @@ fn manifest_mentions_incbin(store: &Store, text: &[u8], scan: &IncbinScan) -> bo
 }
 
 /// `Lookup(cache, k1, inv)` (`:201-235`): the manifest, k2, then `r/ o/ d/ e/` in one pipelined
-/// exchange.
+/// exchange. Adopted 2026-12-28 (ec-cc-mode.md §Lookup): `t/` goes between `r/` and `o/`, so
+/// ecd sees the compile's cost before the GET that settles the query; ec ignores its reply.
 pub fn lookup(
     client: &mut Client,
     store: &Store,
@@ -125,13 +126,14 @@ pub fn lookup(
     }
     let keys = [
         slot::exit_status(&k2),
+        slot::cost(&k2),
         slot::object(&k2),
         slot::depfile(&k2),
         slot::stderr(&k2),
     ];
     let mut got = client.get_many(&keys).into_iter();
     let mut next = || got.next().flatten();
-    let (status, object, depfile, stderr_text) = (next(), next(), next(), next());
+    let (status, _cost, object, depfile, stderr_text) = (next(), next(), next(), next(), next());
     let mut result = CachedResult::default();
     // only cached failures have an exit status. Q-CC-1: unparsable is 1; the cast truncates as
     // legacy's static_cast<int>
