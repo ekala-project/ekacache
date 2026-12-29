@@ -25,8 +25,9 @@ pub const KEEP_RATIO: f64 = 0.8;
 /// How many bytes [`decode_with`] hands its sink at most at a time: a GET's chunk.
 pub const STEP: usize = 256 << 10;
 
-/// zstd's largest window log on 64-bit hosts.
-const WINDOW_LOG_MAX: u32 = 31;
+/// zstd's largest window log: `ZSTD_WINDOWLOG_MAX_64`, or `ZSTD_WINDOWLOG_MAX_32` on a 32-bit
+/// host, where zstd refuses 31.
+const WINDOW_LOG_MAX: u32 = if usize::BITS == 64 { 31 } else { 30 };
 
 /// Why a delta could not be made or decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +61,8 @@ fn zerr(code: usize) -> Error {
     Error::Zstd(zstd_safe::get_error_name(code))
 }
 
-/// The window log that covers `base` and `target` together: at least 10, at most 31.
+/// The window log that covers `base` and `target` together: at least 10, at most
+/// [`WINDOW_LOG_MAX`].
 #[must_use]
 pub fn window_log(base: usize, target: usize) -> u32 {
     let n = base.saturating_add(target).max(1 << 10);
@@ -215,7 +217,7 @@ mod tests {
         assert_eq!(window_log(512, 513), 11);
         assert_eq!(window_log(1 << 20, 1 << 20), 21);
         assert_eq!(window_log(DELTA_MAX, DELTA_MAX), 28);
-        assert_eq!(window_log(usize::MAX, 1), 31);
+        assert_eq!(window_log(usize::MAX, 1), WINDOW_LOG_MAX);
     }
 
     #[test]
