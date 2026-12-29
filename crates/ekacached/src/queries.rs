@@ -126,9 +126,17 @@ impl Queries {
         let row = &self.saved[tool as usize];
         let sat = |a: &AtomicI64, n: u64| {
             let n = i64::try_from(n).unwrap_or(i64::MAX);
-            let _ = a.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_add(n))
-            });
+            // A CAS loop: `fetch_update` is deprecated on newer toolchains and its
+            // replacement `try_update` is unstable on the one CI pins.
+            let mut v = a.load(Ordering::Relaxed);
+            while let Err(now) = a.compare_exchange_weak(
+                v,
+                v.saturating_add(n),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                v = now;
+            }
         };
         sat(&row[Saved::Timed as usize], 1);
         sat(&row[Saved::CpuUs as usize], cost.cpu_us);
