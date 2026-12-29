@@ -289,8 +289,9 @@ These quirks are kept, though they look unreasonable:
 - **CI** ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) has these jobs: check (fmt,
   clippy, cargo-deny, `check-vectors.sh`, `check-macos.sh`), test and e2e on `ubuntu-24.04` and
   `ubuntu-24.04-arm` (e2e with the Rust ecd, GCC 15 and clang 20), quint (model tests,
-  invariants, trace replay), and macOS on `macos-15` and `macos-15-intel` (the workspace tests
-  with the Rust ecd). The bench and fuzz jobs are nightly only. The difftest job, and the
+  invariants, trace replay), macOS on `macos-15` and `macos-15-intel` (the workspace tests
+  with the Rust ecd), and i686 (`nix-build -A ekacache` for `i686-linux`, which runs the
+  workspace tests). The bench and fuzz jobs are nightly only. The difftest job, and the
   macOS jobs' comparison against the Go jigd, went with `legacy/`.
 - **Testing infrastructure from 12 that was not built as specified:**
   - The `ekacache-testkit` harness (TOML scenarios, recording proxy, fakes) will not be built
