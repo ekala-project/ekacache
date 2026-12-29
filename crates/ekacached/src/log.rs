@@ -120,15 +120,18 @@ pub fn format_line(secs: i64, msg: &[u8]) -> Vec<u8> {
 /// Local calendar time of a Unix second: (year, month, day, hour, minute, second).
 #[allow(unsafe_code)]
 fn local_time(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
-    let time: libc::time_t = secs;
     // SAFETY: `libc::tm` is a plain C struct; all-zero bytes (including a null `tm_zone`) is a
     // valid value of it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the duration of the call, and `localtime_r` is the
-    // reentrant variant that writes only into `tm`.
-    let res = unsafe { libc::localtime_r(&raw const time, &raw mut tm) };
+    // `time_t` is 32 bits on some targets (e.g. i686-linux), so `secs` may not fit.
+    let res = match libc::time_t::try_from(secs) {
+        // SAFETY: both pointers are valid for the duration of the call, and `localtime_r` is
+        // the reentrant variant that writes only into `tm`.
+        Ok(time) => unsafe { libc::localtime_r(&raw const time, &raw mut tm) },
+        Err(_) => std::ptr::null_mut(),
+    };
     if res.is_null() {
-        // out of range for the C library: fall back to UTC arithmetic
+        // out of range for `time_t` or the C library: fall back to UTC arithmetic
         let days = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
         let (year, month, day) = civil_from_days(days);
