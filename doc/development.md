@@ -100,6 +100,7 @@ ITF traces are generated rather than committed (`tests/itf/*/` is ignored). Run
 
 - **check:** fmt, clippy, cargo-deny, `check-vectors` and `check-macos`.
 - **test:** x86_64 and aarch64.
+- **i686:** the package built and tested for i686-linux (32-bit `time_t` and `usize`).
 - **quint:** the model tests, invariants and trace replay.
 - **e2e:** both architectures, with ecd and real compilers (GCC 15, clang 20).
 - **macOS:** macos-15 and macos-15-intel, the workspace tests with ecd.

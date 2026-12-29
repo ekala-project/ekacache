@@ -51,6 +51,19 @@ jobs:
       - name: cargo test (unit, vectors, ported tests)
         run: nix-shell --run 'cargo test --workspace --locked --no-fail-fast'
 
+  # 32-bit (time_t, usize): ec is the compiler wrapper of i686-linux builds too. The package
+  # built natively for i686-linux on an x86_64 runner, which runs the workspace tests and the
+  # static-ec install check; nixpkgs' i686 toolchain is in the binary cache.
+  i686:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: extra-platforms = i686-linux
+      - name: nix-build for i686-linux
+        run: nix-build -A ekacache --arg pkgs 'import <nixpkgs> { system = "i686-linux"; }' --no-out-link
+
   # nixos/test.nix: the NixOS module under systemd, in three VMs (needs KVM)
   nixos:
     runs-on: ubuntu-24.04
