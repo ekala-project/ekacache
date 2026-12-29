@@ -714,7 +714,9 @@ mod tests {
 
     /// §Value encoding (B2): on version 2 a value over `kMaxObjectSize` is not sent; `Put`
     /// returns false and keeps the connection, `PutMany` stops before it. The zeroed buffer is
-    /// mapped lazily and never read, so no 2 GiB is touched.
+    /// mapped lazily and never read, so no 2 GiB is touched. On a 32-bit target no slice is
+    /// that long (`isize::MAX` is 2 GiB - 1), so there is nothing to test.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn v2_put_over_max_object_size_is_not_sent() {
         let big = vec![0u8; usize::try_from(MAX_OBJECT_SIZE).unwrap() + 1];

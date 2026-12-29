@@ -714,6 +714,9 @@ pub(crate) mod tests {
     /// ADOPTED Q-RS-12, with the real toolchain: a proc-macro linked with `-rpath $out/lib` for
     /// two `$out` of different lengths has one id; a changed macro has another. Linked with
     /// `-z separate-code`, x86's default, so that only the string segment's tail moves.
+    /// `ElfDylibId` is defined for ELF64 only, so a 32-bit host's rustc links a proc-macro that
+    /// has none.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn real_proc_macro_in_two_derivations() {
         let have = std::process::Command::new("rustc")

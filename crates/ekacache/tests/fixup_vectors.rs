@@ -125,7 +125,9 @@ const HOST_LD: &str = if cfg!(target_arch = "aarch64") {
     "ld-linux-x86-64.so.2"
 };
 
-/// §Test vectors, *ELF end to end*, with this machine's glibc for `<G>`.
+/// §Test vectors, *ELF end to end*, with this machine's glibc for `<G>`. reloc-fixup rewrites
+/// ELF64 only (§A5. ELF fixup, step 1), so a 32-bit host's gcc links nothing it touches.
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn elf_end_to_end() {
     if !nix_store() {
