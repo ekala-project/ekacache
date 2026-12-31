@@ -192,6 +192,45 @@ fn metrics_show_namespace_stores_and_dropped_puts() {
     }
 }
 
+/// N3 (`ecd-remote.md` §Unread answers): a query GET that misses on a socket counts for each
+/// namespace the socket does not read that holds the key; other keys and hits do not count.
+#[test]
+fn unread_answers_are_counted_per_namespace_and_tool() {
+    let h = start(r#""admin_listen": "127.0.0.1:0", "#);
+    let admin = h.d.wait_line("admin listening on http 127.0.0.1:");
+    let port: u16 = admin.rsplit(':').next().unwrap().parse().unwrap();
+    let mut main = h.d.connect();
+    let mut pr = Client::connect_raw(&h.pr);
+    pr.put(b"m/rs/aa", b"");
+    pr.put(b"m/cc", b"");
+    pr.put(b"o/cc", b"v");
+    assert!(pr.stats().contains(" keys=0 "));
+    // main does not read scratch: two manifest misses scratch would have answered
+    assert_eq!(main.get(b"m/rs/aa"), None);
+    assert_eq!(main.get(b"m/cc"), None);
+    assert_eq!(main.get(b"m/cc"), None);
+    // not a query GET, a key scratch lacks, and a hit: none count
+    assert_eq!(main.get(b"o/cc"), None);
+    assert_eq!(main.get(b"m/other"), None);
+    main.put(b"m/hit", b"");
+    pr.put(b"m/hit", b"");
+    assert!(main.get(b"m/hit").is_some());
+    // the scratch socket reads both, so nothing is unread for it
+    assert_eq!(pr.get(b"m/none"), None);
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+    let mut m = String::new();
+    s.read_to_string(&mut m).unwrap();
+    for want in [
+        "ekacache_local_unread_hits_total{namespace=\"scratch\",tool=\"cc\"} 2\n",
+        "ekacache_local_unread_hits_total{namespace=\"scratch\",tool=\"rustc\"} 1\n",
+        "ekacache_local_unread_hits_total{namespace=\"scratch\",tool=\"go\"} 0\n",
+        "ekacache_local_unread_hits_total{namespace=\"main\",tool=\"cc\"} 0\n",
+    ] {
+        assert!(m.contains(want), "{want:?} not in\n{m}");
+    }
+}
+
 #[test]
 fn local_config_errors() {
     let root = tempfile::tempdir().unwrap();

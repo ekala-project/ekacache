@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::net::NetCtx;
 use crate::queries::{Outcome, Saved, TIMED_TOOLS, Tool};
-use crate::server::Ctx;
+use crate::server::{Ctx, Ns};
 use crate::store::StoreFigures;
 
 /// What the page is rendered from.
@@ -406,6 +406,30 @@ fn local_families(o: &mut String, l: &Ctx) {
             "PUTs dropped on a socket with no write namespace",
             Val::Int(l.puts_denied()),
         );
+        // N3 (ecd-remote.md §Unread answers)
+        let mut f = family(
+            o,
+            "ekacache_local_unread_hits_total",
+            "counter",
+            "query GETs that missed on their socket and that a namespace it does not read holds",
+        );
+        let names = std::iter::once((Ns::Main, &b"main"[..])).chain(
+            l.namespaces
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| (Ns::Extra(i), n.as_slice())),
+        );
+        for (ns, name) in names {
+            for t in Tool::ALL {
+                f.add(
+                    vec![
+                        lab("namespace", &String::from_utf8_lossy(name)),
+                        lab("tool", t.name()),
+                    ],
+                    Val::Int(l.unread(ns, t)),
+                );
+            }
+        }
     }
     // adopted Q-PROTO-9 (2026-12-31, ecd-protocol.md §Limits and timeouts)
     let c = l.conn_figures();

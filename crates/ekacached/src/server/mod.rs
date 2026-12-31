@@ -63,7 +63,7 @@ use crate::identity::Identities;
 use crate::log::Logger;
 use crate::net::timed::{ReadTimeout, Timed};
 use crate::peer::Auth;
-use crate::queries::{Queries, Tracker};
+use crate::queries::{Queries, Tool, Tracker, query_tool};
 use crate::slots::{Acquire, Slots};
 use crate::store::{Body, QueuedPut, Store, ValueReader, is_crc_error, validate_put};
 use crate::upstream::Upstream;
@@ -136,6 +136,10 @@ pub struct Ctx {
     puts: AtomicI64,
     /// PUTs dropped on a socket with no `write` namespace
     puts_denied: AtomicI64,
+    /// N3 (`ecd-remote.md` §Unread answers): per namespace (`main`, then [`Ctx::namespaces`])
+    /// and [`Tool`], the query GETs that missed on their socket and that the namespace,
+    /// unread by that socket, holds
+    unread: Vec<[AtomicI64; 3]>,
     /// §Query outcomes, over every local socket
     pub queries: Queries,
     /// adopted Q-PROTO-9: the cap and timeouts of every local socket
@@ -180,6 +184,7 @@ impl Ctx {
             hits: AtomicI64::new(0),
             puts: AtomicI64::new(0),
             puts_denied: AtomicI64::new(0),
+            unread: Vec::new(),
             queries: Queries::default(),
             limits: LocalLimits::default(),
             conns: AtomicUsize::new(0),
@@ -204,6 +209,26 @@ impl Ctx {
             Ns::Main => &self.store,
             Ns::Extra(i) => self.namespaces.get(i).map_or(&self.store, |(_, s)| s),
         }
+    }
+
+    /// Size the N3 counters for `main` and the declared namespaces; call once
+    /// [`Ctx::namespaces`] is set.
+    pub fn init_unread(&mut self) {
+        self.unread = (0..=self.namespaces.len())
+            .map(|_| Default::default())
+            .collect();
+    }
+
+    /// N3: the query GETs that missed on their socket and that `ns` holds, for `tool`.
+    #[must_use]
+    pub fn unread(&self, ns: Ns, tool: Tool) -> i64 {
+        let i = match ns {
+            Ns::Main => 0,
+            Ns::Extra(i) => i + 1,
+        };
+        self.unread
+            .get(i)
+            .map_or(0, |c| c[tool as usize].load(Ordering::Relaxed))
     }
 
     /// PUTs dropped because their socket has no `write` namespace.
@@ -645,8 +670,42 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
                 break;
             }
         }
+        if found.is_none() {
+            self.count_unread(key).await?;
+        }
         self.query.get(&ctx.queries, key, found.is_some());
         self.reply_get(found).await
+    }
+
+    /// N3 (`ecd-remote.md` §Unread answers): a query GET (`m/`, `go/a/`) that missed counts
+    /// once for each local namespace the socket does not read that holds the key. The lookup
+    /// has no recency effect and never asks the upstream.
+    async fn count_unread(&mut self, key: &[u8]) -> Result<(), Hangup> {
+        let ctx = self.ctx;
+        let Some(tool) = query_tool(key) else {
+            return Ok(());
+        };
+        let access = &self.access;
+        let unread: Vec<(usize, Ns)> = std::iter::once(Ns::Main)
+            .chain((0..ctx.namespaces.len()).map(Ns::Extra))
+            .enumerate()
+            .filter(|(_, ns)| !access.read.contains(ns))
+            .collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let (c, k) = (Arc::clone(ctx), key.to_vec());
+        blocking(move || {
+            for (i, ns) in unread {
+                if c.store_of(ns).contains(&k)
+                    && let Some(counts) = c.unread.get(i)
+                {
+                    counts[tool as usize].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .await
+        .ok_or(Hangup)
     }
 
     /// The value of `key` in `ns` for §Time saved, read again in full: empty if it is gone,
