@@ -270,6 +270,44 @@ impl Read for At<'_> {
     }
 }
 
+/// Read the whole value as it is, checked, without framing it (`ecd-remote.md` §Write-behind,
+/// network version 2, adopted 2026-12-31): in memory below `SPOOL_MIN` bytes, else in a spool
+/// from `spool`. A bad record anywhere fails it (`is_crc_error`), so nothing unchecked is sent;
+/// a value shorter than its length is `UnexpectedEof`. The result is a [`Framed`] only in that
+/// it is bytes ready to send.
+pub fn read_value(
+    mut v: ValueReader,
+    spool: impl FnOnce() -> Result<(File, Vec<u8>), GoErr>,
+) -> io::Result<Framed> {
+    let len = v.len();
+    if len < SPOOL_MIN as u64 {
+        let mut buf = Vec::with_capacity(len as usize);
+        v.read_to_end(&mut buf)?;
+        if buf.len() as u64 != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        return Ok(Framed::Mem(buf));
+    }
+    let (mut file, _name) =
+        spool().map_err(|e| io::Error::other(String::from_utf8_lossy(&e.text()).into_owned()))?;
+    let mut buf = vec![0u8; STEP];
+    let mut total = 0u64;
+    loop {
+        let n = match v.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total += n as u64;
+        file.write_all(&buf[..n])?;
+    }
+    if total != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Framed::Spool { file, len })
+}
+
 /// Read the whole value and frame it: in memory below `SPOOL_MIN` raw bytes, else in a spool
 /// from `spool`. A recipe is sent as its stored blocks, one frame each ([`frame_blocks`]); a
 /// value record is compressed at level 1. Errors of the reader (a CRC mismatch:

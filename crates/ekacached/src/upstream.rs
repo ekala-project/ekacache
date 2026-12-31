@@ -6,7 +6,9 @@
 //!
 //! Network bodies are framed values (§Bodies, B2): fills are decoded before the local PUT
 //! (§Local GET step 3) and uploads are framed at level 1 before their header (§Write-behind),
-//! with [`crate::framing`].
+//! with [`crate::framing`]. Adopted 2026-12-31 (§Bodies, version 2): connections send
+//! `HELLO 2` and keep the version the server answers; at version 2 fills are stored as they
+//! come and uploads are the value read and checked before a connection is taken.
 //!
 //! Every upstream problem becomes a local miss or a dropped upload. Nothing here can fail a
 //! request on the Unix socket.
@@ -48,6 +50,8 @@ type Stream = BufReader<TlsStream<Timed<TcpStream>>>;
 /// One open, authenticated connection to a server.
 struct Conn {
     s: Stream,
+    /// the version the server answered HELLO with: 2 has raw bodies
+    ver: u32,
 }
 
 /// Why an upstream step failed: the text goes into the breaker's log line.
@@ -477,8 +481,10 @@ impl Upstream {
         let tls = self.tls.connect(srv.name.clone(), timed).await?;
         let mut c = Conn {
             s: BufReader::with_capacity(CHUNK, tls),
+            ver: 1,
         };
-        let mut hello = b"HELLO 1\n".to_vec();
+        // ADOPTED (2026-12-31, §Connections): offer version 2, speak what the server answers
+        let mut hello = b"HELLO 2\n".to_vec();
         if let Some(t) = &self.token {
             hello.extend_from_slice(b"AUTH ");
             hello.extend_from_slice(t);
@@ -486,9 +492,11 @@ impl Upstream {
         }
         c.send(&hello).await?;
         let l = c.line().await?;
-        if l != b"OK 1" {
-            return Err(Fail(format!("HELLO: {}", reply_text(&l))));
-        }
+        c.ver = match &l[..] {
+            b"OK 1" => 1,
+            b"OK 2" => 2,
+            _ => return Err(Fail(format!("HELLO: {}", reply_text(&l)))),
+        };
         if self.token.is_some() {
             let l = c.line().await?;
             if !l.starts_with(b"OK ") {
@@ -655,9 +663,13 @@ impl Upstream {
             };
             self.hits.fetch_add(1, Ordering::Relaxed);
             // §Local GET step 3: decode, then the local PUT; a body that does not decode is
-            // `upstream fill <key>: bad value` and a miss
-            let (cx, k) = (Arc::clone(ctx), key.clone());
+            // `upstream fill <key>: bad value` and a miss. ADOPTED (2026-12-31): at version 2
+            // the body is the value
+            let (cx, k, raw) = (Arc::clone(ctx), key.clone(), c.ver >= 2);
             let res = blocking(move || {
+                if raw {
+                    return cx.store.put(&k, n as i64, body);
+                }
                 let (size, body) =
                     crate::framing::decode_body(body, n as i64, || cx.store.create_spool())
                         .map_err(crate::framing::DecodeError::into_goerr)?;
@@ -846,12 +858,13 @@ impl Upstream {
         if srv.uploads_denied.load(Ordering::Relaxed) {
             return;
         }
-        // §Write-behind: read and frame the value first, so that nothing local reaches the
-        // server's breaker
-        let Some(framed) = self.local_framed(ctx, key).await else {
+        // §Write-behind (adopted 2026-12-31): read and check the value first, so that nothing
+        // local reaches the server's breaker; a version-1 connection gets it framed
+        let Some(raw) = self.local_body(ctx, key, false).await else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let mut framed: Option<Arc<Framed>> = None;
         if !Self::admit(srv) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -875,7 +888,21 @@ impl Upstream {
                     }
                 },
             };
-            match self.send_put(conn, key, Arc::clone(&framed)).await {
+            let body = if conn.ver >= 2 {
+                Arc::clone(&raw)
+            } else if let Some(f) = &framed {
+                Arc::clone(f)
+            } else if let Some(f) = self.local_body(ctx, key, true).await {
+                framed = Some(Arc::clone(&f));
+                f
+            } else {
+                // gone or bad since it was read: dropped, the connection kept
+                *slot = Some(conn);
+                drop(slot);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            match self.send_put(conn, key, body).await {
                 Ok((c, line)) => {
                     *slot = Some(c);
                     outcome = Ok(line);
@@ -919,14 +946,20 @@ impl Upstream {
         }
     }
 
-    /// The value from the local store, framed at level 1 (§Write-behind, B2). `None` if it is
-    /// no longer there, its record is bad (the reader logged it and dropped the entry), or
+    /// The value from the local store, framed at level 1 (§Write-behind, B2) or, adopted
+    /// 2026-12-31 for version 2, as it is, read and checked in full. `None` if it is no longer
+    /// there, its record is bad (the reader logged it and dropped the entry), or reading or
     /// framing it failed locally (logged as `upstream upload <key>: <error>`).
-    async fn local_framed(&self, ctx: &Arc<Ctx>, key: &[u8]) -> Option<Arc<Framed>> {
+    async fn local_body(&self, ctx: &Arc<Ctx>, key: &[u8], framed: bool) -> Option<Arc<Framed>> {
         let (cx, k) = (Arc::clone(ctx), key.to_vec());
         let framed = blocking(move || {
             let v = cx.store.get(&k)?;
-            Some(crate::framing::frame_value(v, || cx.store.create_spool()))
+            let spool = || cx.store.create_spool();
+            Some(if framed {
+                crate::framing::frame_value(v, spool)
+            } else {
+                crate::framing::read_value(v, spool)
+            })
         })
         .await
         .flatten()?;
@@ -944,7 +977,8 @@ impl Upstream {
         }
     }
 
-    /// `PUT <key> <n>` and the framed value (`<n>` its length), then the reply line.
+    /// `PUT <key> <n>` and the body (`<n>` its length): framed at version 1, raw at version 2;
+    /// then the reply line.
     async fn send_put(
         &self,
         mut c: Conn,

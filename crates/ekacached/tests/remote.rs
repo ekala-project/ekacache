@@ -334,7 +334,7 @@ const IDENTITIES: &str = r#""identities": [
 fn namespaces_isolate_writers_and_reads_follow_the_list() {
     let srv = Central::start(IDENTITIES);
     let mut ci = srv.connect();
-    ci.send(format!("HELLO 7\nAUTH {CI}\n").as_bytes());
+    ci.send(format!("HELLO 1\nAUTH {CI}\n").as_bytes());
     assert_eq!(ci.line(), "OK 1\n");
     assert_eq!(ci.line(), "OK ci\n");
     assert_eq!(ci.put("o/a", b"from-ci"), "OK\n");
@@ -498,6 +498,46 @@ fn large_values_are_spooled_and_pipelined() {
 
 /// §Bodies (B2): a PUT body that is not a framed value is `ERR badvalue`, logged, nothing is
 /// stored and the connection stays open; a GET reply is framed.
+/// §Bodies, version 2 (adopted 2026-12-31): HELLO 2 or more gets `OK 2` and bodies are raw;
+/// a version-1 connection reads the same values framed and its framed PUTs read back raw; a
+/// server limited to version 1, as one from before it, answers `OK 1`.
+#[test]
+fn version_2_bodies_are_raw() {
+    let srv = Central::start(IDENTITIES);
+    let mut c = srv.connect();
+    c.send(format!("HELLO 7\nAUTH {CI}\n").as_bytes());
+    assert_eq!(c.line(), "OK 2\n");
+    assert_eq!(c.line(), "OK ci\n");
+    // bytes that are not a framed value are fine: no badvalue
+    assert_eq!(c.put_body("o/raw", b"abc"), "OK\n");
+    assert_eq!(c.get_body("o/raw").unwrap(), b"abc");
+    assert_eq!(c.put_body("o/empty", b""), "OK\n");
+    assert_eq!(c.get_body("o/empty").unwrap(), b"");
+    assert_eq!(c.get_body("o/none"), None);
+    // spooled on the way in, streamed in chunks on the way out
+    let big = noise(5 << 20, 3);
+    assert_eq!(c.put_body("o/big", &big), "OK\n");
+    assert!(c.get_body("o/big").unwrap() == big);
+    // pipelined: the replies come in order
+    c.send(b"GET o/raw\nHAS o/big\nGET o/empty\n");
+    assert_eq!(c.reply_body().unwrap(), b"abc");
+    assert_eq!(c.line(), "1\n");
+    assert_eq!(c.reply_body().unwrap(), b"");
+
+    let mut old = srv.session(CI);
+    assert_eq!(old.get("o/raw").unwrap(), b"abc");
+    assert!(old.get("o/big").unwrap() == big);
+    assert_eq!(old.put("o/old", b"framed"), "OK\n");
+    assert_eq!(c.get_body("o/old").unwrap(), b"framed");
+    let f = ident_figures(&srv, "ci");
+    assert_eq!(f.hits, 8);
+
+    srv.ctx.limit_version(1);
+    let mut c = srv.connect();
+    c.send(b"HELLO 2\n");
+    assert_eq!(c.line(), "OK 1\n");
+}
+
 #[test]
 fn bodies_are_framed_values() {
     let srv = Central::start(IDENTITIES);

@@ -60,7 +60,8 @@ To stderr, as `YYYY/MM/DD HH:MM:SS <message>`. See
 
 `ec` and `ecd` talk a line protocol over the socket. The one request that is useful by hand
 is `STATS`; see [Monitoring](../operating/monitoring.md#daemon-statistics). A central server
-speaks the network protocol, version 1, over TLS (ALPN `ekacache/1`) on its network listeners.
+speaks the network protocol, versions 1 and 2, over TLS (ALPN `ekacache/1`) on its network
+listeners.
 
 `ec` opens each connection with `HELLO 2`, and `ecd` answers with the highest version both
 speak, at most 2:
@@ -80,6 +81,16 @@ wiping when `ec` and `ecd` are upgraded at different times:
 - an `ec` that sends a value that is not a valid framed value on version 0 or 1 is
   disconnected, and `ecd` logs `put <key>: bad value`.
 
-The network protocol always carries framed values, so build hosts and central servers from
-before and after the block store work together; see
-[A central cache server](../setup/central-cache.md#connecting-build-hosts).
+The network protocol is negotiated the same way. A build host's `ecd` opens each connection
+to a central server with `HELLO 2`, and the server answers with at most 2:
+
+| Version | Used by | Values on the network |
+|---|---|---|
+| 2 | build hosts and central servers from 2026-12-31 on | raw: no compression on either side |
+| 1 | older build hosts or central servers | framed, as on the socket at version 1 |
+
+So build hosts and central servers of any age work together, in both directions, and the
+central store is the same whichever version wrote it; see
+[A central cache server](../setup/central-cache.md#connecting-build-hosts). Values travel
+inside TLS, which detects any change in transit; each side checks a value against its stored
+checksum before it sends it, and a value that arrives short is dropped.
