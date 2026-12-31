@@ -21,7 +21,7 @@ pub mod chunk;
 mod clock;
 pub mod delta;
 mod demote;
-mod load;
+pub(crate) mod load;
 mod naming;
 mod pack;
 mod queue;
@@ -116,6 +116,9 @@ pub struct StoreConfig {
     /// result keys are write-once: a PUT of one already indexed is dropped (§Write-once
     /// results, adopted 2026-12-14). The local role sets it; the central store does not.
     pub write_once: bool,
+    /// Seals queued under the lock wait for [`Store::run_seal`] instead of running when the
+    /// lock is released (the model replay: `spec/store.qnt` `doSeal`).
+    pub manual_seals: bool,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -144,6 +147,7 @@ impl StoreConfig {
             filter: None,
             queue: QueueLimits::default(),
             write_once: false,
+            manual_seals: false,
         }
     }
 }
@@ -262,6 +266,8 @@ pub(crate) struct Inner {
     pub writer_ids: HashMap<Box<[u8]>, u32>,
     /// keys and live bytes per key prefix (`ecd-remote.md` §Metrics)
     pub prefixes: Prefixes,
+    /// packs whose seal was queued under the write lock, to run once it is released
+    pub seal_queue: Vec<u32>,
 }
 
 /// Most distinct prefixes a store lists; later ones count under [`OTHER_PREFIX`].
@@ -350,6 +356,7 @@ impl Inner {
         let old = self.index.remove(key)?;
         if let Some(p) = self.packs.get_mut(&old.pack) {
             p.live -= i64::from(old.len);
+            p.entries = p.entries.saturating_sub(1);
         }
         self.prefixes.add(key, -1, -i64::from(old.len));
         Some(old)
@@ -360,6 +367,7 @@ impl Inner {
         let old = self.blocks.remove(h)?;
         if let Some(p) = self.packs.get_mut(&old.pack) {
             p.live -= i64::from(old.s);
+            p.entries = p.entries.saturating_sub(1);
         }
         self.block_bytes -= i64::from(old.s);
         self.block_raw_bytes -= i64::from(old.r);
@@ -373,6 +381,10 @@ impl Inner {
         self.blocks.insert(*h, b);
         if let Some(p) = self.packs.get_mut(&b.pack) {
             p.live += i64::from(b.s);
+            p.entries += 1;
+            if p.collects() {
+                p.cands.blocks.push(*h);
+            }
         }
         self.block_bytes += i64::from(b.s);
         self.block_raw_bytes += i64::from(b.r);
@@ -407,6 +419,7 @@ impl Inner {
                 }
                 if let Some(p) = self.packs.get_mut(&old.pack) {
                     p.live -= i64::from(old.len);
+                    p.entries = p.entries.saturating_sub(1);
                 }
                 let old_len = i64::from(old.len);
                 if drop(o.key(), writer) {
@@ -417,6 +430,10 @@ impl Inner {
                 *o.get_mut() = loc;
                 if let Some(p) = self.packs.get_mut(&loc.pack) {
                     p.live += len;
+                    p.entries += 1;
+                    if p.collects() {
+                        p.cands.keys.push(Arc::clone(o.key()));
+                    }
                 }
                 self.prefixes.add(o.key(), 0, len - old_len);
             }
@@ -426,6 +443,10 @@ impl Inner {
                 }
                 if let Some(p) = self.packs.get_mut(&loc.pack) {
                     p.live += len;
+                    p.entries += 1;
+                    if p.collects() {
+                        p.cands.keys.push(Arc::clone(v.key()));
+                    }
                 }
                 self.prefixes.add(v.key(), 1, len);
                 v.insert(loc);
@@ -458,12 +479,16 @@ pub(crate) struct Shared {
     /// §Write-once results (adopted 2026-12-14): whether they are, the PUTs dropped, and the
     /// write-once keys a PUT is storing now
     pub write_once: bool,
+    /// leave queued seals for [`Store::run_seal`] (the model replay)
+    pub manual_seals: bool,
     pub puts_dropped: std::sync::atomic::AtomicI64,
     pub claims: Mutex<std::collections::HashSet<Box<[u8]>>>,
     /// zstd compression contexts for block records, made at open
     pub zpool: zpool::Pool,
     /// PUTs answered but not yet stored (§Put queue)
     pub queue: queue::Queue,
+    /// the demoter has picked a victim and is moving it (its unlinks run after the lock)
+    pub moving: AtomicBool,
     inner: RwLock<Inner>,
     kicker: Kicker,
 }
@@ -613,6 +638,7 @@ pub struct PackSnapshot {
     pub touched: i64,
     pub outstanding: u32,
     pub sealed: bool,
+    pub sealing: bool,
 }
 
 impl Store {
@@ -638,10 +664,12 @@ impl Store {
             dangling: std::sync::atomic::AtomicI64::new(0),
             verify_errors: std::sync::atomic::AtomicI64::new(0),
             write_once: cfg.write_once,
+            manual_seals: cfg.manual_seals,
             puts_dropped: std::sync::atomic::AtomicI64::new(0),
             claims: Mutex::new(std::collections::HashSet::new()),
             zpool: zpool::Pool::new(),
             queue: queue::Queue::new(cfg.queue),
+            moving: AtomicBool::new(false),
             inner: RwLock::new(Inner {
                 totals: vec![0; ntiers],
                 ..Inner::default()
@@ -788,7 +816,27 @@ impl Store {
         if inner.packs.get(&active).is_none_or(|p| p.size == 0) {
             return Ok(());
         }
-        write::rotate(&self.shared, &mut inner, active.wrapping_add(1))
+        let res = write::rotate(&self.shared, &mut inner, active.wrapping_add(1));
+        write::release(&self.shared, inner);
+        res
+    }
+
+    /// The packs whose seal is queued and not yet started (only with `manual_seals`).
+    pub fn queued_seals(&self) -> Vec<u32> {
+        self.shared.read().seal_queue.clone()
+    }
+
+    /// Run the queued seal of pack `id` (only with `manual_seals`; the model replay: `doSeal`):
+    /// write its hint, without the lock. `Ok(false)` if no seal of it was queued.
+    pub fn run_seal(&self, id: u32) -> Result<bool, GoErr> {
+        {
+            let mut inner = self.shared.write();
+            let Some(i) = inner.seal_queue.iter().position(|q| *q == id) else {
+                return Ok(false);
+            };
+            inner.seal_queue.remove(i);
+        }
+        write::run_seal(&self.shared, id).map(|()| true)
     }
 
     /// `moveDown(id)` whatever `victim()` would pick (the model replay: `demote`, `evict`).
@@ -952,10 +1000,14 @@ impl Store {
         write::close_active(&self.shared)
     }
 
-    /// `Wait` (tests): block until no tier has a victim.
+    /// `Wait` (tests): block until no tier has a victim and no move is under way.
     pub fn wait(&self) {
         loop {
-            let busy = demote::victim(&self.shared, &self.shared.write()).is_some();
+            let busy = {
+                let inner = self.shared.write();
+                self.shared.moving.load(Ordering::SeqCst)
+                    || demote::victim(&self.shared, &inner).is_some()
+            };
             if !busy {
                 return;
             }
@@ -1016,6 +1068,7 @@ impl Store {
                         touched: p.touched.load(Ordering::SeqCst),
                         outstanding: p.outstanding,
                         sealed: p.sealed,
+                        sealing: p.sealing,
                     };
                     (*id, snap)
                 })

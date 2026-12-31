@@ -13,7 +13,7 @@ the original C++ and Go implementation (under `legacy/` until commit `86ea083`).
 |---|---|---|---|
 | `slots.qnt` (`slots`) | ecd's job-slot semaphore: grant rule, fewest-held-first fairness, hang-up release | `jigd/slots.go` | `ecd-slots.md` |
 | `slots.qnt` (`slotNesting`) | why a child ec must not take a slot while its parent holds one (`EKACACHE_SLOT`) | `jig/src/process.cc` | `ecd-slots.md`, `environment.md` |
-| `store.qnt` | the bitcask store: packs, hints, index, live accounting, tiers, demotion, reservations with deferred seals, failed writes, torn records, crash/restart | `jigd/store.go`, then `crates/ekacached/src/store/` for Q-STORE-16 | `ecd-store.md` |
+| `store.qnt` | the bitcask store: packs, hints, index, live accounting, tiers, demotion, reservations with deferred and queued seals (written outside the lock), failed writes, torn records, crash/restart | `jigd/store.go`, then `crates/ekacached/src/store/` for Q-STORE-16 | `ecd-store.md` |
 | `blocks.qnt` | the block store: spans, block and recipe records, the block index, reuse at reserve, dangling recipes, torn spans and tails, eviction, crash/restart | new in the port (B2) | `ecd-store.md` |
 | `ecd_protocol.qnt` | the line protocol per connection: pipelining, reply shapes, hang up on malformed input | `jigd/main.go` | `ecd-protocol.md` |
 | `twokey.qnt` | soundness of the two-key (k1 manifest → k2 artifacts) cache, absent-path tracking | `jig/src/manifest.cc`, `cc_mode.cc` | `ec-keys.md`, `ec-cc-mode.md` |

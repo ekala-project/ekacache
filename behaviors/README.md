@@ -182,6 +182,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | ecd counts the query GETs (`m/`, `go/a/`) that missed on a local socket and that a local namespace the socket does not read holds, as `ekacache_local_unread_hits_total{namespace,tool}`: what trusted builds lose to the separation (phase N3) | ecd-remote.md §Unread answers, §Metrics | replies, STATS and other counters unchanged; one more metric family with local sockets |
 | Strict pack names: a pack is only a file named exactly `%06d.pack` of its id, any number of digits, so ids above 999 999 are loaded and counted; other names (`42.pack`, `0000042.pack`, `000042.pack.pack`) are foreign files, never opened, deleted or counted towards the next id (Q-STORE-3, Q-STORE-9) | ecd-store.md §Directory layout and naming, §OpenStore, Q-STORE-3, Q-STORE-9 | file formats unchanged; a stray file no longer deletes a live hint |
 | A pack whose load fails leaves nothing registered (not in `packs`, the index or its tier's total; the entries it had replaced come back), and every pack name counts towards the next id, so one unreadable or unwritable pack no longer stops the daemon from starting or blocks demotion (Q-STORE-4) | ecd-store.md §OpenStore, §load, Q-STORE-4 | file formats unchanged; a slower tier's copy of a failed pack is loaded instead of deleted |
+| Rotation creates the new pack before the old one is sealed, so a failed create writes no hint and changes nothing (Q-STORE-11); a seal is queued under the store lock and its hint built from the pack's own entries, then the fsyncs, the hint write and the rename run without the lock, and eviction and demotion unlink files after releasing it; a seal error is logged and retried at the next rotation (Q-STORE-12; implementation/16 D1) | ecd-store.md §Hint file format, §Put, §Seal, §Rotate, §moveDown, §Close, Q-STORE-7, Q-STORE-11, Q-STORE-12; `spec/store.qnt` `sealing`, `doSeal` | file formats unchanged; a hint may list an entry dropped while it was being written, which its first GET checks again |
 
 ## Proposed changes awaiting sign-off
 
@@ -190,7 +191,6 @@ the current behaviour.
 
 | Area | Quirks | Change | Compatibility cost |
 |---|---|---|---|
-| store | Q-STORE-11 | no stale hint after a failed rotation | none |
 | keys | Q-KEY-6, Q-CC-3 | absent tracking inside the store and for GCC | fewer hits, more soundness |
 | keys | Q-RS-2, -4 | rustc: MaskOut, empty blobs | rustc keys change |
 | keys | Q-CC-6 | narrower build-system depfile detection | cc behaviour change |

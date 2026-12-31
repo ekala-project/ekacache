@@ -1,24 +1,29 @@
 //! Writing: `Put` as reserve, write and publish; `rotate`, `seal` (deferred while a pack has
 //! reservations), and the active pack at `Close` (`ecd-store.md` §Put, §Seal, §Rotate,
-//! §Close; adopted Q-STORE-1, Q-STORE-2, Q-STORE-7, Q-STORE-16; Q-STORE-11, Q-STORE-12 kept;
-//! `spec/store.qnt` actions `doReserve`, `doWrite`, `doPublish`, `doFail`). This module writes
-//! value records (`putValue`) and holds the steps a span shares with them (`reserveRange`,
-//! `publish`'s failure path, `indexKey`); `spans` writes values longer than `INLINE_MAX` (B2).
-//! It also drops a PUT of a result that is already stored (§Write-once results, adopted
-//! 2026-12-14).
+//! §Close; adopted Q-STORE-1, Q-STORE-2, Q-STORE-7, Q-STORE-11, Q-STORE-16, and the seal
+//! outside the lock, 2026-12-31; Q-STORE-12 by per-pack candidates; `spec/store.qnt` actions
+//! `doReserve`, `doWrite`, `doPublish`, `doFail`, `doSeal`). This module writes value records
+//! (`putValue`) and holds the steps a span shares with them (`reserveRange`, `publish`'s
+//! failure path, `indexKey`); `spans` writes values longer than `INLINE_MAX` (B2). It also
+//! drops a PUT of a result that is already stored (§Write-once results, adopted 2026-12-14).
 //!
 //! The pack's size moves at reserve time, so later reservations go after this one while its
 //! value is still being written. The record's head (magic, lengths, time, writer, key) is
 //! written under the lock, so the bytes before any later record always have valid lengths and a
 //! scan can step over a record that was never finished. The CRC is written last.
+//!
+//! A seal is queued under the write lock ([`queue_seal`]) and run once the lock is released
+//! ([`release`]): its hint is built from the pack's candidates under the shared lock, then the
+//! pack and hint are fsynced and the hint renamed into place with no lock held, and the pack is
+//! marked sealed under the write lock. A GET never waits for the fsyncs or the hint write.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use super::pack::{Loc, Pack};
+use super::pack::{Cands, Loc, Pack};
 use super::record::{
     HINT_MAGIC, KIND_RECIPE, KIND_VALUE, MAGIC, MAGIC_DEAD, REC_HEADER, push_hint_block,
     push_hint_entry, record_head,
@@ -82,75 +87,106 @@ pub(crate) fn read_body(s: &Shared, size: i64, r: &mut impl Read) -> Result<Body
     Ok(Body::Spool { file, name })
 }
 
-/// When this PUT is about to rotate, flush the active pack's data to disk before the write lock
-/// is taken, so that the fsync in `seal` (adopted Q-STORE-7), which runs under the write lock,
-/// finds little left to write and GETs are not stalled behind up to a whole pack of writeback.
-///
-/// This changes no bytes and no ordering: `seal` still fsyncs the pack before the hint is
-/// written, and that fsync is what the durability guarantee rests on. The sync here goes
-/// through a fresh descriptor and its result is ignored: Linux reports a writeback error to
-/// every open file description, so the pack's own descriptor still sees it in `seal`, which
-/// then fails as before. Nothing here is visible on success or failure.
-pub(crate) fn presync_before_rotate(s: &Shared, rec_len: i64) {
-    let path = {
-        let inner = s.read();
-        if inner.closed {
-            return;
-        }
-        let Some(p) = inner.active.and_then(|id| inner.packs.get(&id)) else {
-            return;
-        };
-        // the same test as `put`, which repeats it under the write lock
-        if !(p.size + rec_len > s.pack_limit && p.size > 0) {
-            return;
-        }
-        p.path.clone()
-    };
-    if let Ok(f) = gofs::open(&path) {
-        let _ = f.sync_data();
-    }
-}
-
-/// `rotate(id)`: seal the active pack unless it has reservations (an error changes nothing),
-/// try again any older pack whose deferred seal failed, then create the new one in tier 0 with
-/// `O_EXCL` (Q-STORE-3, Q-STORE-4, Q-STORE-11: an existing file fails this).
+/// `rotate(id)`: create the new active pack in tier 0 with `O_EXCL` first, so that a failure
+/// changes nothing (adopted Q-STORE-11); then queue the seal of the old active pack unless it
+/// has reservations, and again of any older pack whose deferred seal failed. The seals run
+/// once the write lock is released ([`release`]); a seal error is logged and the pack stays
+/// unsealed until the next rotation.
 pub(crate) fn rotate(s: &Shared, inner: &mut Inner, id: u32) -> Result<(), GoErr> {
-    if let Some(active) = inner.active
-        && inner.packs.get(&active).is_some_and(|p| p.outstanding == 0)
-    {
-        seal(s, inner, active)?;
-    }
-    let retry: Vec<u32> = inner
-        .packs
-        .iter()
-        .filter(|(pid, p)| Some(**pid) != inner.active && p.outstanding == 0 && !p.sealed)
-        .map(|(pid, _)| *pid)
-        .collect();
-    for pid in retry {
-        if let Err(e) = seal(s, inner, pid) {
-            log_seal_error(s, pid, &e);
-        }
-    }
     let path = s.name(0, id, "pack");
+    // ADOPTED Q-STORE-11: the new pack before any seal, so a failed create leaves no hint
     let file = gofs::create_excl(&path, 0o644)?;
     // being written counts as recent
     let now = s.now();
+    let old = inner.active;
     inner.packs.insert(id, Pack::new(0, path, file, 0, now));
     inner.active = Some(id);
+    let retry: Vec<u32> = inner
+        .packs
+        .iter()
+        .filter(|(pid, p)| {
+            Some(**pid) != inner.active && p.outstanding == 0 && !p.sealed && !p.sealing
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    // the old active pack is among them unless it has reservations in flight
+    debug_assert!(old.is_none_or(|o| retry.contains(&o) || inner.packs[&o].outstanding > 0));
+    for pid in retry {
+        queue_seal(inner, pid);
+    }
     Ok(())
 }
 
-/// `seal(p)`: write the hint for a pack that will not grow any more: `EKH2`, then an entry for
-/// each index entry and each block entry in the pack. Adopted Q-STORE-1: the entries are
-/// sorted by record offset. Adopted Q-STORE-7: fsync the pack, write
-/// `%06d.hint.tmp`, flush, fsync it, close, rename it to `%06d.hint`, fsync the directory.
-/// Q-STORE-12 kept: the entries come from a walk of the whole index under the write lock.
+/// Queue the seal of pack `id`, which is no longer active and has no reservation: from now on
+/// it is `sealing`, nothing more is indexed into it, and it is not a victim until sealed.
+pub(crate) fn queue_seal(inner: &mut Inner, id: u32) {
+    let Some(p) = inner.packs.get_mut(&id) else {
+        return;
+    };
+    if p.sealed || p.sealing {
+        return;
+    }
+    p.sealing = true;
+    inner.seal_queue.push(id);
+}
+
+/// Release the write lock, then run the seals queued under it (in this thread, one after the
+/// other), logging each failure as `pack %06d: <err>`. With `manual_seals` they stay queued.
+pub(crate) fn release(s: &Shared, mut inner: std::sync::RwLockWriteGuard<'_, Inner>) {
+    if inner.seal_queue.is_empty() || s.manual_seals {
+        return;
+    }
+    let ids = std::mem::take(&mut inner.seal_queue);
+    drop(inner);
+    for id in ids {
+        if let Err(e) = run_seal(s, id) {
+            log_seal_error(s, id, &e);
+        }
+    }
+}
+
+/// `seal(p)` for a pack whose seal was queued: build its hint under the shared lock, write it
+/// with no lock held, then mark the pack sealed (or, on an error, no longer sealing: it stays
+/// unsealed and the next rotation tries again).
+pub(crate) fn run_seal(s: &Shared, id: u32) -> Result<(), GoErr> {
+    let job = hint_job(&s.read(), id);
+    let Some(job) = job else {
+        return Ok(());
+    };
+    let res = write_hint(s, &job);
+    let mut inner = s.write();
+    if let Some(p) = inner.packs.get_mut(&id) {
+        p.sealing = false;
+        if res.is_ok() {
+            p.sealed = true;
+            p.cands = Cands::default();
+        }
+    }
+    // a sealed pack may be a victim now
+    kick_if_over(s, &inner);
+    res
+}
+
+/// `seal(p)` all at once, with the write lock held: at open, where nothing waits for it.
 pub(crate) fn seal(s: &Shared, inner: &mut Inner, id: u32) -> Result<(), GoErr> {
-    write_hint(s, inner, id)?;
+    if let Some(job) = hint_job(inner, id) {
+        write_hint(s, &job)?;
+    }
     if let Some(p) = inner.packs.get_mut(&id) {
         p.sealed = true;
+        p.sealing = false;
+        p.cands = Cands::default();
     }
     Ok(())
+}
+
+/// A hint built under a lock, to be written without one.
+pub(crate) struct HintJob {
+    tier: usize,
+    id: u32,
+    file: Arc<File>,
+    path: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 /// One entry of a hint, before it is encoded.
@@ -159,38 +195,52 @@ enum Entry<'a> {
     Block(&'a super::Hash, &'a super::Bloc),
 }
 
-fn write_hint(s: &Shared, inner: &Inner, id: u32) -> Result<(), GoErr> {
-    let Some(pack) = inner.packs.get(&id) else {
-        return Ok(());
-    };
-    let tier = pack.tier;
-    gofs::fsync(&pack.file, &pack.path)?;
-    // Q-STORE-12: walks of the whole index and block index under the write lock
-    let mut entries: Vec<(u64, Entry<'_>)> = inner
-        .index
-        .iter()
-        .filter(|(_, l)| l.pack == id)
-        .map(|(k, l)| (rec_offset(inner, k, l), Entry::Key(&k[..], l)))
-        .chain(
-            inner
-                .blocks
-                .iter()
-                .filter(|(_, b)| b.pack == id)
-                .map(|(h, b)| (u64::from(b.off), Entry::Block(h, b))),
-        )
-        .collect();
+/// The hint of pack `id` as the index stands: `EKH2`, then an entry for each index entry and
+/// each block entry that points into the pack, sorted by record offset (adopted Q-STORE-1).
+/// The entries come from the pack's candidates (Q-STORE-12: no walk of the whole index); if
+/// they do not account for every entry of the pack, from a walk after all.
+fn hint_job(inner: &Inner, id: u32) -> Option<HintJob> {
+    let pack = inner.packs.get(&id)?;
+    let mut entries: Vec<(u64, Entry<'_>)> = Vec::new();
+    for k in &pack.cands.keys {
+        if let Some((k, l)) = inner.index.get_key_value(&k[..])
+            && l.pack == id
+        {
+            entries.push((rec_offset(inner, k, l), Entry::Key(&k[..], l)));
+        }
+    }
+    for h in &pack.cands.blocks {
+        if let Some((h, b)) = inner.blocks.get_key_value(h)
+            && b.pack == id
+        {
+            entries.push((u64::from(b.off), Entry::Block(h, b)));
+        }
+    }
     entries.sort_unstable_by_key(|e| e.0);
-    let tmp = s.name(tier, id, "hint.tmp");
-    let file = gofs::create(&tmp)?;
-    let mut w = BufWriter::with_capacity(1 << 20, &file);
-    w.write_all(&HINT_MAGIC)
-        .map_err(|e| GoErr::path("write", &tmp, &e))?;
-    let mut entry = Vec::with_capacity(64);
+    // a key or block indexed twice into the pack is one entry, at one offset
+    entries.dedup_by_key(|e| e.0);
+    if entries.len() as u64 != pack.entries {
+        entries = inner
+            .index
+            .iter()
+            .filter(|(_, l)| l.pack == id)
+            .map(|(k, l)| (rec_offset(inner, k, l), Entry::Key(&k[..], l)))
+            .chain(
+                inner
+                    .blocks
+                    .iter()
+                    .filter(|(_, b)| b.pack == id)
+                    .map(|(h, b)| (u64::from(b.off), Entry::Block(h, b))),
+            )
+            .collect();
+        entries.sort_unstable_by_key(|e| e.0);
+    }
+    let mut bytes = Vec::with_capacity(4 + entries.len() * 64);
+    bytes.extend_from_slice(&HINT_MAGIC);
     for (rec_off, e) in entries {
-        entry.clear();
         match e {
             Entry::Key(key, l) => push_hint_entry(
-                &mut entry,
+                &mut bytes,
                 if l.recipe { KIND_RECIPE } else { KIND_VALUE },
                 rec_off,
                 key,
@@ -198,20 +248,33 @@ fn write_hint(s: &Shared, inner: &Inner, id: u32) -> Result<(), GoErr> {
                 l.time,
                 inner.writer(l.writer),
             ),
-            Entry::Block(h, b) => push_hint_block(&mut entry, rec_off, b.s, b.r, b.flags, h),
+            Entry::Block(h, b) => push_hint_block(&mut bytes, rec_off, b.s, b.r, b.flags, h),
         }
-        // a write error is reported once, as Go's sticky bufio error would be at Flush; the
-        // temp file is left behind
-        w.write_all(&entry)
-            .map_err(|e| GoErr::path("write", &tmp, &e))?;
     }
-    w.flush().map_err(|e| GoErr::path("write", &tmp, &e))?;
-    drop(w);
+    Some(HintJob {
+        tier: pack.tier,
+        id,
+        file: Arc::clone(&pack.file),
+        path: pack.path.clone(),
+        bytes,
+    })
+}
+
+/// Write a hint built by [`hint_job`] (adopted Q-STORE-7): fsync the pack, write
+/// `%06d.hint.tmp`, fsync it, close, rename it to `%06d.hint`, fsync the directory. A write error
+/// leaves the temp file behind, as Go's sticky bufio error at Flush did.
+fn write_hint(s: &Shared, job: &HintJob) -> Result<(), GoErr> {
+    gofs::fsync(&job.file, &job.path)?;
+    let tmp = s.name(job.tier, job.id, "hint.tmp");
+    let file = gofs::create(&tmp)?;
+    (&file)
+        .write_all(&job.bytes)
+        .map_err(|e| GoErr::path("write", &tmp, &e))?;
     gofs::fsync(&file, &tmp)?;
     drop(file);
-    let hint = s.name(tier, id, "hint");
+    let hint = s.name(job.tier, job.id, "hint");
     gofs::rename(&tmp, &hint)?;
-    gofs::fsync_dir(&s.tiers[tier].dir)
+    gofs::fsync_dir(&s.tiers[job.tier].dir)
 }
 
 /// The offset of the record an index entry points into.
@@ -226,28 +289,49 @@ fn log_seal_error(s: &Shared, id: u32, e: &GoErr) {
     s.log.log(&msg);
 }
 
-/// The end of `Close`: wait for the reservations still being written, then seal the active
-/// pack, or (adopted Q-STORE-2) delete it if it is empty.
+/// The end of `Close`: wait for the reservations still being written and the seals other
+/// threads are running, then seal the active pack, or (adopted Q-STORE-2) delete it if it is
+/// empty. Seals still queued (`manual_seals`) run here too.
 pub(crate) fn close_active(s: &Shared) -> Result<(), GoErr> {
     let mut inner = loop {
         let inner = s.write();
-        if inner.packs.values().all(|p| p.outstanding == 0) {
+        let idle = inner
+            .packs
+            .iter()
+            .all(|(id, p)| p.outstanding == 0 && (!p.sealing || inner.seal_queue.contains(id)));
+        if idle {
             break inner;
         }
         drop(inner);
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
-    let Some(active) = inner.active else {
-        return Ok(());
+    let queued = std::mem::take(&mut inner.seal_queue);
+    let active = match inner.active {
+        Some(active) => match inner.packs.get(&active) {
+            Some(p) if p.size == 0 => {
+                let _ = gofs::remove(&p.path);
+                inner.packs.remove(&active);
+                inner.active = None;
+                None
+            }
+            Some(_) => {
+                if let Some(p) = inner.packs.get_mut(&active) {
+                    p.sealing = !p.sealed;
+                }
+                Some(active)
+            }
+            None => None,
+        },
+        None => None,
     };
-    match inner.packs.get(&active) {
-        Some(p) if p.size == 0 => {
-            let _ = gofs::remove(&p.path);
-            inner.packs.remove(&active);
-            inner.active = None;
-            Ok(())
+    drop(inner);
+    for id in queued {
+        if let Err(e) = run_seal(s, id) {
+            log_seal_error(s, id, &e);
         }
-        Some(_) => seal(s, &mut inner, active),
+    }
+    match active {
+        Some(id) => run_seal(s, id),
         None => Ok(()),
     }
 }
@@ -490,13 +574,15 @@ pub(crate) fn reserve(
     }
     let head_len = REC_HEADER + writer.len() + key.len();
     let rec_len = head_len as i64 + size;
-    presync_before_rotate(s, rec_len);
     let mut inner = s.write();
     let mut head = Vec::new();
     let r = reserve_range(s, &mut inner, rec_len, writer, |time| {
         head = record_head(MAGIC, time, writer, key, size as u32);
         head.clone()
-    })?;
+    });
+    // a rotation queued the old pack's seal: it runs once the lock is released
+    release(s, inner);
+    let r = r?;
     Ok(Reservation {
         pack: r.pack,
         file: r.file,
@@ -524,9 +610,9 @@ pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
     if let Some(err) = failed {
         let rec_len = r.head.len() as i64 + r.size;
         let range = (r.pack, &*r.file, &r.path[..], r.at, rec_len);
-        return Err(publish_failed(
-            s, &mut inner, range, MAGIC_DEAD, &r.key, n, r.size, err,
-        ));
+        let e = publish_failed(s, &mut inner, range, MAGIC_DEAD, &r.key, n, r.size, err);
+        release(s, inner);
+        return Err(e);
     }
     let loc = Loc {
         pack: r.pack,
@@ -537,8 +623,10 @@ pub(crate) fn publish(s: &Shared, w: Written) -> Result<(), GoErr> {
         recipe: false,
     };
     index(s, &mut inner, &r.key, loc);
-    seal_if_done(s, &mut inner, r.pack);
+    seal_if_done(&mut inner, r.pack);
     kick_if_over(s, &inner);
+    // a last publish queued its pack's seal: it runs once the lock is released
+    release(s, inner);
     Ok(())
 }
 
@@ -576,7 +664,7 @@ pub(crate) fn publish_failed(
     } else {
         let _ = gofs::write_all_at(file, path, &dead, at);
     }
-    seal_if_done(s, inner, pack);
+    seal_if_done(inner, pack);
     // the pack may have just become a victim
     kick_if_over(s, inner);
     let mut msg = b"put ".to_vec();
@@ -602,14 +690,14 @@ pub(crate) fn index(s: &Shared, inner: &mut Inner, key: &[u8], loc: Loc) {
     inner.index_later(key.into(), loc, |k, w| s.purged(k, w, loc.time), true);
 }
 
-/// Seal `id` if it is not the active pack, has no reservations left and has no hint yet (or
-/// delete it if it is empty). A failure is logged; the next rotation tries again.
-pub(crate) fn seal_if_done(s: &Shared, inner: &mut Inner, id: u32) {
+/// Queue the seal of `id` if it is not the active pack, has no reservations left and has no
+/// hint yet (or delete it if it is empty). It runs once the lock is released ([`release`]).
+pub(crate) fn seal_if_done(inner: &mut Inner, id: u32) {
     let ready = inner.active != Some(id)
         && inner
             .packs
             .get(&id)
-            .is_some_and(|p| p.outstanding == 0 && !p.sealed);
+            .is_some_and(|p| p.outstanding == 0 && !p.sealed && !p.sealing);
     if !ready {
         return;
     }
@@ -622,7 +710,5 @@ pub(crate) fn seal_if_done(s: &Shared, inner: &mut Inner, id: u32) {
         inner.packs.remove(&id);
         return;
     }
-    if let Err(e) = seal(s, inner, id) {
-        log_seal_error(s, id, &e);
-    }
+    queue_seal(inner, id);
 }

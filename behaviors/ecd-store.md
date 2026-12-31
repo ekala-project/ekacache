@@ -177,7 +177,8 @@ Examples:
 ## Hint file format
 
 A hint lists the index entries and block entries that pointed into its pack **at the moment it
-was sealed**, with no values. It starts with the 4 bytes `EKH2` (`45 4B 48 32`); a hint file
+was sealed** (since 2026-12-31: when its entries were collected, just before the hint is
+written without the lock, §Seal), with no values. It starts with the 4 bytes `EKH2` (`45 4B 48 32`); a hint file
 that does not is ignored, as if it did not exist (§load). Then come entries, each starting with
 a u8 kind:
 
@@ -202,7 +203,8 @@ loc    = { pack: u32, off: u32 /* offset of the VALUE (or recipe) in the pack */
 bloc   = { pack: u32, off: u32 /* offset of the block RECORD */, s: u32, r: u32, flags: u8 }
 pack   = { id: u32, tier: int, file: fd, size: i64, live: i64,
            used: atomic i64 /* unix ns of last read */, touched: atomic i64 /* mtime as last set */,
-           outstanding: u32 /* reservations not yet published */, sealed: bool /* has its hint */ }
+           outstanding: u32 /* reservations not yet published */, sealed: bool /* has its hint */,
+           sealing: bool /* its seal is queued or running (2026-12-31) */ }
 Tier   = { Dir, Budget: i64, total: i64 }
 Store  = { tiers, index: map<bytes, loc>, blocks: map<hash[32], bloc>, packs: map<u32, pack>,
            active: pack, closed: bool, demote: channel(cap 1), mu: RWMutex }
@@ -354,8 +356,9 @@ decodes to its block, and a read needs only the record's CRC to know it still ho
 (§Integrity). A frame that does not decode back is not an error: the block is stored raw, as an
 incompressible one is. A block a PUT reuses is not checked again.
 
-`sealIfDone(p)`: if `p` is not the active pack, has `outstanding == 0` and is not sealed, seal
-it (§Seal); a seal error is logged as `pack %06d: <err>` and the pack stays unsealed. A pack
+`sealIfDone(p)`: if `p` is not the active pack, has `outstanding == 0` and is neither sealed
+nor sealing, queue its seal (§Seal), which runs once the publish releases the lock; a seal
+error is logged as `pack %06d: <err>` and the pack stays unsealed. A pack
 whose only reservations all failed and were given back (`size == 0`) is deleted instead of
 sealed, as an empty active pack is at Close (adopted Q-STORE-2).
 
@@ -518,28 +521,65 @@ Q-STORE-1). The record offset of an index entry is `loc.off − 25 − w − k`.
 function then flushes, closes, and renames the file to `%06d.hint`. Write errors show up at
 Flush (Go's bufio errors are sticky), and Flush, Close and Rename errors are returned. On a
 Flush error the temp file stays behind. Nothing is fsynced, neither the file nor the
-directory (the Rust port fsyncs, adopted Q-STORE-7). Seal walks the **whole** index while holding the lock (Q-STORE-12).
+directory (the Rust port fsyncs, adopted Q-STORE-7). In Go, seal runs under the lock and walks
+the **whole** index (Q-STORE-12).
+
+**Seal outside the lock** (adopted 2026-12-31). A seal is queued, under the write lock, by a
+rotation or by `sealIfDone`; from then on the pack is `sealing`. It runs as soon as the thread
+that queued it releases the lock:
+
+```
+queueSeal(p):            # under mu (exclusive); p is not active, outstanding == 0
+    p.sealing = true
+runSeal(p):              # once the lock is released
+    under mu (shared): hint = EKH2 + the entries of p, sorted by record offset
+    without the lock:  fsync(p.file); write %06d.hint.tmp; fsync it; close;
+                       rename it to %06d.hint; fsync the tier directory
+    under mu (exclusive): p.sealing = false; on success p.sealed = true, else log
+                          "pack %06d: <err>" (the pack stays unsealed, and the next rotation
+                          queues its seal again); kick if tier 0 is over budget
+```
+
+- **A GET never waits for a seal.** Under the lock a seal only marks the pack, then reads the
+  entries of that one pack (not the whole index: the store keeps, for each unsealed pack, the
+  keys and hashes indexed into it, and walks the index only if those do not account for every
+  entry of the pack). The fsyncs and the hint write hold no lock.
+- **What the hint lists.** The entries of the pack when they are read under the shared lock.
+  Nothing is indexed into a sealing pack, so an entry indexed afterwards is never missing; one
+  dropped afterwards (a newer record of the key, a bad record, a dangling recipe, a purge) may
+  still be listed. At load such an entry loses to the newer record as before, and a dropped
+  one is checked again by its first GET.
+- **Crash safety.** A pack has a hint only after the pack and the hint were fsynced and the
+  hint was renamed into place, so a crash before that leaves a pack without a hint (or with a
+  `.hint.tmp`), which the next start scans (§load).
+- **A sealing pack is not a victim** (§victim requires `sealed`), so its files are not moved
+  or deleted while the hint is written. The kick after the seal lets the demoter take it.
+- Close waits for seals other threads are running, then runs the seal of the active pack the
+  same way (§Close).
 
 ### Rotate
 
-`rotate(id)` (`store.go:227-242`):
+`rotate(id)` (`store.go:227-242`), as the Rust port does it since 2026-12-31 (adopted Q-STORE-11
+and the seal outside the lock):
 
 ```
-if active != nil and active.outstanding == 0: seal(active)   # error -> return it, nothing changes
-for p in packs where p != active, p.outstanding == 0, not p.sealed:
-    seal(p)                                          # a deferred seal that failed: log "pack %06d: <err>"
-file = open(tiers[0].Dir/%06d.pack(id), O_RDWR|O_CREAT|O_EXCL, 0644)   # error -> return it
+file = open(tiers[0].Dir/%06d.pack(id), O_RDWR|O_CREAT|O_EXCL, 0644)   # error -> return it, nothing changes
+old = active
 active = { id, tier 0, file, size 0, live 0, used = touched = now }
 packs[id] = active
+for p in packs where p != active, p.outstanding == 0, not p.sealed, not p.sealing:
+    queueSeal(p)          # the old active pack, and any pack whose deferred seal failed
 ```
 
-An active pack with reservations still in flight is not sealed by the rotation: the publish
-that ends its last reservation seals it (§Put, `sealIfDone`). Until then it is unsealed, is not
-a victim, and a crash leaves it to be scanned.
+Go sealed the old active pack first (an error returned, nothing changed) and created the new
+one after it (Q-STORE-11). An active pack with reservations still in flight is not sealed by
+the rotation: the publish that ends its last reservation queues its seal (§Put,
+`sealIfDone`). Until it is sealed a pack is not a victim, and a crash leaves it to be scanned.
 
-`O_EXCL` means an existing file with that name makes rotate fail. This can make startup fatal
-or block writes (Q-STORE-3, Q-STORE-4, Q-STORE-11). The active pack is always in tier 0 and
-never has a hint while the daemon runs normally.
+`O_EXCL` means an existing file with that name makes rotate fail, and the PUT that rotated
+fails with it. Since adopted Q-STORE-3 and Q-STORE-4, `last` counts every pack file, so this
+needs a file created behind the daemon's back. The active pack is always in tier 0 and never
+has a hint while the daemon runs normally.
 
 ## Reading
 
@@ -872,15 +912,26 @@ return none
 
 ### moveDown(p)
 
-The last tier evicts (`store.go:391-405`). Everything below runs under `mu`:
+The last tier evicts (`store.go:391-405`). In Go everything ran under `mu`, walked the whole
+index and removed the files under the lock. Since 2026-12-31 (adopted with the seal outside the
+lock):
 
 ```
-delete every index entry with pack == p.id        # walks the whole index
-delete every block entry with pack == p.id        # walks the whole block index (B2)
-remove .pack and .hint                            # errors ignored
+read p's hint, without the lock                   # the keys and hashes it lists
+lock mu
+live = p.live
+delete every index entry with pack == p.id        # those the hint lists; if any entry of p is
+delete every block entry with pack == p.id        #   left, the whole index and block index (B2)
 delete packs[p.id]; tiers[last].total -= p.size
-log "evicted pack %06d (%d MiB, %d MiB live)" (p.size>>20, p.live>>20)
+unlock
+remove .pack and .hint                            # without the lock; errors ignored
+log "evicted pack %06d (%d MiB, %d MiB live)" (p.size>>20, live>>20)
 ```
+
+The files are unlinked after the pack has left `packs` and the index, so nothing can find it
+any more, and readers keep their descriptors. A crash between the unlock and the unlink leaves
+the files, and the next start loads the pack again: its keys come back as if eviction had not
+happened (as Q-STORE-8 brings older records back).
 
 Older records of the same keys in other packs are **not** re-indexed. Those keys miss until a
 restart brings them back (Q-STORE-8). Recipes in other packs that name an evicted block are left
@@ -898,10 +949,13 @@ chtimes(to/%06d.pack, atime unchanged, mtime = p.used)   # error ignored
 lock mu
 p.file = file; p.tier = from+1
 tiers[from].total -= p.size; tiers[from+1].total += p.size
-remove from/%06d.pack, from/%06d.hint              # errors ignored
-log "demoted pack %06d to %s (%d MiB, %d MiB live)" (id, to, size>>20, live>>20)
 unlock
+remove from/%06d.pack, from/%06d.hint              # errors ignored; without the lock (2026-12-31)
+log "demoted pack %06d to %s (%d MiB, %d MiB live)" (id, to, size>>20, live>>20)
 ```
+
+Go removed the old files and logged under the lock. A crash between the unlock and the unlink
+leaves the pack in both tiers, as a crash before the switch does.
 
 `moveFile(from, to)` (`store.go:430-453`):
 
@@ -922,8 +976,9 @@ the slower copy.
 `closed` under the lock, close the `demote` channel, and
 **wait until the demoter has finished every pending demotion and eviction** (its inner loop
 runs until no victim is left). Then wait until no reservation is outstanding (PUTs that
-reserved before Close still publish), take the lock and seal the active pack (adopted
-Q-STORE-2: delete it if it is empty). File descriptors
+reserved before Close still publish) and no seal is running, and seal the active pack (adopted
+Q-STORE-2: delete it if it is empty; since 2026-12-31 its hint is written without the lock, as
+any seal is, and its error is Close's). File descriptors
 are not closed. A Put after Close returns `store closed` (`TestPutAfterClose`). Gets keep
 working until the process exits.
 
@@ -1084,7 +1139,9 @@ stale value is usually still correct.
   handling as a Flush error today). A PUT that is about to rotate MAY first flush the active
   pack's data through a separate descriptor, with no lock held and its result ignored, so that
   the fsync under the write lock has little left to write (2026-11-21). The fsync in `seal`
-  stays, and so does its ordering before the hint; files and errors are unchanged.
+  stays, and so does its ordering before the hint; files and errors are unchanged. Since the
+  seal runs without the lock (§Seal, 2026-12-31) nothing waits for that fsync, and the Rust
+  port no longer flushes ahead of it.
 - `moveDown` into a non-last tier: after the copy path, `fsync` `to.tmp` before the rename.
   After both files are in place (linked or copied), `fsync` the destination directory before
   taking the lock for the switch, so the source is removed only once the destination is
@@ -1160,7 +1217,12 @@ not scanned.
 
 **Impact**: Only reachable through the collisions in Q-STORE-3 and Q-STORE-4.
 
-**Recommendation**: keep as-is.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** `rotate` creates the new pack first
+(§Rotate): if the `O_EXCL` create fails, nothing has changed, the old pack is still active
+with no hint, and the PUT fails. Only once the new pack is active is the old one's seal queued,
+so no pack ever has a hint while it can still grow, and a crash leaves an unsealed active pack
+to be scanned whole. A seal error no longer fails the rotation: it is logged and retried at the
+next one, as a deferred seal's is (§Seal).
 
 ### Q-STORE-12: Seal and eviction walk the whole index under the write lock
 
@@ -1170,7 +1232,10 @@ index while holding `mu` exclusively, which blocks all Gets.
 **Impact**: Latency spikes in proportion to the number of keys on each rotation.
 
 **Recommendation**: keep the observable behavior. The Rust implementation MAY use a per-pack
-key set, because the results are identical.
+key set, because the results are identical. **ADOPTED (signed off 2026-12-31)** together with
+moving the hint write and the unlinks out of the lock: a seal reads the keys and hashes
+indexed into its pack, an eviction reads the pack's hint without the lock, and either walks the
+whole index only if those do not account for every entry of the pack (§Seal, §moveDown).
 
 ### Q-STORE-13: Shutdown waits for every pending demotion
 
@@ -1236,6 +1301,12 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
   and no GET-time CRC failures (the bytes on disk are the bytes written). Its `openStore`
   iterates ids `1..maxId` numerically, which matches the code's lexical order only while every
   id is at most 999 999.
+- **Seals and unlinks outside the lock** (2026-12-31). `store.qnt` queues a seal (`sealing`)
+  and writes the hint in one later step (`doSeal`), with the entries as they stand then; the
+  code reads the entries under the shared lock and writes the file afterwards, which differs
+  only by entries dropped in between (§Seal). The replay runs seals by hand (`manual_seals`). An
+  eviction's unlink after the switch is one step with it in the model, so a crash between them
+  (the pack loads again) is not explored. `blocks.qnt` still seals in the rotation.
 - **Two models.** `store.qnt` has value records only, and its traces drive
   `tests/store_itf.rs`; `blocks.qnt` models spans, block and recipe records, the block index,
   reuse at reserve, publish, dangling recipes, torn spans and the torn tail, but not value
@@ -1247,7 +1318,7 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
 - **CRCs are abstract.** A record's state says whether its value and CRC were written; a CRC
   computed over a range that was never written is taken never to match. Power loss drops whole
   records, not parts of one.
-- Everything else (record and hint layouts, reservations, deferred seals, failed writes,
+- Everything else (record and hint layouts, reservations, deferred and queued seals, failed writes,
   rotation, `live`, totals, victim order, later-record-wins, torn and skipped records,
   past-EOF skipping, empty packs, the kicks, power-loss fallback) matches the code; the replay
   (`crates/ekacached/tests/store_itf.rs`) checks it step by step.
