@@ -535,36 +535,115 @@ fn get_dir_rolls_back_on_a_missing_blob() {
 }
 
 #[test]
-fn get_dir_trusts_the_listing() {
+fn get_dir_modes_and_malformed_lines() {
     let Some(d) = need_daemon() else { return };
     let dir = tempfile::tempdir().unwrap();
     let have = blob_hash(rust(), &d, dir.path(), b"payload\n");
-    // Q-DIR-5 kept: an absolute rel discards the root; `..` is followed; modes keep all 12
-    // bits; a bad mode is 0644; malformed lines are skipped
-    let abs = dir.path().join("elsewhere/abs");
+    // modes keep all 12 bits; a bad mode is 0644; malformed lines and unknown kinds are skipped
+    // (an unknown kind's path is not checked)
     let listing = format!(
-        "f 1750 {have}\t{}\nf 640 {have}\t../up\nf zz {have}\tbadmode\nnot a line\n\
-         f 644\tshort\nx 644 {have}\tunknown-kind\n",
-        abs.display()
+        "f 1750 {have}\tsub/sticky\nf zz {have}\tbadmode\nnot a line\n\
+         f 644\tshort\nx 644 {have}\t/unknown-kind\n"
     );
-    put_listing(rust(), &d, dir.path(), "tree/trust", &listing);
+    put_listing(rust(), &d, dir.path(), "tree/modes", &listing);
     let dst = dir.path().join("dst");
-    let o = cache(rust(), &d.sock, "get-dir", "tree/trust", &dst, &[]);
+    let o = cache(rust(), &d.sock, "get-dir", "tree/modes", &dst, &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr_lines(&o));
     assert_eq!(
         stderr_lines(&o),
-        "ec: get-dir tree/trust: 3 files, 0 missing\n"
+        "ec: get-dir tree/modes: 2 files, 0 missing\n"
     );
-    assert_eq!(std::fs::read(&abs).unwrap(), b"payload\n");
-    assert_eq!(std::fs::metadata(&abs).unwrap().mode() & 0o7777, 0o1750);
-    assert_eq!(std::fs::read(dir.path().join("up")).unwrap(), b"payload\n");
+    let sticky = dst.join("sub/sticky");
+    assert_eq!(std::fs::read(&sticky).unwrap(), b"payload\n");
+    assert_eq!(std::fs::metadata(&sticky).unwrap().mode() & 0o7777, 0o1750);
     let bad = std::fs::metadata(dst.join("badmode")).unwrap();
     assert_eq!(bad.mode() & 0o7777, 0o644);
-    assert!(!dst.join("unknown-kind").exists());
 }
 
-/// ADOPTED Q-DIR-4: a filesystem error during `put-dir` exits 1 with `ec: put-dir <key>:
-/// cannot read <path>: <error>`, after connecting, and the listing is never PUT.
+/// ADOPTED Q-DIR-5: a listing with an absolute path, a `..`, `.` or empty component, a NUL, or
+/// a path below one of its own symlinks is refused as a whole: `ec: get-dir <key>: unsafe path
+/// in listing: <rel>`, exit 1, and nothing is created, not even `<dir>`.
+#[test]
+fn get_dir_refuses_unsafe_paths() {
+    let Some(d) = need_daemon() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let have = blob_hash(rust(), &d, dir.path(), b"payload\n");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let abs = outside.join("abs");
+    let cases = [
+        (
+            "abs",
+            format!("f 644 {have}\tok\nf 644 {have}\t{}\n", abs.display()),
+            abs.display().to_string(),
+        ),
+        (
+            "up",
+            format!("l 0 t\tok\nf 640 {have}\t../up\n"),
+            "../up".to_owned(),
+        ),
+        (
+            "inner-up",
+            format!("f 640 {have}\ta/../../up\n"),
+            "a/../../up".to_owned(),
+        ),
+        ("dot", format!("f 640 {have}\ta/./b\n"), "a/./b".to_owned()),
+        ("empty", format!("f 640 {have}\ta//b\n"), "a//b".to_owned()),
+        (
+            "link-up",
+            "l 0 /etc\t../link\n".to_owned(),
+            "../link".to_owned(),
+        ),
+        (
+            "through",
+            format!(
+                "f 644 {have}\tfirst\nl 0 {}\tx\nf 644 {have}\tx/planted\n",
+                outside.display()
+            ),
+            "x/planted".to_owned(),
+        ),
+        (
+            "through-link",
+            format!("l 0 {}\tx\nl 0 /etc/passwd\tx/planted\n", outside.display()),
+            "x/planted".to_owned(),
+        ),
+    ];
+    for (name, listing, rel) in cases {
+        let key = format!("tree/unsafe-{name}");
+        put_listing(rust(), &d, dir.path(), &key, &listing);
+        let dst = dir.path().join("dst");
+        let o = cache(rust(), &d.sock, "get-dir", &key, &dst, &[]);
+        assert_eq!(o.status.code(), Some(1), "{name}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(
+            stderr_lines(&o),
+            format!("ec: get-dir {key}: unsafe path in listing: {rel}\n"),
+            "{name}"
+        );
+        assert!(!dst.exists(), "{name}");
+        assert!(!dir.path().join("up").exists(), "{name}");
+        assert!(!dir.path().join("link").exists(), "{name}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{name}");
+    }
+    // a NUL byte in a path
+    let key = "tree/unsafe-nul";
+    put_listing(
+        rust(),
+        &d,
+        dir.path(),
+        key,
+        &format!("f 644 {have}\ta\0b\n"),
+    );
+    let dst = dir.path().join("dst");
+    let o = cache(rust(), &d.sock, "get-dir", key, &dst, &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        o.stderr,
+        format!("ec: get-dir {key}: unsafe path in listing: a\0b\n").into_bytes()
+    );
+    assert!(!dst.exists());
+}
+
 #[test]
 fn put_dir_filesystem_errors_exit_1() {
     let Some(d) = need_daemon() else { return };

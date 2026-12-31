@@ -44,6 +44,7 @@ seed nix_drv_json drv '{"system":"s","builder":"/b","args":["a"],"env":{"a":"1"}
 seed depfile_parse d 'a.o: a.c \\\n /nix/store/x-h/include/a.h b\\ c.h\n'
 seed rsp_expand r -- '-I"a b" '"'"'c d'"'"' e\\ f\n@g\n'
 seed listing_parse l 'f 644 abc\tdir/file\nl 777 ../x\tdir/link\n'
+seed listing_parse u 'l 0 /etc\tx\nf 644 abc\tx/passwd\nf 644 abc\t/abs\n'
 seed driver_json conf '{"cc":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gcc/bin/gcc","cxx":"g++","ldflags":["-L/x"]}'
 # a minimal arm64 dylib header after the magic the target prepends
 seed macho_fixup header '\014\000\000\001\000\000\000\000\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
