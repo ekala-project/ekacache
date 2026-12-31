@@ -237,7 +237,11 @@ the hint size. §load and Q-STORE-15 still hold.
 **D4. Index hashing:** SipHash on every map, and a publish hashes the key four or five times
 (`get`, `unindex`, `remove`, `insert`, prefixes). Use the `entry` API. A seeded faster hasher
 (foldhash) needs a new dependency and an `01-workspace.md` row. Central-store keys are
-client-chosen, so keep the hasher seeded.
+client-chosen, so keep the hasher seeded. **Done (2026-12-31):** index keys are `Arc<[u8]>`,
+and a publish or a load indexes a key through one `HashMap::entry` (`Inner::index_later`), so
+the key is hashed once in the index and once in the prefix table; the purge check and the
+later-record rule run on the entry. The hasher is still the seeded SipHash, with no new
+dependency.
 
 **D5. Cold IDS hashes files one at a time** in one blocking call (`server/mod.rs`,
 `identity.rs`). Hashing the batch on a few threads keeps the answer order and the output.
