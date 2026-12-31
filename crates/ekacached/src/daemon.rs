@@ -640,6 +640,7 @@ fn open_local(
     let mut ctx = Ctx::new(store, idents, slots, Auth::from_system(), log.clone());
     ctx.upstream = upstream;
     ctx.namespaces = namespaces;
+    ctx.init_unread();
     ctx.extra_sockets = extra.len();
     // adopted Q-PROTO-9: the cap and timeouts of every local socket, the defaults without `local`
     ctx.limits = local_cfg.map(|l| l.limits).unwrap_or_default();

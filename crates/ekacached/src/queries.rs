@@ -105,6 +105,17 @@ impl Saved {
     }
 }
 
+/// The tool whose query `key` opens: a cc or rustc manifest, or a Go action.
+#[must_use]
+pub fn query_tool(key: &[u8]) -> Option<Tool> {
+    match slot::kind(key) {
+        Kind::CcManifest => Some(Tool::Cc),
+        Kind::RustcManifest => Some(Tool::Rustc),
+        Kind::GoAction => Some(Tool::Go),
+        _ => None,
+    }
+}
+
 /// The tools whose hits have a time saved: Go's `put` does not say what an action cost.
 pub const TIMED_TOOLS: [Tool; 2] = [Tool::Cc, Tool::Rustc];
 
@@ -223,13 +234,7 @@ impl Tracker {
     /// A GET of `key` was answered, a hit when `found`.
     pub fn get(&mut self, q: &Queries, key: &[u8], found: bool) {
         let kind = slot::kind(key);
-        let tool = match kind {
-            Kind::CcManifest => Some(Tool::Cc),
-            Kind::RustcManifest => Some(Tool::Rustc),
-            Kind::GoAction => Some(Tool::Go),
-            _ => None,
-        };
-        if let Some(tool) = tool {
+        if let Some(tool) = query_tool(key) {
             self.settle(q);
             if found {
                 self.open = Some(Open {

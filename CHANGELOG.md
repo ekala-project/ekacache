@@ -16,6 +16,8 @@
 
 ### Changed
 
+- `ekacache_local_unread_hits_total{namespace,tool}` counts trusted misses that a namespace the
+  socket does not read would have answered.
 - Rust: `ec` remembers each `--extern` file's identity in `$TMPDIR/.ekacache-ids-<uid>` and
   hashes it again only when the file changes. `EKACACHE_ID_CACHE=0` turns this off.
 - `ec slot` and C/C++ mode print `ec: cannot execute …` or `ec: fork failed` when they cannot

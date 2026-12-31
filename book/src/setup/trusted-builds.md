@@ -202,6 +202,9 @@ machine's trusted builds may already read.
 - [Metrics](../operating/monitoring.md#metrics-and-health-checks) show
   `ekacache_local_puts_denied_total` (writes dropped on a read-only socket) and the scratch
   store as `ekacache_store_keys{role="local/untrusted"}`.
+- `ekacache_local_unread_hits_total{namespace="untrusted",tool}` counts the compiles that
+  missed for trusted builds although the untrusted namespace had their manifest: what the
+  separation costs trusted builds. Compare it with `ekacache_local_queries_total`.
 - From inside a build, `/nix/var/nix/ekacache` is the trusted directory only when the hook ran.
 
 ## Limits
