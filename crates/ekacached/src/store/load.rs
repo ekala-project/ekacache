@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use super::naming;
 use super::pack::{Bloc, Loc, Pack};
@@ -68,7 +69,7 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
     }
     // the purge rules, once every pack is loaded, so a purged record still hides older ones
     if s.filter.is_some() {
-        let hit: Vec<Box<[u8]>> = inner
+        let hit: Vec<Arc<[u8]>> = inner
             .index
             .iter()
             .filter(|(k, l)| s.purged(k, inner.writer(l.writer), l.time))
@@ -115,7 +116,7 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
         return Ok(());
     }
     // unsealed (it was being written when the daemon stopped): scan, truncate a torn tail
-    let Some(file) = inner.packs.get(&id).map(|p| std::sync::Arc::clone(&p.file)) else {
+    let Some(file) = inner.packs.get(&id).map(|p| Arc::clone(&p.file)) else {
         return Ok(());
     };
     let mut undo = Undo::default();
@@ -131,9 +132,9 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
 /// they replaced, and the bytes it counted in its tier's total.
 #[derive(Default)]
 struct Undo {
-    added: Vec<Box<[u8]>>,
+    added: Vec<Arc<[u8]>>,
     added_blocks: Vec<Hash>,
-    replaced: Vec<(Box<[u8]>, Loc)>,
+    replaced: Vec<(Arc<[u8]>, Loc)>,
     replaced_blocks: Vec<(Hash, Bloc)>,
     counted: i64,
 }
@@ -231,7 +232,7 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
                     time: h.time,
                     recipe: kind[0] == KIND_RECIPE,
                 };
-                add(inner, id, &key, loc, None);
+                add(inner, id, key.into(), loc, None);
             }
             KIND_BLOCK => {
                 let mut hdr = [0u8; HINT_BLOCK];
@@ -300,7 +301,7 @@ fn scan(inner: &mut Inner, id: u32, size: i64, file: &File, undo: &mut Undo) -> 
                             time: h.time,
                             recipe: false,
                         };
-                        add(inner, id, &key, loc, Some(&mut *undo));
+                        add(inner, id, key.into(), loc, Some(&mut *undo));
                     }
                 }
             }
@@ -408,7 +409,7 @@ fn scan_span(
                         time: h.time,
                         recipe: true,
                     };
-                    add(inner, id, &key, loc, Some(&mut *undo));
+                    add(inner, id, key.into(), loc, Some(&mut *undo));
                 }
             }
             o += h.rec_len();
@@ -490,21 +491,21 @@ fn add_block(inner: &mut Inner, h: &Hash, b: Bloc, undo: Option<&mut Undo>) {
 
 /// load()'s add: the later record wins (pack id, then offset) whatever the load order;
 /// replaced bytes leave the old pack's `live`. `undo` notes what a failed load must take back.
-fn add(inner: &mut Inner, id: u32, key: &[u8], l: Loc, undo: Option<&mut Undo>) {
-    let old = inner.index.get(key).copied();
-    if let Some(old) = old
-        && (old.pack, old.off) > (l.pack, l.off)
-    {
-        return;
-    }
+fn add(inner: &mut Inner, id: u32, key: Arc<[u8]>, l: Loc, undo: Option<&mut Undo>) {
     debug_assert_eq!(l.pack, id);
-    if let Some(u) = undo
-        && old.is_none_or(|o| o.pack != id)
-    {
-        u.added.push(key.into());
-        if let Some(old) = old {
-            u.replaced.push((key.into(), old));
+    if let Some(u) = undo {
+        let old = inner.index.get(&key[..]).copied();
+        if let Some(old) = old
+            && (old.pack, old.off) > (l.pack, l.off)
+        {
+            return;
+        }
+        if old.is_none_or(|o| o.pack != id) {
+            u.added.push(Arc::clone(&key));
+            if let Some(old) = old {
+                u.replaced.push((Arc::clone(&key), old));
+            }
         }
     }
-    inner.index_insert(key, l);
+    inner.index_later(key, l, |_, _| false, true);
 }
