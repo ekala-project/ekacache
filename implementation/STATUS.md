@@ -28,6 +28,15 @@ trusted `pre-build-hook`, and `spec/remote.qnt` extended with local sockets (`ma
 `centralTrusted`, `trustedAnswersTrusted`, `scratchLocal`). N2 (manifest fall-through) is not
 started.
 
+**2026-12-31:** the ecd protocol items signed off that day (`behaviors/README.md` §Adopted
+changes (signed off 2026-12-31)): `puts` counts PUTs answered `OK` (Q-PROTO-2); the Unix
+sockets' connection cap and timeouts (Q-PROTO-9, `local.max_connections`,
+`local.idle_timeout_ms`, `local.io_timeout_ms`); replies to pipelined requests coalesced; a GET
+header and first chunk in one write (A3); network protocol version 2 with raw bodies. Also A4's
+server half, D5 and ecd's D7 items; A5 was not done ([16-performance.md](16-performance.md)
+§A5). The models needed no change (`ecd-protocol.md` §Limits and timeouts; `spec/remote.qnt`
+does not model bodies).
+
 Each phase lists its exit criterion from [README.md §Phases](README.md#phases), and what met it
 or what is still missing.
 
