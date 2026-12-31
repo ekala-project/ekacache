@@ -281,7 +281,7 @@ reader reads into the spare capacity of its 64 KiB `Vec` and the reply buffer ap
 
 | Change | Saves | Spec it touches |
 |---|---|---|
-| Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing |
+| Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing; **done (2026-12-31)**: no flush while the next line is buffered, on both protocols |
 | Hint write and pack unlink outside the store lock | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
 | Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies |
 | A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |

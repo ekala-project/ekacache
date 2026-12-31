@@ -32,7 +32,9 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 3. **Buffers.** Input goes through a 65 536-byte (`1<<16`) buffered reader (`main.go:99`).
    Output goes through a buffered writer of 4 096 bytes, Go's `bufio` default (`main.go:100`).
 4. **Request loop.** Read one line, tokenize it, dispatch it, write the reply, flush. Repeat
-   until the daemon hangs up or a read or write fails (`main.go:110-159`).
+   until the daemon hangs up or a read or write fails (`main.go:110-159`). (Adopted
+   2026-12-31: the flush waits while the next request is already buffered, §Replies and
+   flushing.)
 5. **Cleanup.** When `serve` returns, the daemon closes the socket. Then it calls
    `slots.Release(build)` once for every slot token this connection still holds
    (`main.go:102-109`; see [ecd-slots.md](ecd-slots.md)).
@@ -103,6 +105,31 @@ error, the daemon calls `Flush` (`main.go:153-155`). Every reply therefore leave
 before the next request is read. Replies are never batched across requests. The buffer can
 also flush itself in the middle of a reply that exceeds 4 096 bytes; this matters for `IDS`
 (Q-PROTO-5).
+
+**Coalesced replies (adopted 2026-12-31;** `implementation/16-performance.md` §E). The daemon
+does not flush after a reply while the next request line is already complete in the input
+buffer: the replies to pipelined requests collect in the output buffer and leave together, in
+fewer writes. The bytes and their order are unchanged. The buffer still flushes itself
+whenever it fills (4 096 bytes, as above). Buffered replies are always sent before the
+daemon waits for anything:
+
+1. before it reads from the socket for the next request line, that is whenever the next line
+   is not complete in the input buffer;
+2. before it reads from the socket for a PUT body, whenever the body's next bytes are not
+   buffered;
+3. before an `IDS` reads its first path line from the socket (the answers of the `IDS` itself
+   still collect as described in §IDS);
+4. before a `SLOT` waits in the queue (a `SLOT` granted at once does not wait);
+5. before a PUT waits for room in a full queue (ecd-store.md §Put queue) and before `STATS`
+   waits for queued PUTs (§STATS);
+6. before a GET or HAS miss asks an upstream server (ecd-remote.md §Local GET, §Local HAS);
+7. with a GET hit's header, which always leaves before the body (§GET).
+
+A hang-up sends the replies of the requests that were answered before it, then closes; it does
+not send what the failing request had put in the buffer (§Every hang-up). A client therefore
+receives exactly the bytes it received before; only how they are split into writes differs. A
+client that waits for a reply before sending the rest of a request (a PUT body, IDS paths)
+still gets it, by rules 1 to 3.
 
 ### Pipelining and ordering
 
@@ -297,6 +324,9 @@ reply:    <id_1>\n ... <id_n>\n
   ([ecd-identities.md](ecd-identities.md)).
 - The daemon interleaves reading and answering: it answers path *i* before it reads path
   *i+1*. Answers sit in the 4 096-byte output buffer, which flushes itself whenever it fills.
+  (Adopted 2026-12-31, §Replies and flushing.) The buffer may also hold the replies of earlier
+  pipelined requests when the first path line was already buffered; the answers follow them,
+  and the buffer's 4 096-byte chunks count from the first byte it holds.
 - **`IDS 0`** is valid. The reply has **zero bytes**: nothing is written, and the daemon goes on
   to the next request (Q-PROTO-6; checked against the running daemon).
 - If a path line fails (EOF, or longer than the limit), the daemon hangs up. Any answers that
@@ -468,6 +498,10 @@ served from an upstream counts the cost the storing host measured.
 
 After a hang-up the connection's slot tokens are released (cleanup step 5). No case sends an
 error message: the protocol has no error replies.
+
+(Adopted 2026-12-31, §Replies and flushing.) "Bytes already sent for this request" is about the
+failing request. The replies of earlier requests that were still in the output buffer are sent
+before the close, as if each had been flushed when it was written.
 
 ## Client view (informative)
 

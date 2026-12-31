@@ -444,6 +444,36 @@ fn request_errors() {
     assert!(c.closed());
 }
 
+/// §Framing (adopted 2026-12-31): pipelined replies are coalesced, in order, and a close sends
+/// the replies before it: those of requests answered before an `ERR` that closes, and those
+/// before a body that ends early.
+#[test]
+fn pipelined_replies_are_coalesced_and_survive_a_close() {
+    let srv = Central::start(IDENTITIES);
+    let mut c = srv.session(CI);
+    let mut req = b"PING\nHAS nope\n".to_vec();
+    req.extend_from_slice(b"PUT o/k ");
+    let body = frame::encode(b"val").unwrap();
+    req.extend_from_slice(format!("{}\n", body.len()).as_bytes());
+    req.extend_from_slice(&body);
+    req.extend_from_slice(b"GET o/k\nSTATS\nSLOT b\n");
+    c.send(&req);
+    for want in ["OK\n", "0\n", "OK\n"] {
+        assert_eq!(c.line(), want);
+    }
+    assert_eq!(c.reply_value().unwrap(), b"val");
+    assert!(c.line().starts_with("gets=1 hits=1 puts=1 "));
+    assert_eq!(c.line(), "ERR badreq\n");
+    assert!(c.closed());
+    // the body never comes: the PING's reply is sent before the close
+    let mut c = srv.session(CI);
+    c.send(b"PING\nPUT o/j 9\nabc");
+    c.s.conn.send_close_notify();
+    let _ = c.s.flush();
+    assert_eq!(c.line(), "OK\n");
+    assert!(c.closed());
+}
+
 #[test]
 fn large_values_are_spooled_and_pipelined() {
     let srv = Central::start(IDENTITIES);

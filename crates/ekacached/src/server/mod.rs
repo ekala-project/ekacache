@@ -5,9 +5,12 @@
 //! cancellation).
 //!
 //! A connection reads one line, dispatches it on verb and field count
-//! (`ekacache_core::wire::parse_request`), writes the reply into the Go-sized output buffer and
-//! flushes after every request that succeeded. Every failure is a hang-up: no error replies,
-//! and only a failed PUT logs. When the connection ends, its slot tokens are released (in
+//! (`ekacache_core::wire::parse_request`) and writes the reply into the Go-sized output buffer.
+//! Adopted 2026-12-31 (§Replies and flushing): the buffer is flushed before the connection waits
+//! for anything (the socket, a slot, the PUT queue, an upstream), not after every request, so
+//! pipelined replies leave together; a hang-up sends the replies answered before it
+//! ([`GoBufWriter::mark`]). Every failure is a hang-up: no error replies, and only a failed PUT
+//! logs. When the connection ends, its slot tokens are released (in
 //! sorted build order; Go's map order is random, Q-SLOT-4).
 //!
 //! Adopted here: HELLO (only as the first request, H11) and Q-SLOT-1 (a queued SLOT whose peer
@@ -42,8 +45,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use ekacache_core::cost;
 use ekacache_core::wire::{self, Request};
-use tokio::io::AsyncWriteExt;
-use tokio::net::unix::{ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::ReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -308,10 +311,23 @@ impl From<LineError> for Hangup {
     }
 }
 
-struct Conn<'a> {
+/// The socket under a connection's reader, for the text of a failed read (`None` where there is
+/// no socket, in unit tests).
+pub(crate) trait SockNames {
+    fn unix(&self) -> Option<&UnixStream>;
+}
+
+impl SockNames for ReadHalf<'_> {
+    fn unix(&self) -> Option<&UnixStream> {
+        Some(self.as_ref())
+    }
+}
+
+/// A connection over the read half `R` and write half `W` of its socket.
+struct Conn<'a, R, W> {
     ctx: &'a Arc<Ctx>,
-    rd: LineReader<ReadHalf<'a>>,
-    wr: GoBufWriter<WriteHalf<'a>>,
+    rd: LineReader<R>,
+    wr: GoBufWriter<W>,
     /// serve()'s `held`: tokens per build this connection owns (sorted for the release order)
     held: BTreeMap<Vec<u8>, u64>,
     line: Vec<u8>,
@@ -359,19 +375,24 @@ pub(crate) async fn blocking<T: Send + 'static>(
     }
 }
 
-impl Conn<'_> {
+impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
     async fn run(&mut self) -> Hangup {
         let mut first = true;
         loop {
             if let Err(h) = self.request(first).await {
+                // §Every hang-up (adopted 2026-12-31): the replies already answered still go
+                let _ = self.wr.flush_committed().await;
                 return h;
             }
             first = false;
         }
     }
 
-    /// One request: read, dispatch, reply, flush.
+    /// One request: read, dispatch, reply. ADOPTED (2026-12-31, §Replies and flushing): the
+    /// replies so far are flushed only when the next line is not already buffered, that is
+    /// before the read would wait for the socket.
     async fn request(&mut self, first: bool) -> Result<(), Hangup> {
+        self.flush_before_wait().await?;
         let line = self.rd.read_line().await?;
         self.line.clear();
         self.line.extend_from_slice(line);
@@ -379,8 +400,25 @@ impl Conn<'_> {
         let res = self.dispatch(&line, first).await;
         self.line = line;
         res?;
-        self.wr.flush().await?;
+        self.wr.mark();
         Ok(())
+    }
+
+    /// Flush the buffered replies unless the next request line is complete in the input buffer.
+    async fn flush_before_wait(&mut self) -> io::Result<()> {
+        if self.rd.has_line() {
+            return Ok(());
+        }
+        self.wr.flush().await
+    }
+
+    /// `rd.read(p)`, flushing the buffered replies first if it would read from the socket
+    /// (§Replies and flushing rule 2).
+    async fn read_body_bytes(&mut self, p: &mut [u8]) -> Result<usize, LineError> {
+        if self.rd.buffered() == 0 {
+            self.wr.flush().await.map_err(LineError::Io)?;
+        }
+        self.rd.read(p).await
     }
 
     async fn dispatch(&mut self, line: &[u8], first: bool) -> Result<(), Hangup> {
@@ -485,6 +523,8 @@ impl Conn<'_> {
                 // and in this socket's write namespace
                 for ns in [Some(Ns::Main), self.access.write].into_iter().flatten() {
                     if ctx.store_of(ns).queued() > 0 {
+                        // §Replies and flushing rule 5: nothing waits behind the settle
+                        self.wr.flush().await?;
                         let c = Arc::clone(ctx);
                         blocking(move || c.store_of(ns).settle())
                             .await
@@ -560,6 +600,8 @@ impl Conn<'_> {
             && let Some(up) = &ctx.upstream
         {
             let cands = self.candidates(true, key.len() + 5);
+            // §Replies and flushing rule 6
+            self.wr.flush().await?;
             let sent = Upstream::fill(up, ctx, key, cands).await;
             if !sent.is_empty() {
                 if !matches!(self.ahead, Ahead::Get(_)) {
@@ -592,6 +634,7 @@ impl Conn<'_> {
                 a
             } else {
                 let cands = self.candidates(false, key.len() + 5);
+                self.wr.flush().await?;
                 let (a, more) = Upstream::has(up, ctx, key, cands).await;
                 if !more.is_empty() {
                     if !matches!(self.ahead, Ahead::Has(_)) {
@@ -717,19 +760,18 @@ impl Conn<'_> {
         validate_put(key, size)?;
         let claim = self.ctx.store_of(ns).claim_memory(size);
         let body = self.read_body(ns, size, claim.is_some()).await?;
-        let c = Arc::clone(self.ctx);
-        if self.ver < 2 {
-            let k = key.to_vec();
-            return blocking(move || {
-                let store = c.store_of(ns);
-                let (size, body) = framing::decode_body(body, size, || store.create_spool())
-                    .map_err(framing::DecodeError::into_goerr)?;
-                store.queue_put_wait(QueuedPut::new(&k, size, body, claim))
+        let (size, body) = if self.ver < 2 {
+            let c = Arc::clone(self.ctx);
+            blocking(move || {
+                framing::decode_body(body, size, || c.store_of(ns).create_spool())
+                    .map_err(framing::DecodeError::into_goerr)
             })
             .await
-            .unwrap_or_else(|| Err(GoErr::msg("put panicked")));
-        }
-        Self::queue(c, ns, QueuedPut::new(key, size, body, claim)).await
+            .unwrap_or_else(|| Err(GoErr::msg("put panicked")))?
+        } else {
+            (size, body)
+        };
+        self.queue(ns, QueuedPut::new(key, size, body, claim)).await
     }
 
     /// A PUT on a socket with no `write` namespace (`ecd-remote.md` §Local sockets and
@@ -742,7 +784,7 @@ impl Conn<'_> {
         let mut done = 0;
         while done < len {
             let want = chunk.len().min(len - done);
-            match self.rd.read(&mut chunk[..want]).await {
+            match self.read_body_bytes(&mut chunk[..want]).await {
                 Ok(n) => done += n,
                 Err(LineError::Io(e)) => return Err(self.read_error(&e)),
                 Err(_) if done == 0 => return Err(GoErr::eof()),
@@ -752,11 +794,14 @@ impl Conn<'_> {
         Ok(())
     }
 
-    /// Queue `p` in `ns`'s store, waiting in a blocking call only if the queue is full.
-    async fn queue(c: Arc<Ctx>, ns: Ns, p: QueuedPut) -> Result<(), GoErr> {
-        let Some(p) = c.store_of(ns).queue_put(p)? else {
+    /// Queue `p` in `ns`'s store, waiting in a blocking call only if the queue is full (after
+    /// flushing the replies, §Replies and flushing rule 5).
+    async fn queue(&mut self, ns: Ns, p: QueuedPut) -> Result<(), GoErr> {
+        let Some(p) = self.ctx.store_of(ns).queue_put(p)? else {
             return Ok(());
         };
+        self.wr.flush().await.map_err(|e| GoErr::from_io(&e))?;
+        let c = Arc::clone(self.ctx);
         blocking(move || c.store_of(ns).queue_put_wait(p))
             .await
             .unwrap_or_else(|| Err(GoErr::msg("put panicked")))
@@ -771,7 +816,7 @@ impl Conn<'_> {
             let mut buf = vec![0u8; len];
             let mut done = 0;
             while done < len {
-                match self.rd.read(&mut buf[done..]).await {
+                match self.read_body_bytes(&mut buf[done..]).await {
                     Ok(n) => done += n,
                     Err(LineError::Io(e)) => return Err(self.read_error(&e)),
                     Err(_) if done == 0 => return Err(GoErr::eof()),
@@ -788,7 +833,7 @@ impl Conn<'_> {
         let mut chunk = vec![0u8; CHUNK.min(left)];
         while left > 0 {
             let want = chunk.len().min(left);
-            let n = match self.rd.read(&mut chunk[..want]).await {
+            let n = match self.read_body_bytes(&mut chunk[..want]).await {
                 Ok(n) => n,
                 Err(LineError::Io(e)) => return Err(self.read_error(&e)),
                 Err(_) => return Err(GoErr::eof()),
@@ -808,13 +853,12 @@ impl Conn<'_> {
 
     /// The `*net.OpError` of a failed socket read: `read unix <local>-><peer>: read: <errno>`.
     fn read_error(&self, e: &io::Error) -> GoErr {
-        let stream: &UnixStream = self.rd.get_ref().as_ref();
-        let local = rustix::net::getsockname(stream)
-            .ok()
+        let stream = self.rd.get_ref().unix();
+        let local = stream
+            .and_then(|s| rustix::net::getsockname(s).ok())
             .map(|a| go_unix_name(&a));
-        let peer = rustix::net::getpeername(stream)
-            .ok()
-            .flatten()
+        let peer = stream
+            .and_then(|s| rustix::net::getpeername(s).ok().flatten())
             .map(|a| go_unix_name(&a));
         GoErr::Op {
             op: "read",
@@ -837,6 +881,11 @@ impl Conn<'_> {
     /// hashed in one blocking call: the socket sees the same reads and writes as in Go, where
     /// each answer is written before the next line is read.
     async fn ids(&mut self, mut left: usize) -> Result<(), Hangup> {
+        // §Replies and flushing rule 3: the replies before the IDS leave before it waits for
+        // its first path; its own answers collect as in Go
+        if left > 0 {
+            self.flush_before_wait().await?;
+        }
         while left > 0 {
             let mut batch = vec![self.rd.read_line().await?.to_vec()];
             left -= 1;
@@ -884,6 +933,10 @@ impl Conn<'_> {
             Acquire::Granted => return true,
             Acquire::Queued(t) => t,
         };
+        // §Replies and flushing rule 4: the replies before the SLOT leave before it waits
+        if self.wr.flush().await.is_err() {
+            return !self.ctx.slots.cancel(ticket.id);
+        }
         tokio::select! {
             biased;
             r = &mut ticket.ready => r.is_ok(),
@@ -1015,12 +1068,179 @@ fn go_unix_name(addr: &rustix::net::SocketAddrAny) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::ok_len;
+    // a panic is the failure report
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
+    use super::*;
+    use crate::store::{StoreConfig, Tier};
 
     #[test]
     fn ok_len_is_the_go_format() {
         for n in [0u64, 7, 10, 4096, 1 << 31, u64::MAX] {
             assert_eq!(&*ok_len(n), format!("OK {n}\n").as_bytes());
         }
+    }
+
+    /// What the client sends: one chunk per read, then EOF.
+    struct Script(VecDeque<Vec<u8>>);
+
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(mut c) = self.0.pop_front() {
+                let n = c.len().min(buf.remaining());
+                buf.put_slice(&c[..n]);
+                if n < c.len() {
+                    c.drain(..n);
+                    self.0.push_front(c);
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SockNames for Script {
+        fn unix(&self) -> Option<&UnixStream> {
+            None
+        }
+    }
+
+    /// Every write the connection makes, one entry per call (a vectored write is one).
+    #[derive(Clone, Default)]
+    struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Writes {
+        fn take(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let all: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+            let n = all.len();
+            self.0.lock().unwrap().push(all);
+            Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A daemon context over a store in a temporary directory.
+    fn ctx(dir: &tempfile::TempDir) -> Arc<Ctx> {
+        let root = dir.path().as_os_str().as_encoded_bytes().to_vec();
+        let (log, _logs) = Logger::capture();
+        let mut cfg = StoreConfig::new(vec![Tier {
+            dir: [root.as_slice(), b"/packs"].concat(),
+            budget: 1 << 30,
+        }]);
+        cfg.logger = log.clone();
+        let store = Store::open(cfg).unwrap();
+        Arc::new(Ctx::new(
+            store,
+            Identities::new(&root),
+            Slots::new(1),
+            Auth::from_system(),
+            log,
+        ))
+    }
+
+    /// Serve `reads` (one chunk per socket read, then EOF) on one connection at version 2:
+    /// every write the connection made.
+    fn serve(ctx: &Arc<Ctx>, reads: &[&[u8]]) -> Vec<Vec<u8>> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let writes = Writes::default();
+        let w = writes.clone();
+        rt.block_on(async {
+            let mut conn = Conn {
+                ctx,
+                rd: LineReader::new(Script(reads.iter().map(|r| r.to_vec()).collect())),
+                wr: GoBufWriter::new(w),
+                held: BTreeMap::new(),
+                line: Vec::new(),
+                ahead: Ahead::None,
+                ver: 2,
+                access: Arc::new(Access::main()),
+                query: Tracker::default(),
+                chunk: Vec::new(),
+            };
+            let Hangup = conn.run().await;
+        });
+        writes.take()
+    }
+
+    /// Adopted 2026-12-31 (`ecd-protocol.md` §Replies and flushing): the replies to requests
+    /// that arrived together leave in one write; a request that has not arrived yet is waited
+    /// for only after the replies before it were sent.
+    #[test]
+    fn pipelined_replies_are_coalesced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&dir);
+        let all = b"DONE b\n".repeat(100);
+        assert_eq!(serve(&ctx, &[&all]), vec![b"OK\n".repeat(100)]);
+        // two reads: the first reply leaves before the second request is read
+        assert_eq!(
+            serve(&ctx, &[b"DONE b\nDONE b\n", b"HAS k\n"]),
+            vec![b"OK\nOK\n".to_vec(), b"0\n".to_vec()]
+        );
+        // rule 2: the GET's reply leaves before the PUT body is waited for
+        assert_eq!(
+            serve(&ctx, &[b"GET k\nPUT k 3\n", b"abc"]),
+            vec![b"MISS\n".to_vec(), b"OK\n".to_vec()]
+        );
+    }
+
+    /// Adopted 2026-12-31 (`ecd-protocol.md` §Every hang-up): a hang-up sends the replies of the
+    /// requests answered before it, and not the failing request's partial IDS answers
+    /// (Q-PROTO-5).
+    #[test]
+    fn a_hang_up_sends_the_replies_answered_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&dir);
+        assert_eq!(
+            serve(&ctx, &[b"DONE b\nDONE b\nGET\nDONE b\n"]),
+            vec![b"OK\nOK\n".to_vec()]
+        );
+        // the answer for /x is buffered when the second path line fails: it is not sent
+        assert_eq!(
+            serve(&ctx, &[b"DONE b\nIDS 2\n/x\n"]),
+            vec![b"OK\n".to_vec()]
+        );
     }
 }
