@@ -41,7 +41,7 @@ that source; ec and ecd behave the same.
 | [ecd-remote.md](ecd-remote.md) | `EKACACHED_CONFIG`, the TCP+TLS listener, the network protocol, identities and namespaces, the central store, purges, upstream, local sockets and namespaces | Q-REMOTE-1..6 |
 | **ec** | | |
 | [ec-dispatch.md](ec-dispatch.md) | mode selection (argv[0]/argv[1], launcher), usage, process spawning, exit status | Q-DISPATCH-1..8 |
-| [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..13 |
+| [ec-keys.md](ec-keys.md) | Hasher framing, key prefixes, store masking, identities, manifests, test vectors | Q-KEY-1..14 |
 | [ec-cache-client.md](ec-cache-client.md) | the client side of the ecd protocol, value encoding, slots | Q-CLIENT-1..9 |
 | [ec-cc-mode.md](ec-cc-mode.md) | C/C++ compile and link caching | Q-CC-1..17 |
 | [ec-rustc-mode.md](ec-rustc-mode.md) | rustc caching (`rustcwrap`, launcher) | Q-RS-1..14 |

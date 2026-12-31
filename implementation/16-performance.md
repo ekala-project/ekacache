@@ -3,7 +3,8 @@
 Status: review done 2026-12-08 against main at `4d1150d`, with the benchmark suite of
 [doc/benchmarks.md](../doc/benchmarks.md). Done, each with its numbers: the pipelined PUTs
 (§E), A1 and B4 ("Decided on 2026-12-08" below), D6 another way, D8, part of D2 and part of B1.
-Decoding a large GET on several threads was tried and declined ("Decided on 2026-12-10"). The
+Decoding a large GET on several threads was tried and declined ("Decided on 2026-12-10"), and
+masking the name of `$out` was prototyped and not proposed ("Decided on 2026-12-31"). The
 rest is not implemented. Items marked
 **needs sign-off** change something a behaviour doc specifies and wait for adoption
 (`behaviors/README.md` §Adopted changes). The rest leave every byte, key, message and on-disk
@@ -304,6 +305,19 @@ Decided on 2026-12-10:
   instructions per GET, but on a Ryzen AI 9 HX 370 four busy cores clocked at about 1.7 GHz
   against 5 GHz for one, so `ec`'s GET went from about 100 to 150 ms. On a build host the other
   cores are compiling anyway. Worth measuring again only on a central server with idle cores.
+
+Decided on 2026-12-31:
+
+- **Not proposed: masking the name of `$out` in keys** (`behaviors/ec-keys.md` Q-KEY-14). The
+  idea was to make version bumps hit where `$out`, which carries the version, reaches the
+  compile flags (openssl's `-DOPENSSLDIR`). A prototype (`EKACACHE_MASK_OUT_NAME`, branch
+  `proto/mask-out-name`) masked the name too, at the same width, and replayed soundly. On
+  openssl 3.6.2 → 3.6.3 it got the same 4691/6958 hits as no masking, in path and content
+  mode, all of them within the build. The version also reaches the compiles through generated
+  headers (`opensslv.h`, autoconf's `confdefs.h`, likely LLVM's `llvm-config.h`) and the
+  sources themselves change (177 files in openssl), so a bumped package recompiles
+  regardless. Cross-version reuse has to come from the packaging side, e.g. a version-free
+  Rust vendor directory in corepkgs (just: 6 → 123 of 228 hits).
 
 ## Already good
 
