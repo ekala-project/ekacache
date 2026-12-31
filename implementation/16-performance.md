@@ -175,6 +175,12 @@ before hashing** (`rustc/key.rs` → `Store::input_id_with` → `content_id`).
 - **Expected:** removes an allocation the size of the file and one or two copies of it per
   extern.
 - **Needs sign-off:** an IDS prefetch for store-path externs (a bigger IDS request).
+- **Done (2026-12-31):** `Store::input_id_streamed` reads an extern 64 KiB at a time through
+  one buffer reused for all externs, and hashes `MaskOut` of each piece as it goes, holding
+  back `needle.len() - 1` bytes at each read's end. `streamed_ids_match_content_id` checks it
+  against `content_id` on random data with the needle across read boundaries. A `.so` or
+  `.dylib` extern is still read whole for `ElfDylibId`/`MachoDylibId` (Q-RS-12, §Relocatable
+  keys items 7 and 8) and streamed only when it does not parse. The IDS prefetch is not done.
 
 **C4. Smaller allocations, worth taking together:**
 - `Env::raw_entries` copies every `k=v` for `key_environment`;

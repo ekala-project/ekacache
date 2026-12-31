@@ -13,7 +13,7 @@ use crate::build_top::{self, BuildTop};
 use crate::bytes::{find_byte_from, find_from, os_path, replace_all, split};
 use crate::env::Env;
 use crate::fspath;
-use crate::hasher::hash_of;
+use crate::hasher::{Hasher, hash_of};
 
 include!(concat!(env!("OUT_DIR"), "/store_dir.rs"));
 
@@ -25,6 +25,9 @@ const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Nix store hashes never contain `e`: no real path collides with the placeholder.
 const OUT_PLACEHOLDER: &[u8; STORE_HASH_LENGTH] = b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+/// How much `input_id_streamed` reads at a time.
+const STREAM_CHUNK: usize = 64 * 1024;
 
 /// What may follow a store root in a depfile, response file or config text.
 const PATH_ENDS: &[u8] = b" \t\n\\:\"';,)]}>";
@@ -287,18 +290,26 @@ impl Store {
         }
     }
 
-    fn swap_out_hash<'a>(&self, bytes: &'a [u8], back: bool) -> Cow<'a, [u8]> {
+    /// `STORE/<out_hash>-` and `STORE/eeee…e-`, the same length; `None` without an out hash.
+    fn out_needles(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         if self.out_hash.is_empty() {
-            return Cow::Borrowed(bytes);
+            return None;
         }
-        let mut real = STORE_DIR.to_vec();
-        real.push(b'/');
-        real.extend_from_slice(&self.out_hash);
-        real.push(b'-');
-        let mut placeholder = STORE_DIR.to_vec();
-        placeholder.push(b'/');
-        placeholder.extend_from_slice(OUT_PLACEHOLDER);
-        placeholder.push(b'-');
+        let spell = |hash: &[u8]| {
+            let mut n = Vec::with_capacity(STORE_DIR.len() + 2 + STORE_HASH_LENGTH);
+            n.extend_from_slice(STORE_DIR);
+            n.push(b'/');
+            n.extend_from_slice(hash);
+            n.push(b'-');
+            n
+        };
+        Some((spell(&self.out_hash), spell(OUT_PLACEHOLDER)))
+    }
+
+    fn swap_out_hash<'a>(&self, bytes: &'a [u8], back: bool) -> Cow<'a, [u8]> {
+        let Some((real, placeholder)) = self.out_needles() else {
+            return Cow::Borrowed(bytes);
+        };
         let (from, into) = if back {
             (&placeholder, &real)
         } else {
@@ -475,6 +486,77 @@ impl Store {
             return known.as_slice() == want;
         }
         self.input_id_with(path, seen).as_deref() == Some(want)
+    }
+
+    /// `input_id`, reading the file through `buf` (kept for the next call) instead of reading
+    /// it whole, and hashing `MaskOut` of each piece as it goes (C3). The id is the same: BLAKE3
+    /// is incremental, and the bytes hashed are those of `MaskOut(bytes)`.
+    pub fn input_id_streamed(&self, path: &[u8], buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        if is_store_path(path) && !self.by_content() {
+            let mut id = b"S:".to_vec();
+            id.extend_from_slice(path);
+            return Some(id);
+        }
+        if let Some(known) = self.known_ids.borrow().get(path) {
+            return Some(known.clone());
+        }
+        if path.is_empty() {
+            return None;
+        }
+        let mut file = std::fs::File::open(os_path(path)).ok()?;
+        self.content_id_from(path, &mut file, buf, STREAM_CHUNK)
+            .ok()
+    }
+
+    /// `content_id(path, <everything r gives>)`, read `chunk` bytes at a time into `buf`. A hit
+    /// of `MaskOut`'s needle is hashed as the placeholder; the last `needle.len() - 1` bytes of
+    /// each read are held back for the next, since a hit may start in them.
+    fn content_id_from(
+        &self,
+        path: &[u8],
+        r: &mut impl std::io::Read,
+        buf: &mut Vec<u8>,
+        chunk: usize,
+    ) -> std::io::Result<Vec<u8>> {
+        let needles = if is_store_path(path) {
+            None
+        } else {
+            self.out_needles()
+        };
+        let keep = needles.as_ref().map_or(0, |(from, _)| from.len() - 1);
+        if buf.len() < keep + chunk {
+            buf.resize(keep + chunk, 0);
+        }
+        let mut h = Hasher::new();
+        let mut held = 0;
+        loop {
+            let n = match r.read(&mut buf[held..held + chunk]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let end = held + n;
+            let Some((from, into)) = &needles else {
+                h.update(&buf[..end]);
+                continue;
+            };
+            let w = &buf[..end];
+            let mut pos = 0;
+            while let Some(hit) = find_from(w, from, pos) {
+                h.update(&w[pos..hit]);
+                h.update(into);
+                pos = hit + from.len();
+            }
+            let safe = pos.max(end.saturating_sub(keep));
+            h.update(&w[pos..safe]);
+            buf.copy_within(safe..end, 0);
+            held = end - safe;
+        }
+        h.update(&buf[..held]);
+        let mut id = b"C:".to_vec();
+        id.extend_from_slice(&h.finish().to_hex());
+        Ok(id)
     }
 
     /// The `C:` id `input_id` gives `path` when it reads `content` from it: `HashOf(bytes)` for
@@ -830,6 +912,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// C3: the streamed id equals `content_id` of the whole bytes, with the out hash's needle
+    /// anywhere, across read boundaries, cut at the end, and next to itself.
+    #[test]
+    fn streamed_ids_match_content_id() {
+        let out = s([STORE_DIR, b"/0123456789abcdfghijklmnpqrsvwxyz-pkg"].concat());
+        let st = content_store(&[("out", &out)]);
+        let (needle, _) = st.out_needles().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut buf = Vec::new();
+        for case in 0..300 {
+            let mut data = Vec::new();
+            let pieces = rand() % 12;
+            for _ in 0..pieces {
+                match rand() % 4 {
+                    0 => data.extend_from_slice(&needle),
+                    1 => data.extend_from_slice(
+                        &needle[..usize::try_from(rand()).unwrap() % needle.len()],
+                    ),
+                    2 => data.extend_from_slice(
+                        &needle[usize::try_from(rand()).unwrap() % needle.len()..],
+                    ),
+                    _ => {
+                        let n = usize::try_from(rand() % 80).unwrap();
+                        data.extend(
+                            (0..n)
+                                .map(|_| b"/nix-store0123e"[usize::try_from(rand() % 15).unwrap()]),
+                        );
+                    }
+                }
+            }
+            let chunk = 1 + usize::try_from(rand()).unwrap() % 70;
+            for path in [&b"/tmp/x.rlib"[..], &[STORE_DIR, b"/x-y/lib.rlib"].concat()] {
+                let want = st.content_id(path, &data);
+                let got = st
+                    .content_id_from(path, &mut &data[..], &mut buf, chunk)
+                    .unwrap();
+                assert_eq!(got, want, "case {case}, chunk {chunk}");
+                let plain = path_store()
+                    .content_id_from(path, &mut &data[..], &mut buf, chunk)
+                    .unwrap();
+                assert_eq!(plain, path_store().content_id(path, &data));
+            }
+        }
+        // through a file, and the cases that never read it
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("lib.rlib");
+        let mut data = vec![7u8; 3 * STREAM_CHUNK];
+        data[STREAM_CHUNK - 5..STREAM_CHUNK - 5 + needle.len()].copy_from_slice(&needle);
+        std::fs::write(&f, &data).unwrap();
+        let fp = f.as_os_str().as_bytes();
+        for st in [&st, &path_store()] {
+            assert_eq!(st.input_id_streamed(fp, &mut buf), st.input_id(fp));
+            assert_eq!(st.input_id_streamed(b"", &mut buf), None);
+            let d = dir.path().as_os_str().as_bytes();
+            assert_eq!(st.input_id_streamed(d, &mut buf), None);
+            assert_eq!(st.input_id_streamed(b"/nonexistent/x", &mut buf), None);
+        }
+        let sp = [
+            STORE_DIR,
+            b"/0123456789abcdfghijklmnpqrsvwxyz-zlib/lib.rlib",
+        ]
+        .concat();
+        assert_eq!(
+            path_store().input_id_streamed(&sp, &mut buf),
+            path_store().input_id(&sp)
+        );
+        st.remember_identity(fp, b"C:00".to_vec());
+        assert_eq!(st.input_id_streamed(fp, &mut buf).unwrap(), b"C:00");
     }
 
     #[test]
