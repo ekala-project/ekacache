@@ -32,7 +32,7 @@ use std::io::{Read, Write};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ekacache_core::bytes::{concat, hex_encode, os_path};
+use ekacache_core::bytes::{concat, find_byte_from, hex_encode, os_path};
 use ekacache_core::fspath;
 use ekacache_core::keys::slot;
 use serde::{Deserialize, Serialize};
@@ -455,7 +455,8 @@ impl<R: Read> LineReader<R> {
         line.clear();
         loop {
             let pending = &self.buf[self.pos..self.end];
-            if let Some(i) = pending.iter().position(|&c| c == b'\n') {
+            // memchr, not a byte loop: a put body can be megabytes on one line (D7)
+            if let Some(i) = find_byte_from(pending, b'\n', 0) {
                 line.extend_from_slice(&pending[..i]);
                 self.pos += i + 1;
                 return true;
