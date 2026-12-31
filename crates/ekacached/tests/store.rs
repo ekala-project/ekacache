@@ -291,9 +291,10 @@ fn duplicate_id_in_slower_tier_is_deleted() {
     assert_eq!(read(&s, b"k").as_deref(), Some(&b"v"[..]));
 }
 
-// Q-STORE-4: a pack that cannot be loaded is logged and skipped, and its id does not count
+// adopted Q-STORE-4 (2026-12-31): a pack that cannot be opened is logged and skipped, and its
+// id still counts, so the new active pack does not collide with it
 #[test]
-fn loader_quirks() {
+fn a_pack_that_fails_to_open_counts_for_the_next_id() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(p(dir.path(), "000009.pack")).unwrap();
     let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
@@ -306,7 +307,53 @@ fn loader_quirks() {
             path("000009.pack")
         )]
     );
-    assert_eq!(s.snapshot().active, 1);
+    let snap = s.snapshot();
+    assert_eq!(snap.active, 10);
+    assert_eq!(snap.packs.keys().copied().collect::<Vec<_>>(), [10]);
+    putb(&s, b"k", b"v");
+    assert_eq!(read(&s, b"k").as_deref(), Some(&b"v"[..]));
+}
+
+// adopted Q-STORE-4 (2026-12-31): an unsealed pack whose seal fails at load is taken out again:
+// not in `packs` or the tier total, its keys not indexed, and the older entries its records had
+// replaced are back. Its id counts, and its file is left as it was.
+#[test]
+fn a_pack_whose_load_fails_late_is_unregistered() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = [record(b"k", b"old"), record(b"only2", b"2")].concat();
+    std::fs::write(p(dir.path(), "000002.pack"), &old).unwrap();
+    std::fs::write(
+        p(dir.path(), "000002.hint"),
+        hint_file(&[
+            hint_entry(b"k", 3, 0),
+            hint_entry(b"only2", 1, record(b"k", b"old").len() as u64),
+        ]),
+    )
+    .unwrap();
+    let new = [record(b"k", b"new"), record(b"only3", b"3")].concat();
+    std::fs::write(p(dir.path(), "000003.pack"), &new).unwrap();
+    // the seal's temp file cannot be created
+    std::fs::create_dir(p(dir.path(), "000003.hint.tmp")).unwrap();
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    let lines = cap.strings();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("pack 000003: ")
+            && lines[0].contains("000003.hint.tmp")
+            && lines[0].ends_with(" (skipped)"),
+        "{lines:?}"
+    );
+    assert_eq!(read(&s, b"k").as_deref(), Some(&b"old"[..]));
+    assert_eq!(read(&s, b"only2").as_deref(), Some(&b"2"[..]));
+    assert!(read(&s, b"only3").is_none());
+    let snap = s.snapshot();
+    assert_eq!(snap.packs.keys().copied().collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(snap.active, 4);
+    assert_eq!(snap.totals, [old.len() as i64]);
+    assert_eq!(snap.packs[&2].live, 4);
+    assert_eq!(s.stats().keys, 2);
+    assert_eq!(std::fs::read(p(dir.path(), "000003.pack")).unwrap(), new);
 }
 
 // adopted Q-STORE-3 (2026-12-31): a pack id of seven digits is loaded, counted and read, and the
