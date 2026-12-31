@@ -599,16 +599,7 @@ pub(crate) fn kick_if_over(s: &Shared, inner: &Inner) {
 /// The record takes the key's entry unless the entry is a later record (pack id, then offset);
 /// then a purge rule that matches it leaves the key with no entry.
 pub(crate) fn index(s: &Shared, inner: &mut Inner, key: &[u8], loc: Loc) {
-    if let Some(old) = inner.index.get(key)
-        && (old.pack, old.off) > (loc.pack, loc.off)
-    {
-        return;
-    }
-    inner.unindex(key);
-    if s.purged(key, inner.writer(loc.writer), loc.time) {
-        return;
-    }
-    inner.index_insert(key, loc);
+    inner.index_later(key.into(), loc, |k, w| s.purged(k, w, loc.time), true);
 }
 
 /// Seal `id` if it is not the active pack, has no reservations left and has no hint yet (or

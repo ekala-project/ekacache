@@ -32,6 +32,7 @@ pub mod survey;
 mod write;
 mod zpool;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,7 +243,8 @@ impl fmt::Display for Stats {
 /// The store's mutable state, behind `Shared::inner` (Go's fields guarded by `mu`).
 #[derive(Debug, Default)]
 pub(crate) struct Inner {
-    pub index: HashMap<Box<[u8]>, Loc>,
+    /// An `Arc` key, so that a pack's seal candidates and a reader can share it without a copy.
+    pub index: HashMap<Arc<[u8]>, Loc>,
     /// one copy of each block hash (B2)
     pub blocks: HashMap<Hash, Bloc>,
     /// Σ s and Σ r over `blocks`
@@ -378,12 +380,57 @@ impl Inner {
 
     /// Make `loc` the entry of `key` (replacing any), adding its bytes to its pack's `live`.
     pub fn index_insert(&mut self, key: &[u8], loc: Loc) {
-        self.unindex(key);
-        self.index.insert(key.into(), loc);
-        if let Some(p) = self.packs.get_mut(&loc.pack) {
-            p.live += i64::from(loc.len);
+        self.index_later(key.into(), loc, |_, _| false, false);
+    }
+
+    /// Make `loc` the entry of `key`, unless `keep_later` and the key's entry is a later record
+    /// (pack id, then offset); then, if `drop(key, writer name)` says so (the purge rules), the
+    /// key has no entry. Replaced bytes leave their pack's `live`, new ones join theirs. The key
+    /// is hashed once (`implementation/16-performance.md` D4).
+    pub fn index_later(
+        &mut self,
+        key: Arc<[u8]>,
+        loc: Loc,
+        drop: impl FnOnce(&[u8], &[u8]) -> bool,
+        keep_later: bool,
+    ) {
+        let writer = self
+            .writers
+            .get(loc.writer as usize)
+            .map_or(&[][..], |w| &w[..]);
+        let len = i64::from(loc.len);
+        match self.index.entry(key) {
+            Entry::Occupied(mut o) => {
+                let old = *o.get();
+                if keep_later && (old.pack, old.off) > (loc.pack, loc.off) {
+                    return;
+                }
+                if let Some(p) = self.packs.get_mut(&old.pack) {
+                    p.live -= i64::from(old.len);
+                }
+                let old_len = i64::from(old.len);
+                if drop(o.key(), writer) {
+                    let (k, _) = o.remove_entry();
+                    self.prefixes.add(&k, -1, -old_len);
+                    return;
+                }
+                *o.get_mut() = loc;
+                if let Some(p) = self.packs.get_mut(&loc.pack) {
+                    p.live += len;
+                }
+                self.prefixes.add(o.key(), 0, len - old_len);
+            }
+            Entry::Vacant(v) => {
+                if drop(v.key(), writer) {
+                    return;
+                }
+                if let Some(p) = self.packs.get_mut(&loc.pack) {
+                    p.live += len;
+                }
+                self.prefixes.add(v.key(), 1, len);
+                v.insert(loc);
+            }
         }
-        self.prefixes.add(key, 1, i64::from(loc.len));
     }
 }
 
@@ -758,7 +805,7 @@ impl Store {
     /// (`ecd-remote.md` §Purges step 3).
     pub fn purge(&self, rule: impl Fn(&[u8], &[u8], i64) -> bool) -> usize {
         let mut inner = self.shared.write();
-        let hit: Vec<Box<[u8]>> = inner
+        let hit: Vec<Arc<[u8]>> = inner
             .index
             .iter()
             .filter(|(k, l)| rule(k, inner.writer(l.writer), l.time))

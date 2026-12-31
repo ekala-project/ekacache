@@ -122,7 +122,7 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
         // older records of these keys are not re-indexed, Q-STORE-8), the files, the pack
         let mut inner = s.write();
         let live = inner.packs.get(&id).map_or(0, |p| p.live);
-        let gone: Vec<Box<[u8]>> = inner
+        let gone: Vec<Arc<[u8]>> = inner
             .index
             .iter()
             .filter(|(_, l)| l.pack == id)
