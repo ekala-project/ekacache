@@ -29,6 +29,7 @@
 - `STATS` `puts` (and `ekacache_local_puts_total`) counts only PUTs answered `OK`, not refused ones.
 - `ecd` sends the replies to pipelined requests together, in fewer writes.
 - `ecd` sends a hit's `OK <len>` header and the first part of its value in one write.
+- Network protocol version 2 sends values raw (no zstd framing); older builders and servers keep version 1.
 - Unix sockets: at most `local.max_connections` (8192) connections, an idle timeout (1 h, never while a slot is held) and an I/O timeout (60 s).
 
 ## 0.3.0 (2026-12-27)

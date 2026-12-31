@@ -195,7 +195,19 @@ fn central_value(central: &Central, key: &[u8]) -> Option<Vec<u8>> {
 /// lines seen are sent to the returned channel, PUT bodies included as read by `answer`.
 fn fake_central(
     files: &Files,
-    answer: impl Fn(&[u8], &mut dyn std::io::BufRead) -> Option<Vec<u8>> + Send + 'static,
+    answer: impl Fn(&[u8], &mut dyn std::io::BufRead) -> Option<Vec<u8>> + Send + Sync + 'static,
+) -> SocketAddr {
+    fake_central_at(files, b"OK 1\n", false, answer)
+}
+
+/// [`fake_central`] answering HELLO with `hello` (`OK 2\n`: raw bodies, `ecd-remote.md`
+/// §Bodies, adopted 2026-12-31), serving its connections one after another or, `concurrent`,
+/// each on its own thread (a read connection and the upload connection at once).
+fn fake_central_at(
+    files: &Files,
+    hello: &'static [u8],
+    concurrent: bool,
+    answer: impl Fn(&[u8], &mut dyn std::io::BufRead) -> Option<Vec<u8>> + Send + Sync + 'static,
 ) -> SocketAddr {
     use std::io::{BufRead, Write};
     let cfg = net::tls::server_config(&ekacached::config::TlsFiles {
@@ -206,27 +218,36 @@ fn fake_central(
     .unwrap();
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
+    let answer = Arc::new(answer);
     std::thread::spawn(move || {
         for tcp in l.incoming() {
             let Ok(tcp) = tcp else { return };
-            let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).unwrap();
-            let mut s = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
-            loop {
-                let mut line = Vec::new();
-                if s.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
-                    break;
+            let (cfg, answer) = (Arc::clone(&cfg), Arc::clone(&answer));
+            let serve = move || {
+                let conn = rustls::ServerConnection::new(cfg).unwrap();
+                let mut s = std::io::BufReader::new(rustls::StreamOwned::new(conn, tcp));
+                loop {
+                    let mut line = Vec::new();
+                    if s.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let reply = if line.starts_with(b"HELLO ") {
+                        Some(hello.to_vec())
+                    } else if line.starts_with(b"AUTH ") {
+                        Some(b"OK ci\n".to_vec())
+                    } else {
+                        answer(&line, &mut s)
+                    };
+                    let Some(reply) = reply else { break };
+                    if s.get_mut().write_all(&reply).is_err() || s.get_mut().flush().is_err() {
+                        break;
+                    }
                 }
-                let reply = if line.starts_with(b"HELLO ") {
-                    Some(b"OK 1\n".to_vec())
-                } else if line.starts_with(b"AUTH ") {
-                    Some(b"OK ci\n".to_vec())
-                } else {
-                    answer(&line, &mut s)
-                };
-                let Some(reply) = reply else { break };
-                if s.get_mut().write_all(&reply).is_err() || s.get_mut().flush().is_err() {
-                    break;
-                }
+            };
+            if concurrent {
+                std::thread::spawn(serve);
+            } else {
+                serve();
             }
         }
     });
@@ -238,6 +259,84 @@ fn logs(l: &LogCapture) -> Vec<String> {
         .iter()
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .collect()
+}
+
+/// §Bodies, version 2 (adopted 2026-12-31): hosts and servers of either age work together.
+/// Against a current server, uploads and fills are raw on the wire; against one that answers
+/// `OK 1`, as servers before version 2 do, they are framed values, as before.
+#[test]
+fn hosts_and_servers_of_either_version_work_together() {
+    for ver in [2u64, 1] {
+        let files = Files::new();
+        let central = Central::start(&files, "127.0.0.1:0");
+        central.ctx.limit_version(ver);
+        let a = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+        let b = local(upstream_cfg(&files, central.addr, "ci.token", ""));
+        // compressible, so that a framed body is shorter than the value
+        let big: Vec<u8> = (0..5u32 << 20).map(|i| (i % 7) as u8).collect();
+        let mut ca = a.connect();
+        ca.put(b"o/k", b"value-from-a");
+        ca.put(b"o/big", &big);
+        assert!(
+            eventually_within(3 * PATIENCE, || field(&ca.stats(), "up_puts") == 2),
+            "{}",
+            ca.stats()
+        );
+        assert!(central_value(&central, b"o/big").unwrap() == big);
+        let mut cb = b.connect();
+        assert_eq!(cb.get(b"o/k").unwrap(), b"value-from-a");
+        assert!(cb.get(b"o/big").unwrap() == big);
+        let figures = central.ctx.figures();
+        let ci = figures.identities.iter().find(|i| i.name == "ci").unwrap();
+        let raw = (12 + big.len()) as i64;
+        if ver == 2 {
+            assert_eq!((ci.received, ci.sent), (raw, raw), "version {ver}");
+        } else {
+            assert!(ci.received < raw && ci.sent < raw, "version {ver}: {ci:?}");
+        }
+        assert!(logs(&a.logs).is_empty() && logs(&b.logs).is_empty());
+    }
+}
+
+/// §Bodies, version 2: from a server that answers `OK 2`, a fill is stored as it comes (bytes
+/// that are not a framed value included) and an upload is the value itself.
+#[test]
+fn version_2_fills_and_uploads_are_raw() {
+    let files = Files::new();
+    let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, Vec<u8>)>();
+    let tx = std::sync::Mutex::new(tx);
+    let addr = fake_central_at(&files, b"OK 2\n", true, move |line, r| {
+        if line == b"GET o/raw\n" {
+            return Some(b"OK 6\nfilled".to_vec());
+        }
+        let text = std::str::from_utf8(line).unwrap().trim_end();
+        let f: Vec<&str> = text.split(' ').collect();
+        if f[0] != "PUT" {
+            return Some(b"MISS\n".to_vec());
+        }
+        let mut body = vec![0u8; f[2].parse().unwrap()];
+        r.read_exact(&mut body).unwrap();
+        tx.lock()
+            .unwrap()
+            .send((f[1].as_bytes().to_vec(), body))
+            .unwrap();
+        Some(b"OK\n".to_vec())
+    });
+    let a = local(upstream_cfg(&files, addr, "ci.token", ""));
+    let mut c = a.connect();
+    assert_eq!(c.get(b"o/raw").unwrap(), b"filled");
+    c.put(b"o/k", b"value");
+    let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 253) as u8).collect();
+    c.put(b"o/big", &big);
+    assert_eq!(
+        rx.recv_timeout(PATIENCE).unwrap(),
+        (b"o/k".to_vec(), b"value".to_vec())
+    );
+    let (k, body) = rx.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(k, b"o/big");
+    assert!(body == big, "the spooled value, raw");
+    assert!(eventually(|| field(&c.stats(), "up_puts") == 2));
+    assert!(logs(&a.logs).is_empty());
 }
 
 #[test]

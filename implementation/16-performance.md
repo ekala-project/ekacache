@@ -243,7 +243,9 @@ by record location would give the same bytes, because level-1 one-shot compressi
 deterministic. **Needs sign-off:** a network protocol version with raw bodies would change
 §Bodies. **Done another way (2026-12-08):** `frame_value` sends a recipe as its stored
 blocks, one zstd frame each (a raw-block frame around a block stored raw), which §Bodies
-already allows. Nothing is recompressed. Since the write-time check (`ecd-store.md` §Put,
+already allows. Nothing is recompressed. **Done (2026-12-31), the signed-off way:** network
+protocol version 2 carries raw bodies (`ecd-remote.md` §Bodies), so a version-2 GET is
+streamed from the store with no framing at all. Since the write-time check (`ecd-store.md` §Put,
 adopted 2026-12-08), a compressed block is decoded once when it is written, so framing checks
 only each block's entry and CRC and decodes nothing; a raw (v2) read still decodes.
 Measured against main (`6ceb571`), with main run again after to check drift:
@@ -287,8 +289,8 @@ reader reads into the spare capacity of its 64 KiB `Vec` and the reply buffer ap
 |---|---|---|
 | Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing; **done (2026-12-31)**: no flush while the next line is buffered, on both protocols |
 | Hint write and pack unlink outside the store lock | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
-| Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies |
 | A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |
+| Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies; **done (2026-12-31)**: network protocol version 2, negotiated by HELLO |
 
 Decided on 2026-12-08:
 
