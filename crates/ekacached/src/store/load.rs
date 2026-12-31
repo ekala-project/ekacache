@@ -1,6 +1,6 @@
 //! Startup: `OpenStore` and `load` (`ecd-store.md` §Startup: OpenStore and load, §Old packs,
 //! §Each start makes a new pack, §Hint file format; B2; quirks Q-STORE-2, Q-STORE-3, Q-STORE-6,
-//! Q-STORE-9 (adopted), Q-STORE-4, Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
+//! Q-STORE-9, Q-STORE-4 (adopted), Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -32,6 +32,9 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
             let Some(id) = naming::parse_pack_name(&name) else {
                 continue;
             };
+            // ADOPTED Q-STORE-4: every pack name counts, whether its pack loads or not, so the
+            // new active pack never names a file that exists
+            last = last.max(id);
             if inner.packs.contains_key(&id) {
                 // a leftover of an interrupted demotion (an id has one name, so this is a
                 // slower tier's copy): delete this copy and its hint; errors ignored
@@ -40,15 +43,12 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
                 continue;
             }
             if let Err(e) = load(s, &mut inner, t, id) {
-                // Q-STORE-4: whatever load registered before failing stays, `last` is not
-                // updated
+                // ADOPTED Q-STORE-4: nothing of the pack stays registered
                 let mut msg = format!("pack {id:06}: ").into_bytes();
                 msg.extend_from_slice(&e.text());
                 msg.extend_from_slice(b" (skipped)");
                 s.log.log(&msg);
-                continue;
             }
-            last = last.max(id);
         }
     }
     // adopted Q-STORE-2: every loaded pack with no bytes goes, with its hint, in any tier;
@@ -118,7 +118,36 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
     let Some(file) = inner.packs.get(&id).map(|p| std::sync::Arc::clone(&p.file)) else {
         return Ok(());
     };
-    let (off, skipped) = scan(inner, id, size, &file);
+    let mut undo = Undo::default();
+    let res = scan_and_seal(s, inner, (tier, id), size, (&path, &file), &mut undo);
+    if res.is_err() {
+        // ADOPTED Q-STORE-4: a pack whose load fails leaves nothing registered
+        unregister(inner, tier, id, undo);
+    }
+    res
+}
+
+/// What a failed load must undo: the keys and blocks it indexed, the entries of other packs
+/// they replaced, and the bytes it counted in its tier's total.
+#[derive(Default)]
+struct Undo {
+    added: Vec<Box<[u8]>>,
+    added_blocks: Vec<Hash>,
+    replaced: Vec<(Box<[u8]>, Loc)>,
+    replaced_blocks: Vec<(Hash, Bloc)>,
+    counted: i64,
+}
+
+/// Scan an unsealed pack, truncate its torn tail, count it in its tier and seal it.
+fn scan_and_seal(
+    s: &Shared,
+    inner: &mut Inner,
+    (tier, id): (usize, u32),
+    size: i64,
+    (path, file): (&[u8], &File),
+    undo: &mut Undo,
+) -> Result<(), GoErr> {
+    let (off, skipped) = scan(inner, id, size, file, undo);
     if skipped > 0 {
         s.log
             .logf(format_args!("pack {id:06}: skipped {skipped} torn records"));
@@ -128,15 +157,42 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
         s.log.logf(format_args!(
             "pack {id:06}: truncating torn tail at {off} (was {size})"
         ));
-        // on error the pack stays registered with its records but uncounted (Q-STORE-4)
-        gofs::truncate(&file, &path, off)?;
+        gofs::truncate(file, path, off)?;
         size = off;
         if let Some(p) = inner.packs.get_mut(&id) {
             p.size = off;
         }
     }
     inner.totals[tier] += size;
+    undo.counted = size;
     write::seal(s, inner, id)
+}
+
+/// Take a pack whose load failed out of the store again: its entries go, the entries of other
+/// packs they replaced come back, its bytes leave its tier's total, and it leaves `packs`.
+fn unregister(inner: &mut Inner, tier: usize, id: u32, undo: Undo) {
+    for k in &undo.added {
+        if inner.index.get(&k[..]).is_some_and(|l| l.pack == id) {
+            inner.unindex(k);
+        }
+    }
+    for h in &undo.added_blocks {
+        if inner.blocks.get(h).is_some_and(|b| b.pack == id) {
+            inner.unindex_block(h);
+        }
+    }
+    for (k, l) in undo.replaced {
+        if !inner.index.contains_key(&k[..]) && inner.packs.contains_key(&l.pack) {
+            inner.index_insert(&k, l);
+        }
+    }
+    for (h, b) in undo.replaced_blocks {
+        if !inner.blocks.contains_key(&h) && inner.packs.contains_key(&b.pack) {
+            inner.block_insert(&h, b);
+        }
+    }
+    inner.totals[tier] -= undo.counted;
+    inner.packs.remove(&id);
 }
 
 /// The hint loop, after the `EKH2` magic. A short read, an I/O error or an unknown kind ends it
@@ -175,7 +231,7 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
                     time: h.time,
                     recipe: kind[0] == KIND_RECIPE,
                 };
-                add(inner, id, &key, loc);
+                add(inner, id, &key, loc, None);
             }
             KIND_BLOCK => {
                 let mut hdr = [0u8; HINT_BLOCK];
@@ -196,7 +252,7 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
                     r: br,
                     flags,
                 };
-                add_block(inner, &hash, b);
+                add_block(inner, &hash, b, None);
             }
             _ => break,
         }
@@ -207,7 +263,7 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
 /// step over dead records and spans and torn records by their lengths, and stop at the first
 /// bytes that are not a plausible record or span. Returns where it stopped and how many
 /// records it skipped.
-fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
+fn scan(inner: &mut Inner, id: u32, size: i64, file: &File, undo: &mut Undo) -> (i64, u64) {
     let size = size as u64;
     let mut off: u64 = 0;
     let mut skipped = 0;
@@ -244,7 +300,7 @@ fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
                             time: h.time,
                             recipe: false,
                         };
-                        add(inner, id, &key, loc);
+                        add(inner, id, &key, loc, Some(&mut *undo));
                     }
                 }
             }
@@ -265,7 +321,14 @@ fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
                 break;
             }
             if magic == MAGIC_SPAN {
-                skipped += scan_span(inner, id, file, off + SPAN_HEADER as u64, end, &mut buf);
+                skipped += scan_span(
+                    inner,
+                    id,
+                    file,
+                    (off + SPAN_HEADER as u64, end),
+                    &mut buf,
+                    undo,
+                );
             }
             end
         } else {
@@ -278,7 +341,14 @@ fn scan(inner: &mut Inner, id: u32, size: i64, file: &File) -> (i64, u64) {
 
 /// `scanSpan(o, end)`: index the block records and the recipe one PUT wrote, stopping at the
 /// first item that cannot be parsed. Returns how many it skipped.
-fn scan_span(inner: &mut Inner, id: u32, file: &File, mut o: u64, end: u64, buf: &mut [u8]) -> u64 {
+fn scan_span(
+    inner: &mut Inner,
+    id: u32,
+    file: &File,
+    (mut o, end): (u64, u64),
+    buf: &mut [u8],
+    undo: &mut Undo,
+) -> u64 {
     let mut skipped = 0;
     while o < end {
         let mut magic = [0u8; 4];
@@ -307,7 +377,7 @@ fn scan_span(inner: &mut Inner, id: u32, file: &File, mut o: u64, end: u64, buf:
                     r: h.r,
                     flags: h.flags,
                 };
-                add_block(inner, &h.hash, b);
+                add_block(inner, &h.hash, b, Some(&mut *undo));
             } else {
                 skipped += 1;
             }
@@ -338,7 +408,7 @@ fn scan_span(inner: &mut Inner, id: u32, file: &File, mut o: u64, end: u64, buf:
                         time: h.time,
                         recipe: true,
                     };
-                    add(inner, id, &key, loc);
+                    add(inner, id, &key, loc, Some(&mut *undo));
                 }
             }
             o += h.rec_len();
@@ -399,23 +469,42 @@ fn read_bytes(r: &mut impl Read, n: u32) -> Option<Vec<u8>> {
 }
 
 /// load()'s addBlock: likewise by (pack, offset); a replaced copy's `s` leaves its pack's `live`.
-fn add_block(inner: &mut Inner, h: &Hash, b: Bloc) {
-    if let Some(old) = inner.blocks.get(h)
+/// `undo` notes what a failed load must take back.
+fn add_block(inner: &mut Inner, h: &Hash, b: Bloc, undo: Option<&mut Undo>) {
+    let old = inner.blocks.get(h).copied();
+    if let Some(old) = old
         && (old.pack, old.off) > (b.pack, b.off)
     {
         return;
+    }
+    if let Some(u) = undo
+        && old.is_none_or(|o| o.pack != b.pack)
+    {
+        u.added_blocks.push(*h);
+        if let Some(old) = old {
+            u.replaced_blocks.push((*h, old));
+        }
     }
     inner.block_insert(h, b);
 }
 
 /// load()'s add: the later record wins (pack id, then offset) whatever the load order;
-/// replaced bytes leave the old pack's `live`.
-fn add(inner: &mut Inner, id: u32, key: &[u8], l: Loc) {
-    if let Some(old) = inner.index.get(key)
+/// replaced bytes leave the old pack's `live`. `undo` notes what a failed load must take back.
+fn add(inner: &mut Inner, id: u32, key: &[u8], l: Loc, undo: Option<&mut Undo>) {
+    let old = inner.index.get(key).copied();
+    if let Some(old) = old
         && (old.pack, old.off) > (l.pack, l.off)
     {
         return;
     }
     debug_assert_eq!(l.pack, id);
+    if let Some(u) = undo
+        && old.is_none_or(|o| o.pack != id)
+    {
+        u.added.push(key.into());
+        if let Some(old) = old {
+            u.replaced.push((key.into(), old));
+        }
+    }
     inner.index_insert(key, l);
 }
