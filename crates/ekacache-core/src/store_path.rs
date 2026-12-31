@@ -207,6 +207,8 @@ pub struct Store {
     out: Vec<u8>,
     /// Its 32 hash characters; empty outside a build and in path mode.
     out_hash: Vec<u8>,
+    /// PROTOTYPE: its name part (after `<hash>-`), when `EKACACHE_MASK_OUT_NAME` is set.
+    out_name: Vec<u8>,
     /// Masked root → real root, in construction order; the first of duplicates wins.
     roots: Vec<(Vec<u8>, Vec<u8>)>,
     /// Identities the daemon answered for (`RememberIdentity`).
@@ -225,15 +227,21 @@ impl Store {
             IdentityMode::Path
         };
         let out = env.get("out").unwrap_or_default().to_vec();
+        // PROTOTYPE (needs sign-off): also mask the name part of `$out`, so that two
+        // versions whose output names have the same length share keys and objects.
+        let mask_name = env
+            .get("EKACACHE_MASK_OUT_NAME")
+            .is_some_and(|v| !v.is_empty());
         let mut s = Self {
             mode,
             out,
             out_hash: Vec::new(),
+            out_name: Vec::new(),
             roots: Vec::new(),
             known_ids: RefCell::new(HashMap::new()),
             build_top: None,
         };
-        if mode == IdentityMode::Path {
+        if mode == IdentityMode::Path && !mask_name {
             return s;
         }
         let n = STORE_DIR.len();
@@ -242,6 +250,14 @@ impl Store {
             && s.out[n + 1 + STORE_HASH_LENGTH] == b'-'
         {
             s.out_hash = s.out[n + 1..n + 1 + STORE_HASH_LENGTH].to_vec();
+            if mask_name {
+                let start = n + 2 + STORE_HASH_LENGTH;
+                let end = find_byte_from(&s.out, b'/', start).unwrap_or(s.out.len());
+                s.out_name = s.out[start..end].to_vec();
+            }
+        }
+        if mode == IdentityMode::Path {
+            return s;
         }
         let roots_env = env.get("EKACACHE_STORE_ROOTS").unwrap_or_default();
         let mut roots: Vec<Vec<u8>> = split(roots_env, b' ', false)
@@ -334,15 +350,21 @@ impl Store {
         if self.out_hash.is_empty() {
             return None;
         }
-        let spell = |hash: &[u8]| {
-            let mut n = Vec::with_capacity(STORE_DIR.len() + 2 + STORE_HASH_LENGTH);
+        let spell = |hash: &[u8], name: &[u8]| {
+            let mut n = Vec::with_capacity(STORE_DIR.len() + 2 + STORE_HASH_LENGTH + name.len());
             n.extend_from_slice(STORE_DIR);
             n.push(b'/');
             n.extend_from_slice(hash);
             n.push(b'-');
+            n.extend_from_slice(name);
             n
         };
-        Some((spell(&self.out_hash), spell(OUT_PLACEHOLDER)))
+        // PROTOTYPE: with a name, `STORE/<hash>-<name>` ↔ `STORE/eeee…e-eee…e`, the same length.
+        let placeholder_name = vec![b'e'; self.out_name.len()];
+        Some((
+            spell(&self.out_hash, &self.out_name),
+            spell(OUT_PLACEHOLDER, &placeholder_name),
+        ))
     }
 
     fn swap_out_hash<'a>(&self, bytes: &'a [u8], back: bool) -> Cow<'a, [u8]> {
@@ -818,6 +840,43 @@ mod tests {
         assert_eq!(st.resolve(b"/build").unwrap(), &top[..]);
         assert_eq!(st.resolve(b"/buildx/y").unwrap(), &b"/buildx/y"[..]);
         assert_eq!(st.resolve(b"rel/x").unwrap(), &b"rel/x"[..]);
+    }
+
+    #[test]
+    fn prototype_mask_out_name() {
+        if !default_store_dir() {
+            return;
+        }
+        let a = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssl-3.6.2";
+        let b = "/nix/store/9923456789abcdfghijklmnpqrsvwxyz-openssl-3.6.3";
+        let c = "/nix/store/9923456789abcdfghijklmnpqrsvwxyz-openssl-3.6.10";
+        let st = |out: &str, content: bool| {
+            let mut pairs = vec![("out", out), ("EKACACHE_MASK_OUT_NAME", "1")];
+            if content {
+                pairs.push(("EKACACHE_STORE_IDENTITY", "content"));
+            }
+            Store::from_env(&Env::from_pairs(&pairs))
+        };
+        for content in [false, true] {
+            let (sa, sb, sc) = (st(a, content), st(b, content), st(c, content));
+            let arg = |out: &str| format!("-DOPENSSLDIR=\"{out}/etc/ssl\"");
+            let ma = sa.mask_out(arg(a).as_bytes()).into_owned();
+            assert_eq!(
+                s(&ma),
+                "-DOPENSSLDIR=\"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-eeeeeeeeeeeee/etc/ssl\""
+            );
+            // same length: same masked bytes, and each build unmasks to its own $out
+            assert_eq!(sb.mask_out(arg(b).as_bytes()).into_owned(), ma);
+            assert_eq!(s(sb.unmask_out(&ma)), arg(b));
+            // another length: another placeholder
+            assert_ne!(sc.mask_out(arg(c).as_bytes()).into_owned(), ma);
+            // the other outputs (another hash) are left alone
+            let dev = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-openssl-3.6.2-dev/include";
+            assert_eq!(s(sa.mask_out(dev.as_bytes())), dev);
+        }
+        // without the switch, path mode stays the identity
+        let p = Store::from_env(&Env::from_pairs(&[("out", a)]));
+        assert_eq!(s(p.mask_out(a.as_bytes())), a);
     }
 
     #[test]
