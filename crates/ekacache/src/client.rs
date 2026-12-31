@@ -20,7 +20,7 @@
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-use ekacache_core::bytes::{itoa, parse_uint};
+use ekacache_core::bytes::{find_byte_from, itoa, parse_uint};
 use ekacache_core::frame;
 use rustix::net::{AddressFamily, SendFlags, SocketType};
 
@@ -266,7 +266,7 @@ impl Client {
         let mut line = Vec::new();
         loop {
             let pending = &self.buf[self.start..self.end];
-            if let Some(i) = pending.iter().position(|&c| c == b'\n') {
+            if let Some(i) = find_byte_from(pending, b'\n', 0) {
                 line.extend_from_slice(&pending[..i]);
                 self.start += i + 1;
                 return Some(line);
