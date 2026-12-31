@@ -242,6 +242,11 @@ batched pwrites of consecutive records give the same bytes. Expected 1.5–3× o
 step 2 of `putBlocks` takes one `Compressor` for all its blocks from a pool made at open
 (`store/zpool.rs`); the frames are byte-identical (`zpool` tests, the `ecd-store.toml` vectors). `store/put/*` moved 1–4%,
 inside its spread, so the context was not the cost; batched pwrites are still open.
+**Batched pwrites done (2026-12-31):** step 4 of a PUT (`Span::write_all`) gathers the block
+records, and then the recipe, into `pwrite`s of up to 256 KiB. The pack's bytes, the errors and
+the `<m>` of a failed PUT are those of one write per record (a record counts once all its
+bytes are written; one that cannot be built is met after the records before it are written),
+which a test compares; the model replay still writes one record per step.
 
 **D3. Start-up hint load** (`load.rs`): per-entry `Vec`s for writer and key, a key copy into the
 index, the writer interned (and hashed) for every entry, and no `reserve`.

@@ -266,13 +266,7 @@ pub(crate) fn put_blocks(
 ) -> Result<(), GoErr> {
     let prep = prepare(s, key, size, body)?;
     let mut span = reserve(s, prep, key, size, writer)?;
-    let res = loop {
-        match span.write_next(body) {
-            Ok(true) => break Ok(()),
-            Ok(false) => {}
-            Err(e) => break Err(e),
-        }
-    };
+    let res = span.write_all(body);
     publish(s, span, res)
 }
 
@@ -434,68 +428,168 @@ impl Span {
         (self.fresh.len() + 1, self.done)
     }
 
-    /// Step 4, without the lock: write the next record. `Ok(true)` once the recipe is written.
-    pub(crate) fn write_next(&mut self, body: &Body) -> Result<bool, GoErr> {
-        if let Some(f) = self.fresh.get(self.done) {
-            let r = f.cut.len;
-            let stored_len = f.stored.len(r) as usize;
-            let mut rec = vec![0u8; BLOCK_HEADER + stored_len];
+    /// Append fresh block `i`'s record to `out`: its stored bytes (re-read from the body or the
+    /// second spool, or the frame in memory), with its header and CRC. Adopted 2026-12-08: the
+    /// frame must still be the one step 2 checked. Tested after the record's CRC is taken, so a
+    /// change before that is caught here and one after it by the record's CRC when it is read.
+    fn push_block(&self, i: usize, body: &Body, out: &mut Vec<u8>) -> Result<(), GoErr> {
+        let Some(f) = self.fresh.get(i) else {
+            return Err(GoErr::eof());
+        };
+        let start = out.len();
+        let stored_len = f.stored.len(f.cut.len) as usize;
+        out.resize(start + BLOCK_HEADER + stored_len, 0);
+        let res = (|| {
+            let stored = &mut out[start + BLOCK_HEADER..];
             match &f.stored {
-                Stored::Raw => read_at(body, f.cut.off, &mut rec[BLOCK_HEADER..])?,
-                Stored::Mem { z, .. } => rec[BLOCK_HEADER..].copy_from_slice(z),
+                Stored::Raw => read_at(body, f.cut.off, stored)?,
+                Stored::Mem { z, .. } => stored.copy_from_slice(z),
                 Stored::Spool { off, .. } => match &self.spool {
                     Some((file, name, _)) => file
-                        .read_exact_at(&mut rec[BLOCK_HEADER..], *off)
+                        .read_exact_at(stored, *off)
                         .map_err(|e| GoErr::path("read", name, &e))?,
                     None => return Err(GoErr::eof()),
                 },
             }
-            let head = block_head(r, f.stored.flags(), &f.cut.hash, &rec[BLOCK_HEADER..]);
-            rec[..BLOCK_HEADER].copy_from_slice(&head);
-            // adopted 2026-12-08: the frame must still be the one step 2 checked. Tested after
-            // the record's CRC is taken, so a change before that is caught here and one after it
-            // by the record's CRC when it is read.
+            let head = block_head(f.cut.len, f.stored.flags(), &f.cut.hash, stored);
             if let Stored::Mem { crc, .. } | Stored::Spool { crc, .. } = &f.stored
-                && crc32c(&rec[BLOCK_HEADER..]) != *crc
+                && crc32c(stored) != *crc
             {
                 let mut msg = b"block ".to_vec();
                 msg.extend_from_slice(&hex(&f.cut.hash));
                 msg.extend_from_slice(b" changed after its check");
                 return Err(GoErr::Msg(msg));
             }
-            gofs::write_all_at(&self.range.file, &self.range.path, &rec, self.at).1?;
-            self.placed.push((
-                f.cut.hash,
-                Bloc {
-                    pack: self.range.pack,
-                    off: self.at as u32,
-                    s: stored_len as u32,
-                    r,
-                    flags: f.stored.flags(),
-                },
-            ));
-            self.written += u64::from(r);
-            self.at += rec.len() as u64;
-            self.done += 1;
-            return Ok(false);
+            out[start..start + BLOCK_HEADER].copy_from_slice(&head);
+            Ok(())
+        })();
+        if res.is_err() {
+            out.truncate(start);
         }
-        if self.done > self.fresh.len() {
-            return Ok(true);
-        }
-        let recipe = recipe_record(
+        res
+    }
+
+    /// Block `i`'s record was written at `self.at`: note where, and move on.
+    fn placed_block(&mut self, i: usize) {
+        let Some(f) = self.fresh.get(i) else {
+            return;
+        };
+        let s = f.stored.len(f.cut.len);
+        self.placed.push((
+            f.cut.hash,
+            Bloc {
+                pack: self.range.pack,
+                off: self.at as u32,
+                s,
+                r: f.cut.len,
+                flags: f.stored.flags(),
+            },
+        ));
+        self.written += u64::from(f.cut.len);
+        self.at += (BLOCK_HEADER as u32 + s) as u64;
+        self.done += 1;
+    }
+
+    /// The recipe record, the span's last.
+    fn recipe(&self) -> Vec<u8> {
+        recipe_record(
             self.range.time,
             &self.writer,
             &self.key,
             self.size as u64,
             &self.hashes,
-        );
+        )
+    }
+
+    /// Step 4, without the lock: write the next record. `Ok(true)` once the recipe is written.
+    pub(crate) fn write_next(&mut self, body: &Body) -> Result<bool, GoErr> {
+        if self.done < self.fresh.len() {
+            let mut rec = Vec::new();
+            self.push_block(self.done, body, &mut rec)?;
+            gofs::write_all_at(&self.range.file, &self.range.path, &rec, self.at).1?;
+            self.placed_block(self.done);
+            return Ok(false);
+        }
+        if self.done > self.fresh.len() {
+            return Ok(true);
+        }
+        let recipe = self.recipe();
         gofs::write_all_at(&self.range.file, &self.range.path, &recipe, self.at).1?;
         self.at += recipe.len() as u64;
         self.done += 1;
         self.spool = None;
         Ok(true)
     }
+
+    /// Step 4 all at once: the records that lie back to back go out in `pwrite`s of up to
+    /// [`BATCH`] bytes, the recipe with the last of them (16-performance D2). The bytes are
+    /// those of [`Span::write_next`] in a loop, and so are the errors and `<m>`: a record counts
+    /// as written only once all its bytes are, and a record that cannot be built is met after
+    /// the records before it were written.
+    pub(crate) fn write_all(&mut self, body: &Body) -> Result<(), GoErr> {
+        let mut batch: Vec<u8> = Vec::with_capacity(BATCH + BLOCK_HEADER + BLOCK_MAX);
+        // records in the batch: block indexes, then the recipe (`None`)
+        let mut held: Vec<(Option<usize>, usize)> = Vec::new();
+        let mut i = self.done;
+        loop {
+            let built = match i.cmp(&self.fresh.len()) {
+                std::cmp::Ordering::Less => {
+                    let r = self.push_block(i, body, &mut batch);
+                    held.push((Some(i), batch.len()));
+                    i += 1;
+                    r
+                }
+                std::cmp::Ordering::Equal => {
+                    batch.extend_from_slice(&self.recipe());
+                    held.push((None, batch.len()));
+                    i += 1;
+                    Ok(())
+                }
+                std::cmp::Ordering::Greater => Ok(()),
+            };
+            if let Err(e) = built {
+                held.pop();
+                self.flush(&batch, &held)?;
+                return Err(e);
+            }
+            if batch.len() >= BATCH || i > self.fresh.len() {
+                self.flush(&batch, &held)?;
+                batch.clear();
+                held.clear();
+                if i > self.fresh.len() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Write `batch` at `self.at`, then account for each record in it (ending at the offsets in
+    /// `held`) whose bytes were all written.
+    fn flush(&mut self, batch: &[u8], held: &[(Option<usize>, usize)]) -> Result<(), GoErr> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let base = self.at;
+        let (n, res) = gofs::write_all_at(&self.range.file, &self.range.path, batch, base);
+        for &(rec, end) in held {
+            if end as u64 > n {
+                break;
+            }
+            if let Some(i) = rec {
+                self.placed_block(i);
+            } else {
+                self.at = base + end as u64;
+                self.done += 1;
+                self.spool = None;
+            }
+        }
+        res
+    }
 }
+
+/// The most bytes of block records one `pwrite` of [`Span::write_all`] gathers (a record that
+/// starts below it is finished in the same write).
+const BATCH: usize = 256 << 10;
 
 /// Step 5, under the exclusive lock: after a failed write (`res`) give the range back or mark
 /// the span dead (`EKSD`); else index the new blocks (unless a tier-0 copy already is), then
@@ -674,5 +768,84 @@ mod tests {
         );
         assert!(s.get(b"o/t").is_none());
         assert_eq!(s.stats().keys, 0);
+    }
+
+    /// Step 4 of a PUT of `v` as `write_all` or as `write_next` in a loop: the error, if any,
+    /// and the pack's bytes. `change` flips a byte of the `change`th compressed frame first.
+    fn step4(v: &[u8], batched: bool, change: Option<usize>) -> (Option<String>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(vec![Tier {
+            dir: dir.path().as_os_str().as_encoded_bytes().to_vec(),
+            budget: 0,
+        }]);
+        cfg.logger = Logger::capture().0;
+        // the same write time in both runs
+        cfg.clock = std::sync::Arc::new(crate::store::TestClock::fixed(1));
+        let s = Store::open(cfg).unwrap();
+        let body = Body::Mem(v.to_vec());
+        let mut prep = prepare(&s.shared, b"o/t", v.len() as i64, &body).unwrap();
+        if let Some(k) = change {
+            // the kth fresh block in value order that is held as a frame
+            let mut frames: Vec<_> = prep
+                .probed
+                .iter()
+                .filter(|c| matches!(prep.compressed[&c.hash], Stored::Mem { .. }))
+                .map(|c| c.hash)
+                .collect();
+            let h = frames.remove(k);
+            if let Some(Stored::Mem { z, .. }) = prep.compressed.get_mut(&h) {
+                z[3] ^= 1;
+            }
+        }
+        let mut span = reserve(&s.shared, prep, b"o/t", v.len() as i64, b"").unwrap();
+        let res = if batched {
+            span.write_all(&body)
+        } else {
+            loop {
+                match span.write_next(&body) {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {}
+                    Err(e) => break Err(e),
+                }
+            }
+        };
+        let err = publish(&s.shared, span, res)
+            .err()
+            .map(|e| String::from_utf8(e.text()).unwrap());
+        s.close().unwrap();
+        (
+            err,
+            std::fs::read(dir.path().join("000001.pack")).unwrap_or_default(),
+        )
+    }
+
+    // 16-performance D2: batched pwrites write the bytes one pwrite per record wrote, over
+    // several batches, and fail with the same error and the same count of value bytes written
+    #[test]
+    fn batched_block_writes_match_one_write_per_record() {
+        // low-entropy noise: every block compresses, and none repeats
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let v: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b'a' + (x >> 60) as u8
+            })
+            .collect();
+        let (e1, p1) = step4(&v, true, None);
+        let (e2, p2) = step4(&v, false, None);
+        assert_eq!((e1, e2), (None, None));
+        assert!(p1.len() > 2 * BATCH, "{}", p1.len());
+        assert_eq!(p1, p2);
+        for k in [0, 40, 70] {
+            let (e1, _) = step4(&v, true, Some(k));
+            let (e2, _) = step4(&v, false, Some(k));
+            assert!(
+                e1.as_deref()
+                    .is_some_and(|e| e.contains("changed after its check"))
+            );
+            assert_eq!(e1, e2, "frame {k}");
+        }
     }
 }
