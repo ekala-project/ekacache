@@ -164,6 +164,8 @@ pkgs.testers.runNixOSTest {
           scratch = "untrusted";
           scratchSize = "1G";
         };
+        # adopted Q-PROTO-9: merged with the sockets and namespaces `trust` writes
+        settings.local.max_connections = 512;
       };
       users.users.alice.isNormalUser = true;
       environment.systemPackages = [ pkgs.socat ];
@@ -251,6 +253,7 @@ pkgs.testers.runNixOSTest {
             "journalctl -u ekacache.service -o cat"
             " | grep 'ekacache-untrusted/socket, read main untrusted, write untrusted' >/dev/null"
         )
+        shared.succeed("grep -E '\"max_connections\": ?512' /etc/ekacache/ecd.json")
         assert ask(shared, "PUT o/trusted 5\\nhello") == "OK\n"
         build = "nix-build --option sandbox true --option substituters ''' --no-out-link"
         # no hook: reads main, writes scratch, and main does not see it

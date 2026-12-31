@@ -14,6 +14,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ekacached::config::LocalLimits;
 use ekacached::identity::Identities;
 use ekacached::log::{LogCapture, Logger};
 use ekacached::peer::Auth;
@@ -302,12 +303,25 @@ impl InProc {
     }
 
     pub fn with_auth(slots: i64, auth: Auth) -> InProc {
-        InProc::build(slots, auth, None, QueueLimits::default(), &[])
+        InProc::build(slots, auth, None, QueueLimits::default(), &[], None)
     }
 
     /// A server whose store's PUT queue has these limits (`ecd-store.md` §Put queue).
     pub fn with_queue(queue: QueueLimits) -> InProc {
-        InProc::build(2, Auth::from_system(), None, queue, &[])
+        InProc::build(2, Auth::from_system(), None, queue, &[], None)
+    }
+
+    /// A server whose sockets have this cap and these timeouts (adopted Q-PROTO-9,
+    /// `ecd-protocol.md` §Limits and timeouts).
+    pub fn with_limits(slots: i64, limits: LocalLimits) -> InProc {
+        InProc::build(
+            slots,
+            Auth::from_system(),
+            None,
+            QueueLimits::default(),
+            &[],
+            Some(limits),
+        )
     }
 
     /// A server whose local role has an upstream (`ecd-remote.md` §Upstream), made from the
@@ -328,6 +342,7 @@ impl InProc {
             Some(Box::new(make)),
             QueueLimits::default(),
             namespaces,
+            None,
         )
     }
 
@@ -338,6 +353,7 @@ impl InProc {
         up: Option<Box<dyn FnOnce(Logger) -> Upstream + '_>>,
         queue: QueueLimits,
         namespaces: &[&str],
+        limits: Option<LocalLimits>,
     ) -> InProc {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().as_os_str().as_encoded_bytes().to_vec();
@@ -362,6 +378,9 @@ impl InProc {
                 .push((name.as_bytes().to_vec(), Store::open(cfg).unwrap()));
         }
         ctx.upstream = up.map(|make| Arc::new(make(log)));
+        if let Some(l) = limits {
+            ctx.limits = l;
+        }
         let ctx = Arc::new(ctx);
         let sock = dir.path().join("s");
         let rt = tokio::runtime::Builder::new_multi_thread()

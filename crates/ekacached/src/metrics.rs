@@ -407,6 +407,30 @@ fn local_families(o: &mut String, l: &Ctx) {
             Val::Int(l.puts_denied()),
         );
     }
+    // adopted Q-PROTO-9 (2026-12-31, ecd-protocol.md §Limits and timeouts)
+    let c = l.conn_figures();
+    for (name, kind, help, v) in [
+        (
+            "ekacache_local_connections",
+            "gauge",
+            "connections open on the local role's Unix sockets",
+            c.open,
+        ),
+        (
+            "ekacache_local_refused_total",
+            "counter",
+            "connections closed at accept by local.max_connections",
+            c.refused,
+        ),
+        (
+            "ekacache_local_timeouts_total",
+            "counter",
+            "connections closed by local.idle_timeout_ms or local.io_timeout_ms",
+            c.timeouts,
+        ),
+    ] {
+        single(o, name, kind, help, Val::Int(v));
+    }
     let Some(up) = &l.upstream else {
         return;
     };

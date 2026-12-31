@@ -153,6 +153,7 @@ or set of these, named as in the file:
 | `identities` (list) | `name`, `token_sha256`, `cert_dns`, `cert_sha256`, `read`, `write`, `max_connections`, `admin`, `requests_per_second`, `bytes_per_second` |
 | `limits` | `max_connections`, `handshake_timeout_ms`, `idle_timeout_ms`, `io_timeout_ms`, `max_put_memory`, `throttle_max_ms`, `drain_timeout_ms` |
 | `upstream` | `servers`, `tls.ca`, `tls.cert`, `tls.key`, `tls.server_name`, `token_file`, `upload`, `queue_entries`, `connections`, `deadline_ms`, `breaker_failures` |
+| `local` | `max_connections`, `idle_timeout_ms`, `io_timeout_ms` (the local sockets' [connection limits](configuring-ecd.md#connections)); `trust` adds its sockets and namespaces |
 | top level | `admin_listen` |
 
 An option left at `null` is not written, so `ecd` uses its own default. Budgets (`size`,

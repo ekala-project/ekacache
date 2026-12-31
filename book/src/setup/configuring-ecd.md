@@ -70,6 +70,28 @@ Two things to watch for:
 
 Slots only limit misses. Cache hits take no slot.
 
+## Connections
+
+`ecd` closes connections that misbehave, so that a stuck or hostile client cannot tie up its
+memory or file descriptors. The limits cover every socket of the local daemon together:
+
+| Field of `local` | Default | Meaning |
+|---|---|---|
+| `max_connections` | `8192` | open connections. One more is closed at once, without a reply, and its compile runs uncached and without a slot |
+| `idle_timeout_ms` | `3600000` (1 h) | how long a connection may wait between requests. It never applies to a connection that holds a compile slot or is waiting for one, so a long compile is never cut off |
+| `io_timeout_ms` | `60000` (1 min) | how long a read or write in the middle of a request may make no progress, for example a client that stops reading a value |
+
+These apply without any config. To change them, set them in the `local` section of the
+`EKACACHED_CONFIG` file and restart `ecd`:
+
+```json
+{ "local": { "max_connections": 16384, "io_timeout_ms": 120000 } }
+```
+
+Values are whole numbers from 1 to 2147483647. Connections closed this way count in
+`ekacache_local_refused_total` and `ekacache_local_timeouts_total` on the
+[metrics page](../operating/monitoring.md#metrics-and-health-checks).
+
 ## Store directory
 
 `NIX_STORE_DIR` tells `ecd` which tree it fingerprints when `ec` asks about store files. It
