@@ -252,20 +252,51 @@ impl Client {
     /// `RecvExactly(n)`. The value's buffer is allocated once at the length the reply gave
     /// (at most `MAX_OBJECT_SIZE`), not grown as the bytes arrive: growing a 64 MiB value
     /// cost 17% of its GET. If that much cannot be reserved, it grows as before.
+    ///
+    /// The buffered bytes are taken first. While at least a buffer's worth is still due, the
+    /// rest is read straight into the value (B1), never past its end, so nothing of the next
+    /// reply is read early; the bytes, and a short read failing, are those of reading through
+    /// `Fill`. A shorter tail goes through `Fill`, which may pick up pipelined replies with it.
     fn recv_exactly(&mut self, n: usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         if out.try_reserve_exact(n).is_err() {
-            out.reserve(n.min(BUF_SIZE * 16));
+            out.reserve_exact(n.min(BUF_SIZE * 16));
         }
         while out.len() < n {
+            let due = n - out.len();
+            if self.start == self.end && due >= BUF_SIZE {
+                if out.len() == out.capacity() {
+                    out.reserve_exact(out.len().min(due));
+                }
+                // reading into all of the spare capacity must not run past the value
+                if out.capacity() <= n {
+                    if !self.read_into(&mut out) {
+                        return None;
+                    }
+                    continue;
+                }
+            }
             if self.start == self.end && !self.fill() {
                 return None;
             }
-            let take = (self.end - self.start).min(n - out.len());
+            let take = (self.end - self.start).min(due);
             out.extend_from_slice(&self.buf[self.start..self.start + take]);
             self.start += take;
         }
         Some(out)
+    }
+
+    /// One `read` into `out`'s spare capacity, which is not empty. As in `Fill`, a return of
+    /// 0 or an error fails.
+    fn read_into(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(fd) = &self.fd else {
+            return false;
+        };
+        debug_assert!(out.capacity() > out.len());
+        matches!(
+            rustix::io::read(fd, rustix::buffer::spare_capacity(out)),
+            Ok(n) if n > 0
+        )
     }
 
     /// `RecvValue` (`cache_client.cc:143-155`). On version 2 the value is raw, and a reply
@@ -787,6 +818,41 @@ mod tests {
         let (mut c, mut s) = pair_v(2);
         s.write_all(format!("OK {}\n", MAX_OBJECT_SIZE + 1).as_bytes())
             .unwrap();
+        assert_eq!(c.get(b"d"), None);
+        assert!(!c.connected());
+    }
+
+    /// B1: a value larger than the buffer is read straight into its `Vec` once the buffer is
+    /// drained. The bytes are the same, a pipelined reply after it is still read, and a value
+    /// cut short still fails.
+    #[test]
+    fn large_values_read_directly() {
+        let big: Vec<u8> = (0..3 * BUF_SIZE + 12_345)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let (mut c, s) = pair_v(2);
+        let sent = big.clone();
+        let h = std::thread::spawn(move || {
+            let mut s = s;
+            // the header and the first bytes in one write, the rest in odd pieces
+            let mut first = format!("OK {}\n", sent.len()).into_bytes();
+            first.extend_from_slice(&sent[..100]);
+            s.write_all(&first).unwrap();
+            for chunk in sent[100..].chunks(BUF_SIZE / 3 + 7) {
+                s.write_all(chunk).unwrap();
+            }
+            s.write_all(b"OK 3\nabcMISS\n").unwrap();
+            s
+        });
+        let got = c.get_many(&[b"a", b"b", b"c"]);
+        assert_eq!(got, vec![Some(big.clone()), Some(b"abc".to_vec()), None]);
+        assert!(c.connected());
+        let mut s = h.join().unwrap();
+        // cut short after more than a buffer's worth
+        s.write_all(format!("OK {}\n", big.len()).as_bytes())
+            .unwrap();
+        s.write_all(&big[..=2 * BUF_SIZE]).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(c.get(b"d"), None);
         assert!(!c.connected());
     }
