@@ -39,6 +39,29 @@ fn identity_value_vectors() {
     assert_eq!(all, [s(ABC), s(EMPTY)]);
 }
 
+/// `implementation/16-performance.md` §D5: a cold batch, hashed partly on several threads,
+/// gives the answers one-by-one lookups give, in order, misses included.
+#[test]
+fn a_cold_batch_answers_in_order() {
+    let store = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for i in 0..300u32 {
+        let path = store.path().join(format!("f{i}"));
+        if i % 7 != 3 {
+            // large enough that the batch outlasts the serial budget
+            let body: Vec<u8> = (0..(64u32 << 10) + i).map(|x| (x ^ i) as u8).collect();
+            std::fs::write(&path, body).unwrap();
+        }
+        paths.push(b(&path));
+    }
+    paths.push(b"/elsewhere/x".to_vec());
+    let got = Identities::new(&b(store.path())).of_many(&paths);
+    let one = Identities::new(&b(store.path()));
+    let want: Vec<Vec<u8>> = paths.iter().map(|p| one.of(p)).collect();
+    assert_eq!(got, want);
+    assert!(got[3].is_empty() && got[300].is_empty() && got[0].len() == 34);
+}
+
 /// `TestIdentityMatchesJigAndTracksRewrites`.
 #[test]
 fn identity_matches_ec_and_tracks_rewrites() {

@@ -994,15 +994,13 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
                 }
             }
             let c = Arc::clone(self.ctx);
+            // §D5: a cold batch is hashed on a few threads, the answers in order
             let answers = blocking(move || {
-                batch
-                    .iter()
-                    .map(|p| {
-                        let mut a = c.idents.of(p);
-                        a.push(b'\n');
-                        a
-                    })
-                    .collect::<Vec<_>>()
+                let mut answers = c.idents.of_many(&batch);
+                for a in &mut answers {
+                    a.push(b'\n');
+                }
+                answers
             })
             .await
             .ok_or(Hangup)?;
