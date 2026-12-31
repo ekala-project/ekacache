@@ -1,5 +1,6 @@
 //! Budgets, victims, demotion and eviction (`ecd-store.md` §Budgets, victims, demotion and
-//! eviction; adopted Q-STORE-7 for the fsyncs; Q-STORE-8, Q-STORE-10, Q-STORE-12, Q-STORE-13
+//! eviction; adopted Q-STORE-7 for the fsyncs, Q-STORE-12 and the unlinks outside the lock
+//! (2026-12-31); Q-STORE-8, Q-STORE-10, Q-STORE-13
 //! kept).
 //!
 //! `moveDown` to a slower tier is split into the unlocked copy (`begin`) and the locked switch

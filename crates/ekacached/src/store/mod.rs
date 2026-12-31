@@ -7,7 +7,9 @@
 //! (adopted Q-STORE-6, Q-STORE-16). The central store adds purge filtering
 //! (`behaviors/ecd-remote.md` §Purges). Adopted changes implemented here: Q-STORE-1 (hints sorted
 //! by record offset), Q-STORE-2 (empty packs dropped at open and close), Q-STORE-5 (demoter
-//! kicked at open), Q-STORE-7 (fsync on seal and demotion), and the block store (B2, adopted
+//! kicked at open), Q-STORE-7 (fsync on seal and demotion), Q-STORE-3, -4, -9, -11, -12 (pack
+//! names, load failures, rotation; seals and unlinks outside the lock, 2026-12-31), and the
+//! block store (B2, adopted
 //! 2026-12-05): values longer than `INLINE_MAX` are recipes over content-addressed blocks,
 //! written in spans (§Cutting blocks, §Pack file format, §Put, §Get; `spec/blocks.qnt`); and
 //! the PUT queue (§Put queue, adopted 2026-12-08; [`queue`]), through which the local daemon
