@@ -138,6 +138,9 @@ moves the whole tail). `mask/hashes/depfile-300` runs at 192 MiB/s, against 7 Gi
 milliseconds per hit in content mode. Build the output in one pass. A 32-character hash never
 contains `/`, so resuming at `h + 1` gives the same result as skipping the hash. Check with the
 `ec-keys.md` vectors plus a proptest against the old function.
+**Done (2026-12-31):** both build their output in one pass (`resolve_all` one pass per root,
+resuming at the end of the masked root as before). Proptests compare them with the splicing
+versions, kept in the tests (`store_path::tests::*_matches_splicing`).
 
 **C2. Validation costs about 0.8 µs per manifest line** (`manifest/validate/300-store-paths`:
 232 µs). Each line allocates a resolved path (`parse`), an id (`S:` + path), and
