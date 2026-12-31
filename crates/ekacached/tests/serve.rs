@@ -134,7 +134,31 @@ fn wire_examples() {
         srv.logs.strings(),
         ["put k: bad put", "put k: unexpected EOF"]
     );
-    assert!(srv.connect().stats().contains(" puts=3 "));
+    // adopted Q-PROTO-2: none of the three was answered `OK` (Go counted two)
+    assert!(srv.connect().stats().contains(" puts=1 "));
+}
+
+/// Adopted Q-PROTO-2: `puts` counts exactly the PUTs answered `OK`, and none of the PUTs that
+/// hang up.
+#[test]
+fn puts_counts_only_accepted_puts() {
+    let srv = InProc::start(1);
+    let mut c = srv.connect();
+    c.put(b"o/k", b"one");
+    c.put(b"o/k", b"two");
+    for req in [
+        &b"PUT k x\n"[..],
+        b"PUT k -1\n",
+        b"PUT k 2147483649\n",
+        b"PUT k 4\nab",
+    ] {
+        let (got, end) = transcript(&srv, req);
+        assert!(got.is_empty() && end != End::Open, "{}", show(req));
+    }
+    let stats = srv.connect().stats();
+    assert!(stats.contains(" puts=2 "), "{stats}");
+    let (_, _, puts) = srv.ctx.counts();
+    assert_eq!(puts, 2);
 }
 
 /// The rest of a connection that sent `req` and then EOF.
@@ -233,7 +257,7 @@ fn framed_values_below_version_2() {
 }
 
 /// B2 §PUT step 5: a body that is not a framed value is `bad value`: logged, a hang-up, nothing
-/// stored, and `puts` counted (Q-PROTO-2).
+/// stored, and `puts` not counted (adopted Q-PROTO-2).
 #[test]
 fn bad_framed_put_hangs_up() {
     let srv = InProc::start(1);
@@ -261,7 +285,7 @@ fn bad_framed_put_hangs_up() {
     assert_eq!(srv.logs.strings(), vec!["put k: bad value"; 6]);
     let mut c = srv.connect();
     assert_eq!(c.get(b"k"), None);
-    assert!(c.stats().starts_with("gets=1 hits=0 puts=6 "));
+    assert!(c.stats().starts_with("gets=1 hits=0 puts=0 "));
 }
 
 /// Adopted Q-SLOT-1: a queued SLOT whose peer hangs up is dequeued; the token goes to the next
@@ -501,7 +525,7 @@ fn unicode_separators() {
     }
 }
 
-/// H6: a PUT the store refuses is logged and hangs up; the request still counts.
+/// H6: a PUT the store refuses is logged and hangs up, and is not counted (adopted Q-PROTO-2).
 #[test]
 fn refused_puts_are_logged() {
     let srv = InProc::start(1);
@@ -526,7 +550,7 @@ fn refused_puts_are_logged() {
     assert_eq!(srv.logs.strings(), want);
     let stats = srv.connect().stats();
     assert!(
-        stats.contains(" puts=6 ") && stats.contains(" keys=0 "),
+        stats.contains(" puts=0 ") && stats.contains(" keys=0 "),
         "{stats}"
     );
 

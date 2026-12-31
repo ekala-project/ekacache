@@ -134,7 +134,7 @@ Consequences, all current behavior (checked with Go 1.25):
 
 - `PUT k +3` is the same as `PUT k 3`. `PUT k 003` is also accepted (Q-PROTO-4).
 - `PUT k -1` parses. `Store.Put` then rejects it (size < 0): the daemon logs `put k: bad put`
-  and hangs up, and `puts` is incremented (Q-PROTO-2).
+  and hangs up. `puts` is not incremented (adopted Q-PROTO-2; Go incremented it).
 - `IDS -0` and `IDS +0` are the same as `IDS 0`.
 - `IDS 1048576` is accepted. `IDS 1048577` makes the daemon hang up.
 
@@ -235,7 +235,8 @@ Processing order (`main.go:125-130`, `main.go:61-70`, `store.go:263-328`):
 
 1. Parse `<len>` (§Number parsing). If parsing fails, hang up immediately. The body is not
    read and **`puts` is not incremented**.
-2. Increment `puts`.
+2. (Adopted Q-PROTO-2, 2026-12-31.) Nothing is counted here: `puts` goes up in step 7, when
+   the reply is `OK`. The Go daemon incremented `puts` at this point.
 3. `Store.Put` validates (`store.go:264`). It rejects the request with the error `bad put` if
    any of these holds:
    - `len(key) == 0`: cannot happen through the protocol;
@@ -258,7 +259,7 @@ Processing order (`main.go:125-130`, `main.go:61-70`, `store.go:263-328`):
    ([ecd-store.md §Put queue](ecd-store.md#put-queue)). If the queue is full, wait until it has
    room. The Go daemon appended the value here, under the store lock
    ([ecd-store.md §Put](ecd-store.md#put)).
-7. On success, write `OK\n`. The store appends the value afterwards.
+7. On success, increment `puts` and write `OK\n`. The store appends the value afterwards.
 
 (Adopted 2026-12-08.) In step 4 the body goes to memory only if it is under 4 MiB **and** the
 queue has room for it in memory (ecd-store.md §Put queue); otherwise it goes to the temporary
@@ -349,7 +350,7 @@ signed decimal, single spaces separate the fields, and there are no trailing spa
 |---|---|---|
 | `gets` | `GET` requests since start (hit or miss). `HAS` is not counted | `main.go:39` |
 | `hits` | `GET` requests that found the key, counted before the body is sent | `main.go:45` |
-| `puts` | `PUT` requests whose `<len>` parsed, **whether or not the store accepted them** | `main.go:62` |
+| `puts` | `PUT` requests answered `OK` (adopted Q-PROTO-2, 2026-12-31): queued for the store, dropped as a write-once duplicate, or dropped on a socket with no `write` namespace. A PUT that hangs up is not counted, nor is a queued one that fails after its `OK` (that is `ekacache_store_queue_failed_total`). Go counted every PUT whose `<len>` parsed | `main.go:62` |
 | `ids` | entries in the identity memo, which is never pruned | `identity.go:Len` |
 | `slots` | slot tokens currently granted (`out`) | `slots.go:Stats` |
 | `waiting` | `SLOT` requests currently queued | `slots.go:Stats` |
@@ -497,8 +498,8 @@ too: the pack is one `EKV1` record of 25 header bytes, the 1-byte key and the 3-
 
 Then, each on a new connection: `PUT k -1\n` (hang-up, log `put k: bad put`), `PUT k 5\nab`
 followed by EOF (hang-up, log `put k: unexpected EOF`), and `PUT k x\n` (hang-up, nothing
-logged). After these, `STATS` reports `puts=3`: the request with `x` was not counted, the other
-two were.
+logged). After these, `STATS` still reports `puts=1`: none of the three was answered `OK`
+(adopted Q-PROTO-2; the Go daemon reported `puts=3`, counting the two whose length parsed).
 
 ---
 
@@ -526,8 +527,16 @@ validation and before the body is read. Rejected keys or sizes, short bodies, sp
 
 **Impact**: `puts` is "PUT attempts with a numeric length", not "values stored".
 
-**Recommendation**: keep as-is. Adding a separate failure counter would change the STATS line
-format and needs sign-off.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** `puts` counts the PUT requests the
+daemon answers `OK`, and nothing else: it goes up just before the `OK` is written (§PUT step 7).
+A PUT that hangs up (bad key or size, short body, `bad value`, spool error, `store closed`) is
+not counted. Every PUT answered `OK` is, whatever the store does with it afterwards: one
+queued for the store, one dropped as a write-once duplicate (ecd-store.md §Write-once results),
+one read and dropped on a socket with no `write` namespace (ecd-remote.md §Local sockets and
+namespaces), and one whose store fails after the `OK` (counted again in
+`ekacache_store_queue_failed_total`). This matches the network protocol's `puts`
+(ecd-remote.md §STATS). The STATS line has the same fields in the same order; only the value
+changes. `ekacache_local_puts_total` follows it.
 
 ### Q-PROTO-3: Unicode white space splits tokens
 
