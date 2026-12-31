@@ -954,6 +954,7 @@ The local role:
 | `ekacache_local_saved_cpu_seconds_total` | counter | `tool` | (2026-12-28) compiler CPU time the hits replayed: STATS `<tool>_saved_cpu_us`, in seconds with six decimals |
 | `ekacache_local_saved_wall_seconds_total` | counter | `tool` | (2026-12-28) compiler wall-clock time the hits replayed: STATS `<tool>_saved_wall_us`, in seconds with six decimals |
 | `ekacache_local_puts_denied_total` | counter | | (2026-12-23) PUTs dropped on a socket with no `write` namespace; only when `local.sockets` is not empty |
+| `ekacache_local_unread_hits_total` | counter | `namespace`, `tool` | (2026-12-31) query GETs that missed on their socket and that this namespace, which the socket does not read, holds (§Unread answers); one series per namespace (`main` first, then the declared ones in name order) and tool (`cc`, `rustc`, `go`); only when `local.sockets` is not empty |
 | `ekacache_local_connections` | gauge | | (2026-12-31, adopted Q-PROTO-9) connections open on the local role's Unix sockets, from accept to close |
 | `ekacache_local_refused_total` | counter | | (2026-12-31) connections closed at accept by `local.max_connections` |
 | `ekacache_local_timeouts_total` | counter | | (2026-12-31) connections closed by `local.idle_timeout_ms` or `local.io_timeout_ms` |
@@ -1157,6 +1158,19 @@ with these differences:
 
 Answering a dropped PUT `OK` keeps ec unchanged: ec prints a failed store on the compiler's
 stderr (Q-CLIENT-9), and a read-only socket is not a failure.
+
+### Unread answers
+
+Added 2026-12-31 (phase N3 of
+[`implementation/18-local-namespaces.md`](../implementation/18-local-namespaces.md)). It
+measures what keeping untrusted writes out costs trusted builds before anyone relies on it.
+When a GET of a query key (`m/…` or `go/a/…`, the keys that open a query in ecd-protocol.md
+§Query outcomes) gets `MISS` on a socket, ecd looks the key up in each local namespace, `main`
+included, that the socket's `read` list does not name. Each one that holds the key, or has a
+PUT of it queued, adds 1 to `ekacache_local_unread_hits_total{namespace,tool}` (§Metrics).
+The lookup has no recency effect, never asks the upstream, and changes no reply or other
+counter. A hit and other keys are not looked up. On a socket that reads every namespace
+there is nothing to count.
 
 ### What it guarantees
 

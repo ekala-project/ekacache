@@ -84,7 +84,7 @@ derivation (`requiredSystemFeatures`, environment, name).
 |---|---|---|
 | N1 | `local` config, extra sockets, namespace stores, dropped PUTs, metrics, NixOS `trust` options and trusted hook, VM test, book page, `spec/remote.qnt` sockets and namespaces | done 2026-12-23 |
 | N2 | manifest fall-through: the daemon returns each readable namespace's `m/<k1>` and ec uses the first that validates (local protocol version 3, ec change) | not started, needs sign-off |
-| N3 | observe mode: count trusted misses that scratch would have answered, to measure the cost on real builds before enforcing | not started |
+| N3 | observe mode: count trusted misses that scratch would have answered, to measure the cost on real builds before enforcing | done 2026-12-31: always on, no switch, since it only reads an index on a miss; `ekacache_local_unread_hits_total` (ecd-remote.md §Unread answers) |
 | N4 | per-namespace upstream credentials, so scratch can be shared between untrusted hosts through a central namespace of its own | not started |
 | N5 | per-build tenant tokens mounted by the hook, so untrusted builds of different tenants cannot poison each other; a basis for quorum promotion between tenants | idea only |
 

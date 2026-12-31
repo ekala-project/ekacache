@@ -137,6 +137,7 @@ The metrics carry the `STATS` figures and more, named `ekacache_<area>_<what>`:
 | `ekacache_local_*` | the socket's `gets`, `hits`, `puts`, `ids` and slot figures, and the slot limit; connections open on the local sockets (`connections`), closed at accept over `local.max_connections` (`refused_total`) and closed by a timeout (`timeouts_total`) |
 | `ekacache_local_queries_total{tool,outcome}` | queries per `tool` (`cc`, `rustc`, `go`) by `outcome` (`hit`, `new_key`, `inputs_changed`, `object_gone`) |
 | `ekacache_local_timed_hits_total{tool}`, `ekacache_local_saved_cpu_seconds_total{tool}`, `ekacache_local_saved_wall_seconds_total{tool}` | per `tool` (`cc`, `rustc`): hits with a known cost, and the compiler CPU and wall-clock time they saved |
+| `ekacache_local_unread_hits_total{namespace,tool}` | with extra local sockets: query misses that a namespace the socket does not read held ([Trusted and untrusted builds](../setup/trusted-builds.md)) |
 | `ekacache_upstream_*` | the `up_*` figures, with an upstream |
 | `ekacache_net_*` | connections, refusals, TLS errors, `denied`, `busy`, upload memory |
 | `ekacache_net_*{identity}` | per identity: requests by `verb`, hits, bytes received and sent, rate-limit refusals and time spent throttled |
