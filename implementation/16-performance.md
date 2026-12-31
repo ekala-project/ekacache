@@ -276,7 +276,7 @@ runs (`daemon/get/1M` 1.06 → 1.10 ms, the rest within 15%); the repeat of the 
 | Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing |
 | Hint write and pack unlink outside the store lock | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
 | Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies |
-| A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state |
+| A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |
 
 Decided on 2026-12-08:
 
