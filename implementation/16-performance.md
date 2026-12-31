@@ -240,7 +240,11 @@ inside its spread, so the context was not the cost; batched pwrites are still op
 index, the writer interned (and hashed) for every entry, and no `reserve`.
 `store/load/200k-keys` takes 146 ms, so a store of a few million keys takes seconds to open.
 Read the hint in large buffers, build each key once, cache the last writer and reserve from
-the hint size. §load and Q-STORE-15 still hold.
+the hint size. §load and Q-STORE-15 still hold. **Done (2026-12-31):** a hint is read whole
+(an I/O error keeps the bytes before it) and parsed in place by `load::hint_entries`, which
+eviction uses too; each key becomes its `Arc<[u8]>` once, straight from those bytes; a run of
+entries by one writer is interned once; and the index and block map reserve room for the
+hint's entries, counted in a first pass over the bytes, before they are indexed.
 
 **D4. Index hashing:** SipHash on every map, and a publish hashes the key four or five times
 (`get`, `unindex`, `remove`, `insert`, prefixes). Use the `entry` API. A seeded faster hasher
