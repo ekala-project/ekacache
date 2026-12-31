@@ -5,7 +5,7 @@
 | Platform | Status |
 |---|---|
 | Linux x86_64, aarch64 | supported and tested |
-| macOS aarch64, x86_64 | builds, but has not yet run on a Mac; experimental. On macOS, `ecd` does no peer authentication (see [Security and trust](security.md)). |
+| macOS aarch64, x86_64 | tested in CI (GitHub's `macos-15` and `macos-15-intel` runners), not yet used on builders. On macOS, `ecd` does no peer authentication (see [Security and trust](security.md)). |
 
 ## With Nix
 
