@@ -676,6 +676,53 @@ Compatibility: the new `T` members change every cc key, which amounts to a cache
 Q-KEY-10 it should come with a `cc-schema=` field. The new `env=` variables change keys only
 where they are set.
 
+### Q-KEY-14: A version bump misses even where only `$out` changed in the flags
+
+**Current behavior**: `$out` reaches a compile's arguments whenever a build system bakes an
+install path into the objects. openssl's `LIB_CPPFLAGS` passes `-DOPENSSLDIR`, `-DENGINESDIR`
+and `-DMODULESDIR` to every library object (`Configurations/unix-Makefile.tmpl`), and corepkgs
+configures `--openssldir=etc/ssl` under `$out`. In path mode the whole `$out` is in the key
+(§The `$out` placeholder: `MaskOut` is the identity). In content mode the hash is replaced by
+`eeee…e` but the name, which holds the version (`openssl-3.6.3`), stays. Either way a version
+bump changes the key of every object that sees `$out`.
+
+**Impact**: none on soundness. It looks like the reason version bumps get no cross-version
+hits, but measurement says it is not (below).
+
+**Recommendation**: keep as-is. Masking the name as well as the hash (`EKACACHE_MASK_OUT_NAME`,
+`STORE/eeee…e-` + `e` × len(name), same width, unmasked on replay) was prototyped on branch
+`proto/mask-out-name` and measured on corepkgs, 2026-12-31:
+
+| openssl 3.6.2 → 3.6.3, `-j32` | old build | bump | hits on the bump |
+|---|---|---|---|
+| path mode | 117.3 s | 115.7 s | 4691/6958 |
+| path mode, name masked | 114.4 s | 116.4 s | 4691/6958 |
+| content mode | 110.9 s | 145.3 s | 4691/6958 |
+| content mode, name masked | 134.5 s | 150.8 s | 4691/6958 |
+
+The hits are the same in all four and all come from within the build (the same source
+compiled twice, e.g. for the shared and the static library). Masked replay was sound:
+`--check` without a cache matched the stored outputs in both modes. Masking gains nothing
+because the version reaches the compiles by other routes, which no key masking can remove:
+
+- **Generated headers.** openssl generates `include/openssl/opensslv.h` from `VERSION.dat`,
+  and `macros.h` includes it from almost every source. Autoconf defines `PACKAGE_VERSION` in
+  `confdefs.h`, which every configure probe compiles (jq 1.8.1 → 1.8.2: 18 hits, all within
+  the build). LLVM 23.1.7 → 23.1.8 got 0 hits; its version is in the generated
+  `llvm-config.h`, presumed to be the cause (not traced).
+- **The sources change.** 177 openssl sources differ between 3.6.2 and 3.6.3, and 17 of
+  jq's ~22.
+- **Rust dependencies move.** corepkgs names the vendor directory `<pname>-<version>-vendor`,
+  so every crate path changes with the version (just 1.59.0 → 1.60.0: 6 hits). With a stable
+  vendor name, 123 of 228 lookups hit; most of the rest are the 64 of 157 `Cargo.lock`
+  crates that were bumped.
+
+Revisit only for builds whose objects differ by `$out` alone: the same version rebuilt with
+another `$out` (a changed `postInstall`, an input that does not reach the compiles). That is
+the case the prototype can win. For Rust, a version-free vendor directory in corepkgs gains
+more than any key change. Decision log: `implementation/16-performance.md` ("Decided on
+2026-12-31").
+
 ---
 
 ## Open questions
