@@ -86,7 +86,7 @@ Items deliberately left for later:
 - [x] Answer the P9 decision list (11). Signed off 2026-11-18 (STATUS.md §Decisions signed off).
 - [x] Flags raised in this plan that needed a yes/no before their phase shipped: the loader's
   key cap, the SIGQUIT exit status, the nixbld lookup, the abort text for the libstdc++
-  `terminate` cases, the refused `ec cache put`, the Mach-O fixup in P8a and the HELLO cost.
+  `terminate` cases (Q-DIR-4 later adopted on 2026-12-31 as an `ec:` message and exit 1), the refused `ec cache put`, the Mach-O fixup in P8a and the HELLO cost.
   All were signed off 2026-11-18 as built (STATUS.md §Decisions signed off).
 - [ ] Proposed changes still awaiting sign-off (`behaviors/README.md §Proposed changes`).
   None is implemented. Revisit after P10, when the difftest suite makes each one cheap to

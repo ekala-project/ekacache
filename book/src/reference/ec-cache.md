@@ -65,7 +65,8 @@ What is not: empty directories, directory modes, special files, and files that c
 read (skipped silently).
 
 `put-dir` exits 0 even when some uploads fail; it prints `ec: cache put … failed` for the
-first one. With no daemon it exits 2. A missing `<dir>` aborts `ec` (status 134 in a shell).
+first one. With no daemon it exits 2. If `<dir>` or a directory inside it cannot be read, it
+prints `ec: put-dir <key>: cannot read <path>: <error>`, stores no listing and exits 1.
 
 Don't change the tree while `put-dir` runs.
 

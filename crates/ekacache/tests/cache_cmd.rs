@@ -10,7 +10,6 @@ use ekacache_testkit::busy::CommandBusyExt as _;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -564,27 +563,55 @@ fn get_dir_trusts_the_listing() {
     assert!(!dst.join("unknown-kind").exists());
 }
 
+/// ADOPTED Q-DIR-4: a filesystem error during `put-dir` exits 1 with `ec: put-dir <key>:
+/// cannot read <path>: <error>`, after connecting, and the listing is never PUT.
 #[test]
-fn put_dir_of_a_missing_directory_aborts() {
+fn put_dir_filesystem_errors_exit_1() {
     let Some(d) = need_daemon() else { return };
     let dir = tempfile::tempdir().unwrap();
-    // Q-DIR-4 kept: SIGABRT after connecting, and the listing is never PUT
-    let o = cache(
-        rust(),
-        &d.sock,
-        "put-dir",
-        "tree/abort",
-        &dir.path().join("absent"),
-        &[],
-    );
-    assert_eq!(o.status.signal(), Some(libc::SIGABRT));
-    let o = cache(
-        rust(),
-        &d.sock,
-        "get",
-        "tree/abort",
-        &dir.path().join("l"),
-        &[],
-    );
+    let listing_absent = |key: &str| {
+        let o = cache(rust(), &d.sock, "get", key, &dir.path().join("l"), &[]);
+        assert_eq!(o.status.code(), Some(1), "{key}");
+    };
+    // a missing directory, and a file where the directory should be
+    let absent = dir.path().join("absent");
+    let file = dir.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    for (key, path, error) in [
+        ("tree/absent", &absent, "No such file or directory"),
+        ("tree/file", &file, "Not a directory"),
+    ] {
+        let o = cache(rust(), &d.sock, "put-dir", key, path, &[]);
+        assert_eq!(o.status.code(), Some(1), "{key}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(
+            stderr_lines(&o),
+            format!(
+                "ec: put-dir {key}: cannot read {}: {error}\n",
+                path.display()
+            )
+        );
+        listing_absent(key);
+    }
+    // an unreadable subdirectory, after a file was walked (root reads it anyway)
+    if rustix::process::geteuid().is_root() {
+        eprintln!("root reads mode-000 directories: subdirectory case skipped");
+        return;
+    }
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("locked")).unwrap();
+    std::fs::write(tree.join("locked/inner"), "x").unwrap();
+    std::fs::write(tree.join("top"), "top\n").unwrap();
+    chmod(&tree.join("locked"), 0o000);
+    let o = cache(rust(), &d.sock, "put-dir", "tree/locked", &tree, &[]);
+    chmod(&tree.join("locked"), 0o755);
     assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        stderr_lines(&o),
+        format!(
+            "ec: put-dir tree/locked: cannot read {}: Permission denied\n",
+            tree.join("locked").display()
+        )
+    );
+    listing_absent("tree/locked");
 }

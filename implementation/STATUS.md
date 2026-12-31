@@ -209,7 +209,7 @@ Each was a default chosen during the port. All twelve were confirmed as built:
 10. **The packaging puts the mode symlinks in `libexec/ekacache/`.** Legacy's symlink farm comes from
     the ekapkgs packaging, not this repository. Checking that ekapkgs points there is a
     cutover step (13 §Packaging).
-11. **Aborts with no message are kept from legacy**: Q-DRV-10, Q-DIR-4, Q-FIX-10, and a
+11. **Aborts with no message are kept from legacy**: Q-DRV-10, Q-FIX-10, and a
     `getcwd` failure in rustc mode. Where libstdc++ printed a `terminate` message, the port
     aborts with no text or a short one.
 12. **SIGTERM before the handlers exist** (Q-DAEMON-11). The window is reproduced: a SIGTERM
