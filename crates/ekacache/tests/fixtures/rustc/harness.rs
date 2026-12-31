@@ -47,6 +47,10 @@ pub struct State {
     pub store: HashMap<Vec<u8>, Vec<u8>>,
     /// In-memory daemon: hang up instead of storing a PUT whose key starts with this.
     pub refuse_put_prefix: Option<Vec<u8>>,
+    /// In-memory daemon: the reply to HELLO instead of `OK 1`; empty hangs up.
+    pub hello_reply: Option<Vec<u8>>,
+    /// In-memory daemon: a request had already arrived behind a HELLO when it was answered.
+    pub pipelined_after_hello: bool,
     conns: usize,
 }
 
@@ -192,7 +196,16 @@ fn serve(stream: UnixStream, conn: usize, st: &Mutex<State>) {
         let mut s = st.lock().unwrap();
         s.log.push(req.clone());
         let reply: Vec<u8> = match req.verb.as_str() {
-            "HELLO" => b"OK 1\n".to_vec(),
+            "HELLO" => {
+                if !r.buffer().is_empty() {
+                    s.pipelined_after_hello = true;
+                }
+                match &s.hello_reply {
+                    None => b"OK 1\n".to_vec(),
+                    Some(reply) if reply.is_empty() => return, // hang up
+                    Some(reply) => reply.clone(),
+                }
+            }
             "GET" => match s.store.get(&req.arg) {
                 Some(v) => {
                     let wire = ekacache_core::frame::encode(v).unwrap();
