@@ -107,7 +107,7 @@ fn manifest_mentions_incbin(store: &Store, text: &[u8], scan: &IncbinScan) -> bo
         || manifest::parse(store, text).iter().any(|e| {
             e.tab.is_some()
                 && !e.path.is_empty()
-                && !scan.read.contains(&e.path)
+                && !scan.read.contains(&*e.path)
                 && read_file(&e.path).is_some_and(|bytes| mentions_incbin(&bytes))
         })
 }

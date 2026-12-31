@@ -465,6 +465,18 @@ impl Store {
         Some(self.content_id(path, &content))
     }
 
+    /// `input_id_with(path, seen) == Some(want)`, without building the `S:` id of a store path
+    /// in path mode or copying a remembered one (C2).
+    pub fn input_id_is(&self, path: &[u8], want: &[u8], seen: &mut dyn FnMut(&[u8])) -> bool {
+        if is_store_path(path) && !self.by_content() {
+            return want.strip_prefix(b"S:") == Some(path);
+        }
+        if let Some(known) = self.known_ids.borrow().get(path) {
+            return known.as_slice() == want;
+        }
+        self.input_id_with(path, seen).as_deref() == Some(want)
+    }
+
     /// The `C:` id `input_id` gives `path` when it reads `content` from it: `HashOf(bytes)` for
     /// a store path, `HashOf(MaskOut(bytes))` otherwise.
     #[must_use]
@@ -766,6 +778,57 @@ mod tests {
             let st = content_store(&[]);
             st.remember_identity(sp, b"C:00".to_vec());
             assert_eq!(st.input_id(sp).unwrap(), b"C:00");
+        }
+    }
+
+    /// C2: `input_id_is` agrees with comparing `input_id`'s answer, in both modes, for store
+    /// paths, other files, missing files and remembered ids.
+    #[test]
+    fn input_id_is_agrees_with_input_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.h");
+        std::fs::write(&f, b"int a;\n").unwrap();
+        let fp = f.as_os_str().as_bytes().to_vec();
+        let sp = [
+            STORE_DIR,
+            b"/0123456789abcdfghijklmnpqrsvwxyz-zlib/include/zlib.h",
+        ]
+        .concat();
+        let paths = [
+            fp.clone(),
+            sp.clone(),
+            b"/nonexistent/x.h".to_vec(),
+            Vec::new(),
+        ];
+        for st in [path_store(), content_store(&[])] {
+            for pass in 0..2 {
+                if pass == 1 {
+                    st.remember_identity(&fp, b"C:00".to_vec());
+                    st.remember_identity(&sp, b"C:11".to_vec());
+                }
+                for p in &paths {
+                    let id = st.input_id(p);
+                    let mut wants = vec![
+                        b"S:".to_vec(),
+                        [b"S:", &p[..]].concat(),
+                        [b"S:", &p[..], b"x"].concat(),
+                        b"C:00".to_vec(),
+                        b"C:11".to_vec(),
+                        b"C:0d937065826369d51c16019b838d8932".to_vec(),
+                        Vec::new(),
+                    ];
+                    wants.extend(id.clone());
+                    for want in &wants {
+                        assert_eq!(
+                            st.input_id_is(p, want, &mut |_| {}),
+                            id.as_deref() == Some(&want[..]),
+                            "{} {}",
+                            s(p),
+                            s(want)
+                        );
+                    }
+                }
+            }
         }
     }
 
