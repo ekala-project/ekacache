@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 pub use clock::{Clock, SystemClock, TestClock};
 pub use demote::Prepared;
-pub use naming::scanf_pack_id;
+pub use naming::parse_pack_name;
 pub use pack::{Bloc, Loc};
 pub use queue::{
     MemClaim, QUEUE_BYTES, QUEUE_MEM, QUEUE_PUTS, QUEUE_WORKERS, QueueFigures, QueueLimits,
