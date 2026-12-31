@@ -150,6 +150,14 @@ let
     drain_timeout_ms = opt int31 "The longest shutdown waits for connections and uploads. ecd's default: 10000.";
   };
 
+  # the local role's Unix sockets (ecd-remote.md §Local sockets and namespaces; adopted
+  # Q-PROTO-9, ecd-protocol.md §Limits and timeouts). `trust` fills `namespaces` and `sockets`.
+  localType = freeform {
+    max_connections = opt int31 "Open connections on the local role's Unix sockets, all together; one more is closed at once. ecd's default: 8192.";
+    idle_timeout_ms = opt int31 "How long a connection that holds no compile slot may wait for its next request. Never applies while a slot is held or waited for. ecd's default: 3600000.";
+    io_timeout_ms = opt int31 "One read or write inside a request, or of a reply, making no progress. ecd's default: 60000.";
+  };
+
   upstreamType = freeform {
     servers = mkOption {
       type = types.listOf address;
@@ -194,6 +202,7 @@ let
       description = "Timeouts and caps for every listener, and the drain.";
     };
     upstream = opt upstreamType "The local role's central servers: read-through on misses and write-behind of local PUTs. Needs {option}`services.ekacache.local.enable`.";
+    local = opt localType "The local role's Unix sockets: the connection cap and timeouts. The `trust` options add the sockets and namespaces. Needs {option}`services.ekacache.local.enable`.";
     admin_listen = opt address ''
       `ip:port` of the plain HTTP endpoint for `/metrics`, `/healthz` and `/readyz`. It has no
       TLS and no authentication: bind it to loopback or a private network.
@@ -246,7 +255,11 @@ let
       )
     ];
   };
-  settings = userSettings // optionalAttrs (cfg.local.enable && trust.enable) { local = trustLocal; };
+  settings =
+    userSettings
+    // optionalAttrs (cfg.local.enable && trust.enable) {
+      local = (userSettings.local or { }) // trustLocal;
+    };
 
   listen = settings.listen or [ ];
   hasListen = listen != [ ];
@@ -519,8 +532,20 @@ in
           message = "services.ekacache: settings.upstream needs the local role (local.enable = true)";
         }
         {
-          assertion = !(trust.enable && userSettings ? local);
-          message = "services.ekacache: trust.enable writes settings.local itself; set one or the other";
+          assertion = cfg.local.enable || !(settings ? local);
+          message = "services.ekacache: settings.local needs the local role (local.enable = true)";
+        }
+        {
+          # the connection limits (adopted Q-PROTO-9) may sit next to what `trust` writes
+          assertion =
+            !(
+              trust.enable
+              && lib.any (n: (userSettings.local or { }) ? ${n}) [
+                "namespaces"
+                "sockets"
+              ]
+            );
+          message = "services.ekacache: trust.enable writes settings.local.namespaces and settings.local.sockets itself; set one or the other";
         }
         {
           assertion =

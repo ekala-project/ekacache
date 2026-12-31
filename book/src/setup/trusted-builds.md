@@ -211,4 +211,6 @@ machine's trusted builds may already read.
   host's file system and can reach the trusted socket.
 - **Not on macOS.** Nix's macOS sandbox is off by default. Use separate machines there, each with
   its own [central server identity](central-cache.md#namespaces-and-trust).
-- `local` is read at startup only: changing it needs a restart.
+- `local` is read at startup only: changing it needs a restart. Its
+  [connection limits](configuring-ecd.md#connections) cover the trusted and untrusted sockets
+  together.

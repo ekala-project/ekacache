@@ -17,7 +17,9 @@ upstream changes in §Local GET and §Write-behind, and the block metrics.
 None of this changes the Unix socket. Without `EKACACHED_CONFIG`, ecd behaves exactly as
 [ecd-daemon.md](ecd-daemon.md) and [ecd-protocol.md](ecd-protocol.md) say, apart from the two
 changes that also apply locally: accept errors are retried (Q-DAEMON-5, adopted) and IDS
-hashes while streaming (Q-ID-2, adopted).
+hashes while streaming (Q-ID-2, adopted). (2026-12-31: the Unix sockets also have a
+connection cap and timeouts, adopted Q-PROTO-9, set in `local`, ecd-protocol.md §Limits and
+timeouts.)
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119.
 
@@ -897,6 +899,9 @@ The local role:
 | `ekacache_local_saved_cpu_seconds_total` | counter | `tool` | (2026-12-28) compiler CPU time the hits replayed: STATS `<tool>_saved_cpu_us`, in seconds with six decimals |
 | `ekacache_local_saved_wall_seconds_total` | counter | `tool` | (2026-12-28) compiler wall-clock time the hits replayed: STATS `<tool>_saved_wall_us`, in seconds with six decimals |
 | `ekacache_local_puts_denied_total` | counter | | (2026-12-23) PUTs dropped on a socket with no `write` namespace; only when `local.sockets` is not empty |
+| `ekacache_local_connections` | gauge | | (2026-12-31, adopted Q-PROTO-9) connections open on the local role's Unix sockets, from accept to close |
+| `ekacache_local_refused_total` | counter | | (2026-12-31) connections closed at accept by `local.max_connections` |
+| `ekacache_local_timeouts_total` | counter | | (2026-12-31) connections closed by `local.idle_timeout_ms` or `local.io_timeout_ms` |
 | `ekacache_upstream_gets_total` | counter | | `up_gets` (only with `upstream`, as are the next six) |
 | `ekacache_upstream_hits_total` | counter | | `up_hits` |
 | `ekacache_upstream_failures_total` | counter | | `up_fails` |
@@ -1014,6 +1019,12 @@ control. The design is in
 |---|---|---|---|
 | `namespaces` | object, name to Namespace | `{}` | the local namespaces |
 | `sockets` | array of Socket | `[]` | Unix sockets besides the command line's |
+| `max_connections` | integer | `8192` | (adopted Q-PROTO-9, 2026-12-31) open connections on every Unix socket of the local role together ([ecd-protocol.md §Limits and timeouts](ecd-protocol.md#limits-and-timeouts-adopted-q-proto-9-2026-12-31)) |
+| `idle_timeout_ms` | integer | `3600000` | (adopted Q-PROTO-9) waiting for the next request line, while the connection holds no slot token |
+| `io_timeout_ms` | integer | `60000` | (adopted Q-PROTO-9) one read or write inside a request, or of a reply, making no progress |
+
+The three integers are as in §Limits (`1 ..= 2^31-1`; a timeout of `0` is an error), and apply
+without `EKACACHED_CONFIG` too, with these defaults.
 
 A Namespace has one field, `size` (string, default `"10"`): its budget, as `EKACACHED_SIZE`
 (`<n>[M|G|T]`, no suffix = GiB, `"0"` = unbounded). A namespace name is a namespace as in
@@ -1039,6 +1050,7 @@ nor `listen`, the usage error comes first. New config errors, in the format of �
 | two sockets with one `path` | `local socket "<p>": duplicate path` |
 | a `read` or `write` name that is neither `main` nor declared | `local socket "<p>": unknown namespace "<n>"` |
 | a `path` equal to the socket argument (bytes) | `local socket "<p>": same path as the command line's socket` |
+| `max_connections`, `idle_timeout_ms` or `io_timeout_ms` out of range | `local <field>: out of range` |
 
 The last is checked before any store is opened, like the others. `local` is not reloaded
 (§Reload step 5).

@@ -7,7 +7,8 @@
 //! `ecd: config <path>: <message>` (startup, exit 2) or logs as `reload <path>: <message>`.
 //! Paths in the file are JSON strings, so they are UTF-8 (Q-REMOTE-6). The `upstream` section is
 //! §Upstream §Config (R3a). The `local` section is §Local sockets and namespaces (adopted
-//! 2026-12-23).
+//! 2026-12-23), with the Unix sockets' cap and timeouts (adopted Q-PROTO-9, 2026-12-31,
+//! `ecd-protocol.md` §Limits and timeouts).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -52,6 +53,30 @@ pub struct LocalCfg {
     pub namespaces: Vec<LocalNamespace>,
     /// the sockets besides the one on the command line, in config order
     pub sockets: Vec<LocalSocket>,
+    /// the cap and timeouts of every local socket
+    pub limits: LocalLimits,
+}
+
+/// The Unix sockets' connection cap and timeouts (adopted Q-PROTO-9, `ecd-protocol.md`
+/// §Limits and timeouts). The defaults apply without a config too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalLimits {
+    /// open connections on every local socket together
+    pub max_connections: u32,
+    /// waiting for a request line while the connection holds no slot token
+    pub idle_timeout: Duration,
+    /// one read or write inside a request, or of a reply, making no progress
+    pub io_timeout: Duration,
+}
+
+impl Default for LocalLimits {
+    fn default() -> LocalLimits {
+        LocalLimits {
+            max_connections: 8192,
+            idle_timeout: Duration::from_millis(3_600_000),
+            io_timeout: Duration::from_millis(60_000),
+        }
+    }
 }
 
 /// A local namespace: a store of its own with its own budget.
@@ -191,6 +216,9 @@ struct RawLocal {
     namespaces: BTreeMap<String, RawLocalNamespace>,
     #[serde(default)]
     sockets: Vec<RawLocalSocket>,
+    max_connections: Option<u64>,
+    idle_timeout_ms: Option<u64>,
+    io_timeout_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -395,9 +423,31 @@ fn check_local(l: RawLocal) -> Result<LocalCfg, String> {
             write: s.write,
         });
     }
+    // adopted Q-PROTO-9: integers as in §Limits
+    let d = LocalLimits::default();
+    let int = |field: &str, v: Option<u64>, default: u64| -> Result<u64, String> {
+        match v {
+            None => Ok(default),
+            Some(n) if (1..=MAX_INT).contains(&n) => Ok(n),
+            Some(_) => Err(format!("local {field}: out of range")),
+        }
+    };
+    let ms = |field: &str, v: Option<u64>, default: Duration| -> Result<Duration, String> {
+        int(field, v, default.as_millis() as u64).map(Duration::from_millis)
+    };
+    let limits = LocalLimits {
+        max_connections: int(
+            "max_connections",
+            l.max_connections,
+            u64::from(d.max_connections),
+        )? as u32,
+        idle_timeout: ms("idle_timeout_ms", l.idle_timeout_ms, d.idle_timeout)?,
+        io_timeout: ms("io_timeout_ms", l.io_timeout_ms, d.io_timeout)?,
+    };
     Ok(LocalCfg {
         namespaces,
         sockets,
+        limits,
     })
 }
 
@@ -924,6 +974,40 @@ mod tests {
             "local socket \"/a\": unknown namespace \"x\""
         );
         assert!(local(r#""sockets": [{"path": "/a", "mode": 1}]"#).starts_with("unknown field"));
+    }
+
+    /// Adopted Q-PROTO-9 (`ecd-protocol.md` §Limits and timeouts): the Unix sockets' cap and
+    /// timeouts, their defaults, and their range check.
+    #[test]
+    fn local_limits() {
+        let d = LocalLimits::default();
+        assert_eq!(d.max_connections, 8192);
+        assert_eq!(d.idle_timeout, Duration::from_secs(3600));
+        assert_eq!(d.io_timeout, Duration::from_secs(60));
+        let c = Config::parse(br#"{"local": {}}"#).unwrap();
+        assert_eq!(c.local.unwrap().limits, d);
+        let c = Config::parse(
+            br#"{"local": {"max_connections": 3, "idle_timeout_ms": 250, "io_timeout_ms": 100}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.local.unwrap().limits,
+            LocalLimits {
+                max_connections: 3,
+                idle_timeout: Duration::from_millis(250),
+                io_timeout: Duration::from_millis(100),
+            }
+        );
+        for (field, v) in [
+            ("max_connections", "0"),
+            ("idle_timeout_ms", "0"),
+            ("io_timeout_ms", "2147483648"),
+        ] {
+            assert_eq!(
+                err(&format!(r#"{{"local": {{"{field}": {v}}}}}"#)),
+                format!("local {field}: out of range")
+            );
+        }
     }
 
     #[test]

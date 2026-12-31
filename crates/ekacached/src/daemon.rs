@@ -19,7 +19,9 @@
 //! §Reload): the admin endpoint is bound last, SIGINT/SIGTERM with a config drain first, and
 //! SIGHUP also reloads TLS files and limits. Adopted 2026-12-23 (`ecd-remote.md` §Local sockets
 //! and namespaces): the config's `local` section opens a store per local namespace and a Unix
-//! socket per entry of `sockets`, each made like the command line's.
+//! socket per entry of `sockets`, each made like the command line's. Adopted Q-PROTO-9
+//! (2026-12-31, `ecd-protocol.md` §Limits and timeouts): `local`'s connection cap and timeouts
+//! (or their defaults) go to every local socket.
 //!
 //! SIGQUIT keeps the Rust default (terminate with a core), where Go dumps goroutines and exits 2.
 
@@ -639,6 +641,8 @@ fn open_local(
     ctx.upstream = upstream;
     ctx.namespaces = namespaces;
     ctx.extra_sockets = extra.len();
+    // adopted Q-PROTO-9: the cap and timeouts of every local socket, the defaults without `local`
+    ctx.limits = local_cfg.map(|l| l.limits).unwrap_or_default();
     let ctx = Arc::new(ctx);
     Local {
         listener,
