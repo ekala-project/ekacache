@@ -1,6 +1,6 @@
 # Implementation status
 
-As of 2026-11-18, branch `rust-port-spec`. The code for P0–P9 is written, and P10's packaging is
+As of 2026-11-18 (the port was done on branch `rust-port-spec`, since merged). The code for P0–P9 is written, and P10's packaging is
 done. The rest of P10 is operational and time-gated, and has not started: rolling out on
 builders, 30 days of green difftests, then legacy removal (13 §Rollout order, §Legacy removal).
 

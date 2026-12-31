@@ -44,5 +44,5 @@ mapped into the Nix sandbox.
   [Troubleshooting](operating/troubleshooting.md).
 
 > **Status.** ekacache is the Rust rewrite of jig and jigd. It is tested on Linux (x86_64
-> and aarch64). The macOS code compiles but has not yet run on a Mac, so treat macOS as
-> experimental. If you are moving from jig, read [Coming from jig](jig.md).
+> and aarch64). The test suite also passes on macOS (aarch64 and x86_64) in CI, but macOS
+> has not been used on real builders yet. If you are moving from jig, read [Coming from jig](jig.md).
