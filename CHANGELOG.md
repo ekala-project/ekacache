@@ -14,6 +14,11 @@
   release have no cost, so their hits count but save nothing. Keys are unchanged. Each store
   adds one small entry, and each hit makes one more lookup.
 
+### Changed
+
+- `ec slot` and C/C++ mode print `ec: cannot execute …` or `ec: fork failed` when they cannot
+  run the program, instead of exiting 127 silently.
+
 ## 0.3.0 (2026-12-27)
 
 Upgrading from 0.2.0: rustc entries miss once (`rs-schema=10`), as do cc entries written

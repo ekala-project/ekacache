@@ -181,7 +181,9 @@ iterator fail, which aborts the process, because ec is built without exceptions.
 `ec slot <program> [args...]` (`main.cc:66-74`): with no program, prints
 `usage: ec slot <program> [args...]\n` to stderr and exits 2. Otherwise it takes a job slot
 (the `Slot` guard, `ec-cache-client.md`), runs `Run(program, args, inherit)` (with a `PATH`
-search), releases the slot and exits with the program's status as mapped by `Run`.
+search), releases the slot and exits with the program's status as mapped by `Run`. A program
+that cannot be run gives `ec: cannot execute <program>: <strerror>\n` and 127, and a failed
+`fork` gives `ec: fork failed\n` and 127 (adopted 2026-12-31, Q-DISPATCH-4, Q-DISPATCH-5).
 
 ## `stats` subcommand (adopted 2026-12-23)
 
@@ -218,10 +220,33 @@ to 8 bits by `exit`).
 2. `argv` = `[program, args...]`, where `program` is the string as given (a bare name or a path).
 3. `fork()`. On failure, return status **127** with captured text `ec: fork failed\n`. Callers
    that inherit stderr drop that text (Q-DISPATCH-4).
+
+   **Adopted change (2026-12-31, Q-DISPATCH-4):** when the child's stderr would not be
+   captured (`kInherit`, `kCaptureStdout`), `ec: fork failed\n` is written to ec's stderr
+   instead, and the captured text is empty, so `kCaptureStdout` callers no longer see it as
+   the child's stdout. With `kCapture` it stays the captured text, which the caller writes
+   to stderr (cc mode's store, `ec-cc-mode.md` §Running the compiler). The Rust port's `TeeStderr` mode
+   (step 5) does both. The status is still **127**.
 4. Child: if capturing, `dup2` the pipe's write end onto fd 2 (or 1) and close both pipe fds.
    `execvp(program, argv)` (with a `PATH` search when `program` has no `/`). On failure,
    `_exit(127)` with **no message** (Q-DISPATCH-5). The child inherits ec's whole environment,
    including `EKACACHE_SLOT` and `EKACACHE_ABSENT_LOG` when set, stdin, and the uncaptured stdout or stderr.
+
+   **Adopted change (2026-12-31, Q-DISPATCH-5):** a failed `execvp` is reported as
+   `ec: cannot execute <program>: <strerror(errno)>\n`, the same text as launcher `Exec`
+   (§Launcher mode), with `<program>` as given (a bare name when `PATH` was searched) and
+   the `errno` that `execvp` left. The status is still **127**. The text goes where the
+   child's stderr goes: into the captured text with `kCapture` (and, with `TeeStderr`, to
+   ec's stderr as well), and to ec's stderr otherwise (`kInherit`, `kCaptureStdout`, or a
+   capture whose pipe could not be made). A program that runs and exits 127 itself is not
+   reported. Nothing is written between `fork` and `exec` that needs an allocation: the
+   child writes its `errno` (four bytes, native byte order) to a close-on-exec pipe and
+   `_exit(127)`s; ec reads that pipe to EOF right after `fork` (a successful `exec` closes
+   it with nothing written) and formats the message itself. If that pipe cannot be created,
+   the failure is silent as before. In cc mode the captured message is ordinary compiler
+   stderr: it is forwarded, and the failure is not stored when the text contains
+   `No such file or directory` or one of the Q-CC-5 strings, or when no depfile was
+   written (`ec-cc-mode.md` §Failure).
 5. Parent: if capturing, read the pipe to EOF into `stderr_text` (4096-byte reads). The Rust
    port's `TeeStderr` mode (rustc mode's miss, adopted Q-RS-14 in `ec-rustc-mode.md`) also
    writes each chunk to ec's stderr as it is read, and writes the `ec: fork failed` text of
@@ -250,7 +275,8 @@ failure only when this holds (`ec-cc-mode.md`).
 ### Exec in launcher mode
 
 Launcher mode for `go` and other programs uses `execv` (no `PATH` search) in place of
-`fork`+`exec`. Errors are reported as above (127 with a message).
+`fork`+`exec`. Errors are reported as above (127 with a message). Since the adoption of
+Q-DISPATCH-5 (2026-12-31), `Run`'s failed `execvp` prints the same text.
 
 ---
 
@@ -322,7 +348,10 @@ using `kInherit` (uncached compiles, `ec slot`) only look at `status`.
 
 **Impact**: the build sees exit 127 with no explanation.
 
-**Recommendation**: change, needs sign-off (print the message whenever stderr is inherited).
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** Whenever the child's stderr is not
+captured (`kInherit`, `kCaptureStdout`), `Run` writes `ec: fork failed\n` to ec's stderr and
+returns 127 with empty captured text; with `kCapture` the text stays the captured text, which
+the caller prints (§Run step 3).
 
 ### Q-DISPATCH-5: exec failure is silent in `Run`, loud in launcher `Exec`
 
@@ -332,7 +361,11 @@ with a misconfigured `EKACACHE_CC`, `ec slot nosuch`). Launcher `Exec` prints
 
 **Impact**: confusing "exit 127" with no message.
 
-**Recommendation**: change, needs sign-off (report `execvp` errors on stderr from the child).
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** A failed `execvp` in `Run` reports
+`ec: cannot execute <program>: <strerror(errno)>\n` (launcher `Exec`'s text) on the child's
+stderr, that is in the captured text when stderr is captured and on ec's stderr otherwise,
+and the status stays 127. The child only passes `errno` back through a close-on-exec pipe;
+ec formats the message (§Run step 4).
 
 ### Q-DISPATCH-6: `waitpid` failure reports status 1
 

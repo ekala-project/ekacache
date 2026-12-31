@@ -99,9 +99,9 @@ is safe: the next start recovers.
 | `ec: no etc/ekacache.json next to the binary and EKACACHE_CC unset` (1) | a compiler-named `ec` cannot find the real compiler; see [Hooking ec into a build](../builds/integration.md#option-2-a-compiler-named-symlink) |
 | `ec: <name> called but etc/ekacache.json names no fc` (1) | a Fortran name with no Fortran compiler configured |
 | `ec: cannot write <path>: <error>` (1) | a hit could not write its output |
-| `ec: cannot execute <program>: <error>` (127) | launcher mode could not run the program |
+| `ec: cannot execute <program>: <error>` (127) | `ec` could not run the program: in launcher mode, `ec slot`, or C/C++ mode (for example a wrong `EKACACHE_CC`) |
+| `ec: fork failed` (127) | `ec` could not start a process, for example at the user's process limit |
 | `ec: cache put <key> failed` | a result was not stored; the build is unaffected |
-| exit 127 with no message | `ec slot` or C/C++ mode could not run the program, for example a wrong `EKACACHE_CC` |
 
 ## Builds behave differently with the cache
 
