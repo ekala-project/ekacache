@@ -54,6 +54,13 @@ contents without that path, its UUID and its signature. On Linux it is a `.so` w
 path starts with the package's `$out/lib`, so `ec` identifies it without the `$out`
 entries. A crate that uses a derive macro therefore hits in another derivation too.
 
+Each `--extern` file is identified by its contents, and a crate used by many others would be
+hashed once per dependent. `ec` keeps each file's identity in `$TMPDIR/.ekacache-ids-<uid>`,
+keyed by the file's size, inode and timestamps, and reads the file again only when one of
+them changes. Files changed in the last two seconds are always hashed. In a Nix build
+`$TMPDIR` is the build directory, so this lasts for one build. Set `EKACACHE_ID_CACHE=0` to
+turn it off.
+
 One case can go wrong outside a Linux sandbox: a crate that stores a build path as a
 value, such as `env!("CARGO_MANIFEST_DIR")` kept in a string, and reads it at run time
 later in the same build (from a test or a build script). A hit from another build
