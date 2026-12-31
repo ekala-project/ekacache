@@ -75,14 +75,22 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         None
     };
     let have_source = source.is_some();
+    // B5: HELLO goes out now and its reply is read once k1 is known, so the round trip
+    // overlaps the key. A HELLO that fails then reaches the same uncached run as a failed
+    // connect here; nothing before it prints, logs or sends behind HELLO (an IDS request reads
+    // the reply first).
     let source = match source {
-        Some(s) if client.connect(&ctx.socket) => s,
+        Some(s) if client.connect_deferred(&ctx.socket) => s,
         _ => return run_uncached(&mut client, ctx, rustc, &inv, have_source, &label, &clock),
     };
 
     let tool_path = on_path(rustc, &ctx.env);
     let stdlib = key::stdlib_ids(&mut client, &ctx.store, &tool_path, &inv.sysroot);
     let Ok(cwd) = std::env::current_dir() else {
+        // as before B5, a failed HELLO runs uncached before anything else can happen
+        if !client.finish_hello() {
+            return run_uncached(&mut client, ctx, rustc, &inv, have_source, &label, &clock);
+        }
         // `fs::current_path()` throws and nothing catches it: legacy terminates
         std::process::abort()
     };
@@ -99,6 +107,9 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         },
     );
     let k1 = key::request_key(&fields);
+    if !client.finish_hello() {
+        return run_uncached(&mut client, ctx, rustc, &inv, have_source, &label, &clock);
+    }
 
     // the log's subject says how far a miss got
     let env = ctx.env.env();

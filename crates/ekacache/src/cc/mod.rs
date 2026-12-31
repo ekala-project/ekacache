@@ -198,7 +198,11 @@ pub fn run(name: &[u8], args: &[Vec<u8>], launched: Option<&[u8]>, ctx: &mut Ctx
             &clock,
         );
     };
-    if !client.connect(&ctx.socket) {
+    // B5: HELLO goes out now and its reply is read once k1 is known, so the round trip
+    // overlaps step 8. A HELLO that fails then reaches the same uncached run as a failed
+    // connect here; nothing in step 8 prints, logs or sends behind HELLO (an IDS request
+    // reads the reply first).
+    if !client.connect_deferred(&ctx.socket) {
         return uncached::run_uncached(
             &mut client,
             ctx,
@@ -215,8 +219,36 @@ pub fn run(name: &[u8], args: &[Vec<u8>], launched: Option<&[u8]>, ctx: &mut Ctx
     primary.text.extend_from_slice(b"\ntoolchain=");
     let ids = primary::toolchain_ids(&mut client, &ctx.store, &compiler, &inv, &ctx.env);
     primary.text.extend_from_slice(&ids);
-    let cwd = key::current_dir();
-    let k1 = request_key(&ctx.store, &compiler, &inv, &primary.text, &ctx.env, &cwd);
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => Some(cwd.into_os_string().into_encoded_bytes()),
+        // `key::current_dir` aborts, but only once connected, as before B5
+        Err(_) => None,
+    };
+    let k1 = cwd
+        .as_ref()
+        .map(|cwd| request_key(&ctx.store, &compiler, &inv, &primary.text, &ctx.env, cwd));
+    if !client.finish_hello() {
+        return uncached::run_uncached(
+            &mut client,
+            ctx,
+            &compiler,
+            &inv,
+            true,
+            &user_args,
+            ldflags,
+            &clock,
+        );
+    }
+    let k1 = k1.unwrap_or_else(|| {
+        request_key(
+            &ctx.store,
+            &compiler,
+            &inv,
+            &primary.text,
+            &ctx.env,
+            &key::current_dir(),
+        )
+    });
     // step 9
     let miss = match lookup::lookup(&mut client, &ctx.store, &k1, &inv) {
         Ok(hit) => {

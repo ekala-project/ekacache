@@ -135,6 +135,14 @@ connect, and read its reply just before the first request, so the round trip ove
 toolchain canonicalisation and k1 hashing. `ec-cache-client.md` §Version negotiation forbids
 pipelining requests behind HELLO, not delaying the read. Up to the full 28 µs
 (`daemon/connect+hello`). Every failure path must still reach the uncached run.
+**Done (2026-12-31):** `Client::connect_deferred` sends `HELLO 2` and returns; `finish_hello`,
+or failing that the first request, reads the reply with `connect`'s outcomes (version, the
+version-0 reconnect on EOF, or a failed connect). cc and rustc modes read it once k1 is
+computed and take the same uncached run on failure as a failed connect; an IDS request
+(content mode) reads it first, so nothing is pipelined behind HELLO. A failed `getcwd` still
+aborts only once the HELLO has succeeded. The `deferred_hello*` tests in `client.rs`,
+`tests/cc_mode.rs` and `tests/rustc_mode.rs` cover the outcomes and pass on the code before the
+change too.
 
 ## C. ec: keys and manifests (content mode, large builds)
 
