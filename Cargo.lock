@@ -187,6 +187,7 @@ dependencies = [
  "ekacache-core",
  "ekacache-testkit",
  "libc",
+ "memchr",
  "proptest",
  "rcgen",
  "rustix",

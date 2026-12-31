@@ -959,7 +959,7 @@ impl Conn {
             st.hits.fetch_add(1, Ordering::Relaxed);
         }
         let len = framed.len();
-        self.wr.write(format!("OK {len}\n").as_bytes()).await?;
+        self.wr.write(&crate::server::ok_len(len)).await?;
         self.flush().await?;
         send_framed(self.wr.get_mut(), Arc::new(framed)).await?;
         self.io_bytes += len as i64;

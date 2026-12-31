@@ -283,8 +283,10 @@ pub fn frame_value(
     }
     let raw = v.len();
     if raw < SPOOL_MIN as u64 {
+        // straight into the value's buffer, until the reader says the value ended (its last
+        // read checks the record)
         let mut buf = Vec::with_capacity(raw as usize);
-        read_all(&mut v, &mut buf)?;
+        v.read_to_end(&mut buf)?;
         if buf.len() as u64 != raw {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -358,19 +360,6 @@ fn frame_blocks(
     file.write_all(&buf)?;
     let len = file.metadata()?.len();
     Ok(Framed::Spool { file, len })
-}
-
-/// `read_to_end` that retries `Interrupted` and passes every other error on as it is.
-fn read_all(v: &mut impl Read, out: &mut Vec<u8>) -> io::Result<()> {
-    let mut buf = vec![0u8; 64 << 10];
-    loop {
-        match v.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 #[cfg(test)]

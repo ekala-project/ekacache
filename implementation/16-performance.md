@@ -73,7 +73,10 @@ it cheaper, but it stays proportional to the block count. Benchmark: `store/cont
 **A4. Per-GET allocations.** `lookup` copies the key (`key.to_vec()`), `read_chunk` zero-fills
 a fresh buffer of up to 256 KiB on every GET, and `format!("OK {}\n")` allocates. Keep a chunk
 buffer on `Conn`, read into its spare capacity, and format the length into a stack buffer.
-Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones.
+Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones. **Done
+(2026-12-31), the server half:** each connection keeps its GET chunk buffer, zero-filled once
+as it grows, and `OK <n>\n` is formatted on the stack (`server::ok_len`), on the Unix socket
+and the network. `lookup` still copies the key, which the blocking call needs.
 
 **A5. `block_in_place` for every GET, HAS and PUT** (`server::blocking`). It hands the worker
 core to another thread (a futex wake) even for a page-cache hit. A fast path could do the
@@ -267,6 +270,12 @@ runs (`daemon/get/1M` 1.06 → 1.10 ms, the rest within 15%); the repeat of the 
 - `frame::encode` compresses into a temporary and copies it.
 - `framing::read_all` zero-fills 64 KiB for any value.
 - Each connection allocates and zero-fills a 64 KiB read buffer.
+
+**Done (2026-12-31), ecd's items:** the connection's line scan uses the `memchr` crate; the
+reader reads into the spare capacity of its 64 KiB `Vec` and the reply buffer appends to its
+4 KiB one, so neither is zero-filled; `frame::encode` compresses straight after the header;
+`frame_value` reads a small value with `read_to_end` into its own buffer. gocache's
+`LineReader` is ec's and is not changed here.
 
 ## E. Needs sign-off (larger, behaviour-visible)
 

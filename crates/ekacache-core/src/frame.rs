@@ -42,9 +42,10 @@ pub fn encode(raw: &[u8]) -> Result<Vec<u8>, FrameError> {
     let header = (raw.len() as u64 & u64::from(u32::MAX)) as u32;
     let mut out = Vec::with_capacity(HEADER + zstd_safe::compress_bound(raw.len()));
     out.extend_from_slice(&header.to_le_bytes());
-    let mut body = Vec::with_capacity(zstd_safe::compress_bound(raw.len()));
-    zstd_safe::compress(&mut body, raw, 1).map_err(|_| FrameError)?;
-    out.extend_from_slice(&body);
+    // the frame goes straight after the header, into the spare capacity (no temporary copy)
+    let mut after_header = std::io::Cursor::new(&mut out);
+    after_header.set_position(HEADER as u64);
+    zstd_safe::compress(&mut after_header, raw, 1).map_err(|_| FrameError)?;
     Ok(out)
 }
 
