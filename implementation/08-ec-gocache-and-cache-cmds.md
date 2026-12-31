@@ -33,10 +33,9 @@ Adopted here: Q-DIR-1 / Q-KEY-1 (path mode stores and restores text unmasked).
   the summary line always printed, rollback of recorded paths on any missing blob → exit 1.
   `Restored(blob)` = `store.resolve_all` for NUL-free blobs (the identity in path mode,
   adopted).
-- **Kept aborts** (Q-DIR-4): a missing or unreadable `<dir>` during `put-dir` **aborts**
-  (SIGABRT) after connecting and before the listing PUT, as legacy does. `abort()` at the
-  same points, with `// Q-DIR-4`. The libstdc++ terminate text is not reproduced (same flag as
-  Q-DRV-10 in 06).
+- **Adopted Q-DIR-4** (2026-12-31; before, kept aborts): a missing or unreadable `<dir>`
+  or subdirectory during `put-dir` exits 1 with `ec: put-dir <key>: cannot read <path>:
+  <strerror>` after connecting and before the listing PUT.
 - **Kept** Q-DIR-5 (no path sanitising in `get-dir`). The Rust code uses `dir.join(rel)`,
   which, like `root / rel`, discards `root` for an absolute `rel`. Test that explicitly so
   the join semantics stay identical.

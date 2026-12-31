@@ -10,9 +10,10 @@
 //! failed PUT is reported as `ec: cache put <key> failed`), Q-DIR-1 / Q-KEY-1 (path mode stores
 //! and restores text unchanged: `Store::stored` / `Store::restored`), Q-DISPATCH-4 /
 //! Q-DISPATCH-5 (`ec slot` reports a failed fork or exec, superseding Q-DIR-7; done in
-//! `process::run`), Q-DISPATCH-3 (`ec cache` usage errors and unknown verbs exit 2 with the
+//! `process::run`), Q-DIR-4 (`put-dir` exits 1 with a message on a filesystem error and PUTs no
+//! listing), Q-DISPATCH-3 (`ec cache` usage errors and unknown verbs exit 2 with the
 //! usage, superseding the first two points of Q-DIR-6). Everything else is reproduced,
-//! including Q-DIR-2 (readdir order), Q-DIR-3 (double read), Q-DIR-4 (aborts), Q-DIR-5 (no path
+//! including Q-DIR-2 (readdir order), Q-DIR-3 (double read), Q-DIR-5 (no path
 //! sanitising) and the rest of Q-DIR-6.
 
 use std::fs::{FileType, ReadDir};
@@ -111,11 +112,21 @@ fn blob_key(hash_hex: &[u8]) -> Vec<u8> {
     k
 }
 
-/// Q-DIR-4 kept: where legacy's throwing `std::filesystem` calls terminate the process. The
-/// libstdc++ `terminate called after throwing…` text is not reproduced (flagged in
-/// `implementation/13-rollout.md`).
-fn filesystem_error() -> ! {
-    std::process::abort()
+/// A filesystem error during `put-dir`'s walk: the path that could not be read and the error
+/// (ADOPTED Q-DIR-4, where legacy's throwing `std::filesystem` calls terminated the process).
+struct WalkError {
+    path: Vec<u8>,
+    errno: i32,
+}
+
+impl WalkError {
+    fn new(path: &[u8], err: &std::io::Error) -> Self {
+        Self {
+            path: path.to_vec(),
+            // every error here comes from a system call; EIO if one ever does not
+            errno: err.raw_os_error().unwrap_or(libc::EIO),
+        }
+    }
 }
 
 /// An entry of the walk: its path (`<dir>/…`, built with `operator/`) and its `readdir` type.
@@ -127,48 +138,45 @@ struct Dent {
 /// `recursive_directory_iterator(root)` with no options (§put-dir step 2): pre-order, each
 /// directory's entries in `readdir` order (Q-DIR-2 kept: not sorted), symlinks to directories
 /// listed but not descended into. Like libstdc++'s `increment`, a subdirectory is opened when the
-/// walk moves past its entry. Failing to open or read any directory, the root included, aborts
-/// (Q-DIR-4 kept).
+/// walk moves past its entry. Failing to open or read any directory, the root included, is a
+/// `WalkError` (ADOPTED Q-DIR-4).
 struct Walk {
     stack: Vec<(Vec<u8>, ReadDir)>,
     descend: Option<Vec<u8>>,
 }
 
 impl Walk {
-    fn new(root: &[u8]) -> Self {
-        let Ok(top) = std::fs::read_dir(os_path(root)) else {
-            filesystem_error(); // Q-DIR-4
-        };
-        Self {
+    fn new(root: &[u8]) -> Result<Self, WalkError> {
+        let top = std::fs::read_dir(os_path(root)).map_err(|e| WalkError::new(root, &e))?;
+        Ok(Self {
             stack: vec![(root.to_vec(), top)],
             descend: None,
-        }
+        })
     }
 
-    fn next(&mut self) -> Option<Dent> {
+    fn next(&mut self) -> Result<Option<Dent>, WalkError> {
         if let Some(dir) = self.descend.take() {
-            let Ok(sub) = std::fs::read_dir(os_path(&dir)) else {
-                filesystem_error(); // Q-DIR-4
-            };
+            let sub = std::fs::read_dir(os_path(&dir)).map_err(|e| WalkError::new(&dir, &e))?;
             self.stack.push((dir, sub));
         }
         loop {
-            let (dir, entries) = self.stack.last_mut()?;
+            let Some((dir, entries)) = self.stack.last_mut() else {
+                return Ok(None);
+            };
             match entries.next() {
                 None => {
                     self.stack.pop();
                 }
-                Some(Err(_)) => filesystem_error(), // Q-DIR-4
+                Some(Err(e)) => return Err(WalkError::new(dir, &e)), // ADOPTED Q-DIR-4
                 Some(Ok(entry)) => {
                     let path = fspath::join(dir, os_bytes(&entry.file_name()));
                     // `d_type`, or `lstat` when the filesystem does not report it
-                    let Ok(kind) = entry.file_type() else {
-                        filesystem_error(); // Q-DIR-4
-                    };
+                    // ADOPTED Q-DIR-4
+                    let kind = entry.file_type().map_err(|e| WalkError::new(&path, &e))?;
                     if kind.is_dir() {
                         self.descend = Some(path.clone());
                     }
-                    return Some(Dent { path, kind });
+                    return Ok(Some(Dent { path, kind }));
                 }
             }
         }
@@ -181,8 +189,28 @@ fn put_dir(socket: &[u8], store: &Store, key: &[u8], dir: &[u8]) -> i32 {
     if !client.connect(socket) {
         return 2;
     }
+    match put_tree(&mut client, store, key, dir) {
+        Ok(()) => 0,
+        Err(err) => {
+            // ADOPTED Q-DIR-4: a message and exit 1; the listing was not PUT
+            let mut msg = b"ec: put-dir ".to_vec();
+            msg.extend_from_slice(key);
+            msg.extend_from_slice(b": cannot read ");
+            msg.extend_from_slice(&err.path);
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(&sys::strerror(err.errno));
+            msg.push(b'\n');
+            let _ = std::io::stderr().write_all(&msg);
+            1
+        }
+    }
+}
+
+/// The walk, the uploads, the listing's PUT and the summary of `put_dir`. A walk error returns
+/// before the listing is PUT; the blobs already uploaded stay.
+fn put_tree(client: &mut Client, store: &Store, key: &[u8], dir: &[u8]) -> Result<(), WalkError> {
     let mut up = Uploader {
-        client: &mut client,
+        client,
         store,
         uploaded: 0,
         reported: false,
@@ -190,13 +218,12 @@ fn put_dir(socket: &[u8], store: &Store, key: &[u8], dir: &[u8]) -> i32 {
     let mut listing = Vec::new();
     let mut pending: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut files: usize = 0;
-    let mut walk = Walk::new(dir);
-    while let Some(dent) = walk.next() {
+    let mut walk = Walk::new(dir)?;
+    while let Some(dent) = walk.next()? {
         let rel = fspath::relative(&dent.path, dir);
         if dent.kind.is_symlink() {
-            let Ok(target) = std::fs::read_link(os_path(&dent.path)) else {
-                filesystem_error(); // Q-DIR-4
-            };
+            let target = std::fs::read_link(os_path(&dent.path))
+                .map_err(|e| WalkError::new(&dent.path, &e))?; // ADOPTED Q-DIR-4
             listing.extend_from_slice(b"l 0 ");
             listing.extend_from_slice(os_bytes(target.as_os_str()));
             listing.push(b'\t');
@@ -227,14 +254,14 @@ fn put_dir(socket: &[u8], store: &Store, key: &[u8], dir: &[u8]) -> i32 {
     }
     up.upload(&pending);
     let uploaded = up.uploaded;
-    if !client.put(key, &listing) {
+    if !up.client.put(key, &listing) {
         log::put_failed(key); // ADOPTED Q-CLIENT-2
     }
     let mut msg = b"ec: put-dir ".to_vec();
     msg.extend_from_slice(key);
     msg.extend_from_slice(format!(": {files} files, {uploaded} new\n").as_bytes());
     let _ = std::io::stderr().write_all(&msg);
-    0
+    Ok(())
 }
 
 /// `Upload(cache, pending)` (§put-dir): the blobs the daemon lacks.
@@ -407,9 +434,9 @@ mod tests {
         std::fs::write(root.join("top"), "").unwrap();
         std::os::unix::fs::symlink("a", root.join("link")).unwrap();
         let root_b = format!("{}/", root.display()).into_bytes();
-        let mut walk = Walk::new(&root_b);
+        let mut walk = Walk::new(&root_b).ok().unwrap();
         let mut seen = Vec::new();
-        while let Some(d) = walk.next() {
+        while let Some(d) = walk.next().ok().unwrap() {
             let rel = String::from_utf8(fspath::relative(&d.path, &root_b)).unwrap();
             seen.push((rel, d.kind.is_dir(), d.kind.is_symlink()));
         }
