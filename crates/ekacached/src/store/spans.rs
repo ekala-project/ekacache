@@ -31,8 +31,8 @@ use super::record::{
     recipe_record, span_head,
 };
 use super::write::{
-    Body, Range, end_reservation, index, kick_if_over, presync_before_rotate, publish_failed,
-    reserve_range, seal_if_done,
+    Body, Range, end_reservation, index, kick_if_over, publish_failed, release, reserve_range,
+    seal_if_done,
 };
 use super::{BLOCK_MAX, Shared, zpool};
 use crate::crc32c::crc32c;
@@ -364,12 +364,6 @@ pub(crate) fn reserve(
     } = prep;
     let rec_head = REC_HEADER + writer.len() + key.len();
     let recipe_len = 8 + 32 * cuts.len();
-    let estimate: i64 = probed
-        .iter()
-        .map(|c| (BLOCK_HEADER as u32 + compressed[&c.hash].len(c.len)) as i64)
-        .sum::<i64>()
-        + (SPAN_HEADER + rec_head + recipe_len) as i64;
-    presync_before_rotate(s, estimate);
     let mut inner = s.write();
     if inner.closed {
         return Err(GoErr::msg("store closed"));
@@ -395,8 +389,10 @@ pub(crate) fn reserve(
         .sum();
     let body_len = blocks_len + (rec_head + recipe_len) as u64;
     let n = (SPAN_HEADER as u64 + body_len) as i64;
-    let range = reserve_range(s, &mut inner, n, writer, |_| span_head(body_len).to_vec())?;
-    drop(inner);
+    let range = reserve_range(s, &mut inner, n, writer, |_| span_head(body_len).to_vec());
+    // a rotation queued the old pack's seal: it runs once the lock is released
+    release(s, inner);
+    let range = range?;
     let at = range.at + SPAN_HEADER as u64;
     let placed = Vec::with_capacity(fresh.len());
     Ok(Span {
@@ -510,7 +506,7 @@ pub(crate) fn publish(s: &Shared, span: Span, res: Result<(), GoErr>) -> Result<
     end_reservation(&mut inner, range.pack);
     if let Err(e) = res {
         let r = (range.pack, &*range.file, &range.path[..], range.at, span.n);
-        return Err(publish_failed(
+        let e = publish_failed(
             s,
             &mut inner,
             r,
@@ -519,7 +515,9 @@ pub(crate) fn publish(s: &Shared, span: Span, res: Result<(), GoErr>) -> Result<
             span.written,
             span.size,
             Some(e),
-        ));
+        );
+        release(s, inner);
+        return Err(e);
     }
     for (h, b) in span.placed {
         let index_it = inner
@@ -542,8 +540,9 @@ pub(crate) fn publish(s: &Shared, span: Span, res: Result<(), GoErr>) -> Result<
         recipe: true,
     };
     index(s, &mut inner, &span.key, loc);
-    seal_if_done(s, &mut inner, range.pack);
+    seal_if_done(&mut inner, range.pack);
     kick_if_over(s, &inner);
+    release(s, inner);
     Ok(())
 }
 

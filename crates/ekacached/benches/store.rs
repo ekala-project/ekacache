@@ -213,7 +213,7 @@ fn load_and_rotate(b: &mut Bench) {
         },
     );
 
-    // rotation seals the active pack under the write lock; time it, and the worst GET that
+    // rotation queues the old pack's seal, which runs after the write lock; time it, and the worst GET that
     // overlaps it
     if b.wants("store/rotate") {
         let s = Store::open(config(dir.path())).unwrap();

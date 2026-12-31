@@ -12,7 +12,9 @@
 //! With no traces the test passes and says so. Each trace drives one store in two temporary
 //! tier directories with the model's parameters (pack limit 64, budgets 80 and 120, 1-byte keys,
 //! touchEvery 2) and a test clock (model time `t` is `BASE + t` seconds). The demoter is manual:
-//! `demoteStep` and `demoteCommit` are the two halves of `moveDown`. The model's reservations
+//! `demoteStep` and `demoteCommit` are the two halves of `moveDown`. Seals are manual too
+//! (`manual_seals`): a rotation or a last publish queues one, and `doSeal` runs it
+//! ([`Store::run_seal`]); the queued seals must equal the model's `sealing`. The model's reservations
 //! in flight are real [`Reservation`]s (`doReserve`), written (`doWrite`, or `doFail` with an
 //! empty body) and published in the model's order. After every step the store's index, packs
 //! (with their reservations in flight and whether they are sealed), totals, active pack,
@@ -138,6 +140,8 @@ struct Model {
     demoting: bool,
     copying: i64,
     pending: Vec<MRes>,
+    /// packs whose seal is queued (adopted 2026-12-31)
+    sealing: BTreeSet<i64>,
     now: i64,
     next_ver: i64,
 }
@@ -226,8 +230,13 @@ impl Model {
                 ver: int(r, "ver")?,
             });
         }
+        let mut sealing = BTreeSet::new();
+        for id in s.var("sealing").and_then(Value::elems).map_err(e)? {
+            sealing.insert(id.int().map_err(e)?);
+        }
         Ok(Model {
             pending,
+            sealing,
             files,
             index,
             packs,
@@ -273,6 +282,7 @@ struct Witnesses {
     eviction: usize,
     demoted: usize,
     deferred_seal: usize,
+    queued_seal: usize,
     torn_skipped: usize,
     dead: usize,
     power_loss_fallback: usize,
@@ -293,9 +303,14 @@ impl Witnesses {
             self.demoted += 1;
         }
         if m.packs.iter().any(|(id, p)| {
-            *id != m.active && m.files.get(&(p.tier, *id)).is_some_and(|f| !f.has_hint)
+            *id != m.active
+                && !m.sealing.contains(id)
+                && m.files.get(&(p.tier, *id)).is_some_and(|f| !f.has_hint)
         }) {
             self.deferred_seal += 1;
+        }
+        if !m.sealing.is_empty() {
+            self.queued_seal += 1;
         }
         let any_state = |st: &str| {
             m.files
@@ -325,10 +340,9 @@ impl Witnesses {
         if !m.demoting && m.copying == -1 {
             for (t, budget) in BUDGET.iter().enumerate() {
                 let t64 = i64::try_from(t).map_err(|x| x.to_string())?;
-                let victim = m
-                    .packs
-                    .iter()
-                    .any(|(id, p)| p.tier == t64 && *id != m.active && !m.busy(*id));
+                let victim = m.packs.iter().any(|(id, p)| {
+                    p.tier == t64 && *id != m.active && !m.busy(*id) && !m.sealing.contains(id)
+                });
                 if *budget > 0 && m.totals[t] > *budget && victim {
                     self.over_budget_after_start += 1;
                 }
@@ -404,6 +418,7 @@ impl Replay {
         cfg.clock = self.clock.clone();
         cfg.logger = Logger::capture().0;
         cfg.demoter = DemoterMode::Manual;
+        cfg.manual_seals = true;
         self.store = Some(Store::open(cfg).map_err(|x| format!("open: {x}"))?);
         Ok(())
     }
@@ -571,6 +586,21 @@ impl Replay {
                     return Err(format!("get {k}: {got:?}, want {want:?}"));
                 }
             }
+            "doSeal" => {
+                let id = st
+                    .pick("sid")
+                    .map_err(e)?
+                    .ok_or("doSeal without sid")?
+                    .int()
+                    .map_err(e)?;
+                let ran = self
+                    .store()?
+                    .run_seal(self.real(id)?)
+                    .map_err(|x| format!("seal: {x}"))?;
+                if !ran {
+                    return Err(format!("no seal of pack {id} was queued"));
+                }
+            }
             "tick" => self.clock.set(rt(post.now)),
             "demoteStep" => {
                 let step = self.store()?.demote_step();
@@ -694,13 +724,23 @@ impl Replay {
             }
             let outstanding = m.pending.iter().filter(|r| r.pack == *id).count();
             let has_hint = m.files.get(&(mp.tier, *id)).is_some_and(|f| f.has_hint);
-            let got = (p.outstanding as usize, p.sealed);
-            if got != (outstanding, has_hint) {
+            let sealing = m.sealing.contains(id);
+            let got = (p.outstanding as usize, p.sealed, p.sealing);
+            if got != (outstanding, has_hint, sealing) {
                 return Err(format!(
-                    "pack {id}: (outstanding,sealed) {got:?}, model {:?}",
-                    (outstanding, has_hint)
+                    "pack {id}: (outstanding,sealed,sealing) {got:?}, model {:?}",
+                    (outstanding, has_hint, sealing)
                 ));
             }
+        }
+        let want: BTreeSet<u32> = m
+            .sealing
+            .iter()
+            .map(|id| self.real(*id))
+            .collect::<Res<_>>()?;
+        let got: BTreeSet<u32> = store.queued_seals().into_iter().collect();
+        if got != want {
+            return Err(format!("queued seals {got:?}, model {want:?}"));
         }
         // index
         let mut want_index = BTreeMap::new();
@@ -885,6 +925,7 @@ fn store_traces_replay() {
     assert!(w.eviction > 0, "witnessEviction never reached");
     assert!(w.demoted > 0, "witnessDemoted never reached");
     assert!(w.deferred_seal > 0, "witnessDeferredSeal never reached");
+    assert!(w.queued_seal > 0, "no state with a queued seal");
     assert!(w.torn_skipped > 0, "witnessTornSkipped never reached");
     assert!(w.dead > 0, "witnessDead never reached");
     assert_eq!(

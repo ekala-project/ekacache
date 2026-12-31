@@ -1,5 +1,6 @@
 //! In-memory pack, index entry and block entry (`ecd-store.md` §In-memory state; reservations
-//! and seals: §Put, §Rotate; adopted Q-STORE-16; blocks: B2).
+//! and seals: §Put, §Seal, §Rotate; adopted Q-STORE-16, the seal outside the lock 2026-12-31;
+//! blocks: B2).
 
 use std::fs::File;
 use std::sync::Arc;
@@ -54,6 +55,22 @@ pub(crate) struct Pack {
     pub outstanding: u32,
     /// the pack has its hint; the demoter takes only sealed packs
     pub sealed: bool,
+    /// its seal is queued or its hint is being written, without the lock (adopted 2026-12-31)
+    pub sealing: bool,
+    /// index entries and block entries that point into the pack
+    pub entries: u64,
+    /// every key and block hash indexed into the pack while it was unsealed: a superset of the
+    /// entries its hint lists, so that a seal need not walk the whole index (Q-STORE-12);
+    /// dropped once it is sealed
+    pub cands: Cands,
+}
+
+/// The keys and block hashes indexed into an unsealed pack, in the order they were indexed;
+/// a key or hash may appear more than once, and may no longer point into the pack.
+#[derive(Debug, Default)]
+pub(crate) struct Cands {
+    pub keys: Vec<Arc<[u8]>>,
+    pub blocks: Vec<super::Hash>,
 }
 
 impl Pack {
@@ -68,7 +85,15 @@ impl Pack {
             touched: AtomicI64::new(stamp),
             outstanding: 0,
             sealed: false,
+            sealing: false,
+            entries: 0,
+            cands: Cands::default(),
         }
+    }
+
+    /// Does an entry indexed into this pack now need to be remembered for its seal?
+    pub fn collects(&self) -> bool {
+        !self.sealed && !self.sealing
     }
 
     pub fn used(&self) -> i64 {

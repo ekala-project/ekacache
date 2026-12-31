@@ -3,15 +3,15 @@
 //! Q-STORE-9, Q-STORE-4 (adopted), Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use super::naming;
 use super::pack::{Bloc, Loc, Pack};
 use super::record::{
-    BLOCK_HEADER, HINT_BLOCK, HINT_HEADER, HINT_MAGIC, Hash, Head, KIND_BLOCK, KIND_RECIPE,
-    KIND_VALUE, MAGIC, MAGIC_BLOCK, MAGIC_DEAD, MAGIC_OLD, MAGIC_RECIPE, MAGIC_SPAN,
+    BLOCK_HEADER, HINT_BLOCK, HINT_HEADER, HINT_MAGIC, Hash, Head, HintHead, KIND_BLOCK,
+    KIND_RECIPE, KIND_VALUE, MAGIC, MAGIC_BLOCK, MAGIC_DEAD, MAGIC_OLD, MAGIC_RECIPE, MAGIC_SPAN,
     MAGIC_SPAN_DEAD, REC_HEADER, SPAN_HEADER, parse_block_header, parse_hint_block,
     parse_hint_header, parse_record_header, parse_span_header,
 };
@@ -79,7 +79,9 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
             inner.unindex(k);
         }
     }
-    write::rotate(s, &mut inner, last.wrapping_add(1))
+    let res = write::rotate(s, &mut inner, last.wrapping_add(1));
+    write::release(s, inner);
+    res
 }
 
 /// `load(tier, id)`: remove a pack of the old format; else register the pack, then index it
@@ -104,14 +106,13 @@ fn load(s: &Shared, inner: &mut Inner, tier: usize, id: u32) -> Result<(), GoErr
     inner
         .packs
         .insert(id, Pack::new(tier, path.clone(), file, size, mtime));
-    if let Ok(mut hint) = File::open(ekacache_core::bytes::os_path(&s.name(tier, id, "hint")))
-        && read_bytes(&mut hint, 4).is_some_and(|m| m == HINT_MAGIC)
-    {
-        load_hint(inner, id, size, hint);
-        inner.totals[tier] += size;
+    if let Some(hint) = hint_file(&s.name(tier, id, "hint")) {
+        // sealed before its entries are indexed, so that none is kept as a seal candidate
         if let Some(p) = inner.packs.get_mut(&id) {
             p.sealed = true;
         }
+        load_hint(inner, id, size, &hint[4..]);
+        inner.totals[tier] += size;
         // a hinted pack is never truncated or rewritten
         return Ok(());
     }
@@ -196,29 +197,18 @@ fn unregister(inner: &mut Inner, tier: usize, id: u32, undo: Undo) {
     inner.packs.remove(&id);
 }
 
-/// The hint loop, after the `EKH2` magic. A short read, an I/O error or an unknown kind ends it
-/// silently (Q-STORE-15); an entry whose record would end past the pack's size at open is
-/// skipped.
-fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
-    let mut r = BufReader::with_capacity(1 << 20, hint);
-    loop {
-        let mut kind = [0u8; 1];
-        if r.read_exact(&mut kind).is_err() {
-            break;
-        }
-        match kind[0] {
-            KIND_VALUE | KIND_RECIPE => {
-                let mut hdr = [0u8; HINT_HEADER];
-                if r.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let h = parse_hint_header(&hdr);
-                let Some(writer) = read_bytes(&mut r, u32::from(h.wlen)) else {
-                    break;
-                };
-                let Some(key) = read_bytes(&mut r, h.klen) else {
-                    break;
-                };
+/// The hint loop over the bytes after the `EKH2` magic. An entry cut short, an I/O error part way
+/// or an unknown kind ends it silently (Q-STORE-15); an entry whose record would end past the
+/// pack's size at open is skipped.
+fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: &[u8]) {
+    for e in hint_entries(hint) {
+        match e {
+            HintItem::Key {
+                recipe,
+                h,
+                writer,
+                key,
+            } => {
                 let head = REC_HEADER as u64 + u64::from(h.wlen) + u64::from(h.klen);
                 let end = h.off.saturating_add(head).saturating_add(u64::from(h.vlen));
                 if end > size as u64 {
@@ -228,18 +218,13 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
                     pack: id,
                     off: (h.off + head) as u32,
                     len: h.vlen,
-                    writer: inner.intern(&writer),
+                    writer: inner.intern(writer),
                     time: h.time,
-                    recipe: kind[0] == KIND_RECIPE,
+                    recipe,
                 };
                 add(inner, id, key.into(), loc, None);
             }
-            KIND_BLOCK => {
-                let mut hdr = [0u8; HINT_BLOCK];
-                if r.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let (off, bs, br, flags, hash) = parse_hint_block(&hdr);
+            HintItem::Block(off, bs, br, flags, hash) => {
                 let end = off
                     .saturating_add(BLOCK_HEADER as u64)
                     .saturating_add(u64::from(bs));
@@ -255,7 +240,6 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: File) {
                 };
                 add_block(inner, &hash, b, None);
             }
-            _ => break,
         }
     }
 }
@@ -459,14 +443,62 @@ fn read_record(file: &File, off: u64, hdr: &[u8; REC_HEADER], h: &Head, buf: &mu
     Scanned::Good(head, key)
 }
 
-/// Read `n` bytes, or `None` on a short read. The buffer only grows with the bytes actually
-/// there, so a corrupt length is a short read without a huge allocation.
-fn read_bytes(r: &mut impl Read, n: u32) -> Option<Vec<u8>> {
-    let mut b = Vec::with_capacity((n as usize).min(64 * 1024));
-    match r.take(u64::from(n)).read_to_end(&mut b) {
-        Ok(got) if got == n as usize => Some(b),
-        _ => None,
-    }
+/// One hint entry, borrowed from the hint's bytes.
+pub(crate) enum HintItem<'a> {
+    /// kind 1 (a value record) or 2 (a recipe record)
+    Key {
+        recipe: bool,
+        h: HintHead,
+        writer: &'a [u8],
+        key: &'a [u8],
+    },
+    /// kind 3: record offset, `s`, `r`, flags, hash
+    Block(u64, u32, u32, u8, Hash),
+}
+
+/// The entries of a hint's bytes after its `EKH2` magic, in file order, up to the first entry
+/// that is cut short or of an unknown kind (Q-STORE-15: the rest is ignored silently).
+pub(crate) fn hint_entries(mut b: &[u8]) -> impl Iterator<Item = HintItem<'_>> {
+    std::iter::from_fn(move || {
+        let (&kind, rest) = b.split_first()?;
+        match kind {
+            KIND_VALUE | KIND_RECIPE => {
+                let (hdr, rest) = rest.split_first_chunk::<HINT_HEADER>()?;
+                let h = parse_hint_header(hdr);
+                let (writer, rest) = rest.split_at_checked(usize::from(h.wlen))?;
+                let (key, rest) = rest.split_at_checked(h.klen as usize)?;
+                b = rest;
+                Some(HintItem::Key {
+                    recipe: kind == KIND_RECIPE,
+                    h,
+                    writer,
+                    key,
+                })
+            }
+            KIND_BLOCK => {
+                let (hdr, rest) = rest.split_first_chunk::<HINT_BLOCK>()?;
+                let (off, s, r, flags, hash) = parse_hint_block(hdr);
+                b = rest;
+                Some(HintItem::Block(off, s, r, flags, hash))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// The bytes of the hint at `path`, its `EKH2` magic first, or `None` if it cannot be opened or
+/// does not start with it. An I/O error part way leaves the bytes read before it.
+pub(crate) fn hint_file(path: &[u8]) -> Option<Vec<u8>> {
+    let f = File::open(ekacache_core::bytes::os_path(path)).ok()?;
+    read_hint(f)
+}
+
+/// [`hint_file`] for a hint already open.
+fn read_hint(mut f: File) -> Option<Vec<u8>> {
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut b = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(1 << 30));
+    let _ = f.read_to_end(&mut b);
+    (b.get(..4) == Some(&HINT_MAGIC[..])).then_some(b)
 }
 
 /// load()'s addBlock: likewise by (pack, offset); a replaced copy's `s` leaves its pack's `live`.
