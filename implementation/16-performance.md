@@ -218,7 +218,15 @@ are unchanged (`absent_lines_deduplicated_before_stat`).
 `store/rotate/worst-concurrent-get` equals the whole seal (2.9 ms with 200k keys) and grows
 with the key count. Q-STORE-12 allows a per-pack key set, which removes the map walk.
 **Needs sign-off:** moving the hint write or the unlink outside the lock changes what a hint
-may contain and the order in §moveDown.
+may contain and the order in §moveDown. **Done (2026-12-31, signed off):** a rotation creates
+the new pack, then queues the old one's seal (adopted Q-STORE-11). The seal runs when the
+thread releases the write lock: it builds the hint under the shared lock from the keys and
+hashes indexed into that pack (each unsealed pack keeps them, with an entry count; a walk of
+the whole index only if they fall short), then fsyncs, writes and renames with no lock, and
+marks the pack sealed under the write lock. Eviction reads the pack's hint without the lock to
+find its entries, and eviction and demotion unlink files after releasing the lock. The flush
+ahead of a rotation (`presync_before_rotate`) is gone, as nothing waits for the seal's fsync.
+`ecd-store.md` §Seal, §Rotate, §moveDown; `spec/store.qnt` `doSeal`.
 
 **D2. The PUT block path** (`spans.rs`) builds a new zstd `CCtx` per block and makes one
 `pwrite` per block record. A reused `bulk::Compressor` at level 1 gives the same frames, and
@@ -301,9 +309,9 @@ reader reads into the spare capacity of its 64 KiB `Vec` and the reply buffer ap
 | Change | Saves | Spec it touches |
 |---|---|---|
 | Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing; **done (2026-12-31)**: no flush while the next line is buffered, on both protocols |
-| Hint write and pack unlink outside the store lock | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
 | A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |
 | Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies; **done (2026-12-31)**: network protocol version 2, negotiated by HELLO |
+| Hint write and pack unlink outside the store lock (adopted and done 2026-12-31, D1) | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
 
 Decided on 2026-12-08:
 

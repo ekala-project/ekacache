@@ -7,8 +7,10 @@
 
 use std::fs::File;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 
+use super::load::{self, HintItem};
 use super::{DemoteStep, Inner, Shared};
 use crate::goerr::GoErr;
 use crate::gofs;
@@ -46,11 +48,18 @@ pub(crate) fn demoter(s: &Arc<Shared>, rx: &Receiver<()>) {
 /// `pack %06d: <err>` and stop (the next kick retries).
 pub(crate) fn run_loop(s: &Shared) {
     loop {
-        let v = victim(s, &s.write());
+        let v = {
+            let inner = s.write();
+            let v = victim(s, &inner);
+            s.moving.store(v.is_some(), Ordering::SeqCst);
+            v
+        };
         let Some(id) = v else {
             break;
         };
-        if let Err(e) = move_down(s, id) {
+        let res = move_down(s, id);
+        s.moving.store(false, Ordering::SeqCst);
+        if let Err(e) = res {
             log_failure(s, id, &e);
             break;
         }
@@ -118,39 +127,7 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
         return Ok(Begun::Evicted);
     };
     if from + 1 == s.tiers.len() {
-        // all under the lock: drop the index and block entries (a walk of the whole index, Q-STORE-12;
-        // older records of these keys are not re-indexed, Q-STORE-8), the files, the pack
-        let mut inner = s.write();
-        let live = inner.packs.get(&id).map_or(0, |p| p.live);
-        let gone: Vec<Arc<[u8]>> = inner
-            .index
-            .iter()
-            .filter(|(_, l)| l.pack == id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &gone {
-            inner.unindex(k);
-        }
-        // and the block entries (B2); recipes elsewhere that name them dangle (§Get)
-        let gone: Vec<super::record::Hash> = inner
-            .blocks
-            .iter()
-            .filter(|(_, b)| b.pack == id)
-            .map(|(h, _)| *h)
-            .collect();
-        for h in &gone {
-            inner.unindex_block(h);
-        }
-        let _ = gofs::remove(&s.name(from, id, "pack"));
-        let _ = gofs::remove(&s.name(from, id, "hint"));
-        if let Some(p) = inner.packs.remove(&id) {
-            inner.totals[from] -= p.size;
-            s.log.logf(format_args!(
-                "evicted pack {id:06} ({} MiB, {} MiB live)",
-                p.size >> 20,
-                live >> 20
-            ));
-        }
+        evict(s, from, id);
         return Ok(Begun::Evicted);
     }
     // without the lock: reads keep coming from the old file until the switch
@@ -170,7 +147,69 @@ fn begin(s: &Shared, id: u32) -> Result<Begun, GoErr> {
     }))
 }
 
-/// The locked switch: the pack now lives in the next tier; the old files go.
+/// Eviction from the last tier. Without the lock, read the keys and block hashes the pack's
+/// hint lists: every entry that can still point into a sealed pack is among them. Under the
+/// lock, drop those entries that still point into it (older records of these keys are not
+/// re-indexed, Q-STORE-8; recipes elsewhere that name its blocks dangle, §Get), then the pack.
+/// If the hint did not account for every entry of the pack, walk the index after all
+/// (Q-STORE-12). The files go once the lock is released (adopted 2026-12-31).
+fn evict(s: &Shared, from: usize, id: u32) {
+    let hint = load::hint_file(&s.name(from, id, "hint"));
+    let mut inner = s.write();
+    // what the log line reports: the live bytes before eviction
+    let live = inner.packs.get(&id).map_or(0, |p| p.live);
+    for e in load::hint_entries(hint.as_deref().map_or(&[][..], |b| &b[4..])) {
+        match e {
+            HintItem::Key { key, .. } => {
+                if inner.index.get(key).is_some_and(|l| l.pack == id) {
+                    inner.unindex(key);
+                }
+            }
+            HintItem::Block(.., hash) => {
+                if inner.blocks.get(&hash).is_some_and(|b| b.pack == id) {
+                    inner.unindex_block(&hash);
+                }
+            }
+        }
+    }
+    if inner.packs.get(&id).is_some_and(|p| p.entries > 0) {
+        let gone: Vec<Arc<[u8]>> = inner
+            .index
+            .iter()
+            .filter(|(_, l)| l.pack == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &gone {
+            inner.unindex(k);
+        }
+        let gone: Vec<super::record::Hash> = inner
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.pack == id)
+            .map(|(h, _)| *h)
+            .collect();
+        for h in &gone {
+            inner.unindex_block(h);
+        }
+    }
+    let Some(p) = inner.packs.remove(&id) else {
+        return;
+    };
+    inner.totals[from] -= p.size;
+    drop(inner);
+    // ADOPTED 2026-12-31 (ecd-store.md §moveDown): unlinked with no lock held; nothing can
+    // find the pack any more, and readers keep its descriptor
+    let _ = gofs::remove(&s.name(from, id, "pack"));
+    let _ = gofs::remove(&s.name(from, id, "hint"));
+    s.log.logf(format_args!(
+        "evicted pack {id:06} ({} MiB, {} MiB live)",
+        p.size >> 20,
+        live >> 20
+    ));
+}
+
+/// The locked switch: the pack now lives in the next tier; the old files go, once the lock is
+/// released (adopted 2026-12-31).
 pub(crate) fn commit(s: &Shared, prepared: Prepared) {
     let Prepared {
         id,
@@ -188,6 +227,9 @@ pub(crate) fn commit(s: &Shared, prepared: Prepared) {
     let (size, live) = (p.size, p.live);
     inner.totals[from] -= size;
     inner.totals[from + 1] += size;
+    drop(inner);
+    // ADOPTED 2026-12-31 (ecd-store.md §moveDown): unlinked with no lock held; the pack
+    // already points at its new files
     let _ = gofs::remove(&s.name(from, id, "pack"));
     let _ = gofs::remove(&s.name(from, id, "hint"));
     let mut msg = format!("demoted pack {id:06} to ").into_bytes();

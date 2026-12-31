@@ -867,3 +867,93 @@ fn a_rotated_pack_emptied_by_a_failed_write_is_deleted() {
     assert_eq!(names(dir.path()), ["000002.pack"]);
     s.close().unwrap();
 }
+
+// adopted Q-STORE-11 (2026-12-31): the new pack is created before the old one is sealed, so a
+// rotation that cannot create it fails the PUT and writes no hint: the active pack stays as it
+// was, and after a crash it is scanned whole
+#[test]
+fn a_failed_rotation_writes_no_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _cap) = config(vec![tier(dir.path(), 0)], 64);
+    let s = Store::open(cfg).unwrap();
+    putb(&s, b"k1", &[1; 30]); // 57 bytes in pack 1
+    std::fs::create_dir(p(dir.path(), "000002.pack")).unwrap();
+    let e = s.put_reader(b"k2", 30, &mut &[2u8; 30][..]).unwrap_err();
+    let text = String::from_utf8_lossy(&e.text()).into_owned();
+    assert!(text.ends_with("000002.pack: file exists"), "{text}");
+    let snap = s.snapshot();
+    assert_eq!(snap.active, 1);
+    assert!(!snap.packs[&1].sealed && !snap.packs[&1].sealing);
+    assert!(!p(dir.path(), "000001.hint").exists());
+    assert_eq!(read(&s, b"k1").as_deref(), Some(&[1u8; 30][..]));
+    drop(s); // a crash
+    std::fs::remove_dir(p(dir.path(), "000002.pack")).unwrap();
+    let (cfg, _cap) = config(vec![tier(dir.path(), 0)], 64);
+    let s = Store::open(cfg).unwrap();
+    assert_eq!(read(&s, b"k1").as_deref(), Some(&[1u8; 30][..]));
+    assert!(p(dir.path(), "000001.hint").exists());
+}
+
+// adopted 2026-12-31 (ecd-store.md §Seal): a rotation queues the old pack's seal; until it runs
+// the pack is readable, has no hint and is not a victim, and its hint lists the entries of the
+// pack as they stand when it is written
+#[test]
+fn a_queued_seal_runs_after_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cfg, _cap) = config(vec![tier(dir.path(), 1)], 64);
+    cfg.demoter = DemoterMode::Manual;
+    cfg.manual_seals = true;
+    let s = Store::open(cfg).unwrap();
+    assert!(matches!(s.demote_step(), DemoteStep::Idle));
+    putb(&s, b"a", &[1; 9]); // 35 bytes
+    putb(&s, b"b", &[2; 9]); // 35 more: rotates
+    let snap = s.snapshot();
+    assert_eq!(snap.active, 2);
+    assert!(snap.packs[&1].sealing && !snap.packs[&1].sealed);
+    assert_eq!(s.queued_seals(), [1]);
+    assert!(!p(dir.path(), "000001.hint").exists());
+    assert_eq!(read(&s, b"a").as_deref(), Some(&[1u8; 9][..]));
+    // over budget, but the only candidate is not sealed yet
+    assert!(matches!(s.demote_step(), DemoteStep::Idle));
+    // `a` moves to pack 2 before the hint is written: the hint leaves it out
+    putb(&s, b"a", &[3; 9]);
+    assert!(s.run_seal(1).unwrap());
+    assert!(!s.run_seal(1).unwrap(), "run once");
+    let hint = std::fs::read(p(dir.path(), "000001.hint")).unwrap();
+    assert_eq!(parse_hint(&hint), Vec::new());
+    let snap = s.snapshot();
+    assert!(snap.packs[&1].sealed && !snap.packs[&1].sealing);
+    assert!(s.kick_pending(), "a sealed pack may be a victim");
+    assert!(matches!(s.demote_step(), DemoteStep::Evicted(1)));
+    assert_eq!(read(&s, b"a").as_deref(), Some(&[3u8; 9][..]));
+    s.close().unwrap();
+}
+
+// adopted 2026-12-31 (ecd-store.md §moveDown): eviction finds the pack's entries through its
+// hint; with the hint gone it walks the index, and either way every entry of the pack leaves
+// the index and the files go
+#[test]
+fn eviction_drops_every_entry_with_or_without_the_hint() {
+    for keep_hint in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cfg, cap) = config(vec![tier(dir.path(), 70)], 64);
+        cfg.demoter = DemoterMode::Manual;
+        let s = Store::open(cfg).unwrap();
+        assert!(matches!(s.demote_step(), DemoteStep::Idle));
+        putb(&s, b"x", &[1; 9]);
+        putb(&s, b"y", &[2; 9]); // rotates: pack 1 holds x
+        putb(&s, b"z", &[3; 9]); // rotates: pack 2 holds y; 105 > 70
+        if !keep_hint {
+            std::fs::remove_file(p(dir.path(), "000001.hint")).unwrap();
+        }
+        assert!(matches!(s.demote_step(), DemoteStep::Evicted(1)));
+        assert!(read(&s, b"x").is_none());
+        assert_eq!(s.stats().keys, 2);
+        assert!(!p(dir.path(), "000001.pack").exists());
+        assert!(
+            cap.strings()
+                .contains(&"evicted pack 000001 (0 MiB, 0 MiB live)".to_owned())
+        );
+        s.close().unwrap();
+    }
+}
