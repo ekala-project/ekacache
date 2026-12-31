@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 
 use crate::build_top::{self, BuildTop};
-use crate::bytes::{find_byte_from, find_from, os_path, replace_all, split};
+use crate::bytes::{find_byte_from, find_from, os_path, replace_all_cow, split};
 use crate::env::Env;
 use crate::fspath;
 use crate::hasher::{Hasher, hash_of};
@@ -67,10 +67,16 @@ fn is_store_hash(t: &[u8]) -> bool {
 /// starts with one, so nothing is skipped that legacy's rescan could match.
 #[must_use]
 pub fn mask_hashes(text: &[u8]) -> Vec<u8> {
+    mask_hashes_cow(text).into_owned()
+}
+
+/// `mask_hashes`, borrowing `text` when it has no hash to mask (C4).
+#[must_use]
+pub fn mask_hashes_cow(text: &[u8]) -> Cow<'_, [u8]> {
     let mut prefix = Vec::with_capacity(STORE_DIR.len() + 1);
     prefix.extend_from_slice(STORE_DIR);
     prefix.push(b'/');
-    let mut out = Vec::with_capacity(text.len());
+    let mut out: Option<Vec<u8>> = None;
     let mut copied = 0;
     let mut pos = 0;
     while let Some(hit) = find_from(text, &prefix, pos) {
@@ -79,23 +85,43 @@ pub fn mask_hashes(text: &[u8]) -> Vec<u8> {
             && text[h + STORE_HASH_LENGTH] == b'-'
             && is_store_hash(&text[h..h + STORE_HASH_LENGTH])
         {
-            out.extend_from_slice(&text[copied..h]);
-            out.push(b'*');
+            let o = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+            o.extend_from_slice(&text[copied..h]);
+            o.push(b'*');
             copied = h + STORE_HASH_LENGTH;
             pos = copied;
         } else {
             pos = h + 1;
         }
     }
-    out.extend_from_slice(&text[copied..]);
-    out
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut o) => {
+            o.extend_from_slice(&text[copied..]);
+            Cow::Owned(o)
+        }
+    }
+}
+
+/// `f(&c)`, keeping `c` itself when `f` leaves it as it is: a chain of masks allocates only
+/// where one of them changes something (C4).
+fn then(c: Cow<'_, [u8]>, f: impl FnOnce(&[u8]) -> Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    let changed = match f(&c) {
+        Cow::Owned(o) => Some(o),
+        Cow::Borrowed(_) => None,
+    };
+    changed.map_or(c, Cow::Owned)
 }
 
 /// `MaskRandomNames`: cmake's `TryCompile-XXXXXX` and `cmTC_xxxxx` scratch names get one fixed
 /// spelling each.
 #[must_use]
 pub fn mask_random_names(text: &[u8]) -> Vec<u8> {
-    let mut t = text.to_vec();
+    mask_random_names_cow(Cow::Borrowed(text)).into_owned()
+}
+
+/// `mask_random_names` in place, copying a borrowed text only when a name is masked (C4).
+fn mask_random_names_cow(mut t: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     for (prefix, width) in [(&b"TryCompile-"[..], 6usize), (&b"cmTC_"[..], 5usize)] {
         let mut pos = 0;
         while let Some(hit) = find_from(&t, prefix, pos) {
@@ -107,7 +133,7 @@ pub fn mask_random_names(text: &[u8]) -> Vec<u8> {
                 .iter()
                 .all(u8::is_ascii_alphanumeric)
             {
-                t[start..start + width].fill(b'#');
+                t.to_mut()[start..start + width].fill(b'#');
             }
             pos = hit + prefix.len();
         }
@@ -119,13 +145,18 @@ pub fn mask_random_names(text: &[u8]) -> Vec<u8> {
 /// normalised. `-D`/`-U` are program text and stay as they are.
 #[must_use]
 pub fn normalize_path_arg(arg: &[u8]) -> Vec<u8> {
+    normalize_path_arg_cow(arg).into_owned()
+}
+
+/// `normalize_path_arg`, borrowing `arg` when it comes out unchanged (C4).
+fn normalize_path_arg_cow(arg: &[u8]) -> Cow<'_, [u8]> {
     if arg.starts_with(b"-D") || arg.starts_with(b"-U") {
-        return arg.to_vec();
+        return Cow::Borrowed(arg);
     }
     let start;
     if arg.starts_with(b"--") {
         match arg.iter().position(|&c| c == b'=') {
-            None => return arg.to_vec(),
+            None => return Cow::Borrowed(arg),
             Some(eq) => start = eq + 1,
         }
     } else if arg.first() == Some(&b'-') && arg.len() > 2 && arg[1] != b'-' {
@@ -138,13 +169,13 @@ pub fn normalize_path_arg(arg: &[u8]) -> Vec<u8> {
         }
         start = s;
     } else if arg.first() == Some(&b'-') {
-        return arg.to_vec();
+        return Cow::Borrowed(arg);
     } else {
         start = 0;
     }
     let value = &arg[start..];
     if !value.contains(&b'/') && !value.starts_with(b".") {
-        return arg.to_vec();
+        return Cow::Borrowed(arg);
     }
     let mut normal = fspath::normalize(value);
     if normal.len() > 1 && normal.last() == Some(&b'/') {
@@ -153,9 +184,12 @@ pub fn normalize_path_arg(arg: &[u8]) -> Vec<u8> {
     if normal.is_empty() {
         normal.push(b'.');
     }
+    if normal == value {
+        return Cow::Borrowed(arg);
+    }
     let mut out = arg[..start].to_vec();
     out.extend_from_slice(&normal);
-    out
+    Cow::Owned(out)
 }
 
 /// `EKACACHE_STORE_IDENTITY`: exactly `content` selects content mode; anything else is path mode.
@@ -261,10 +295,10 @@ impl Store {
     /// directory set, `MaskBuildTop` (ADOPTED 2026-12-14).
     #[must_use]
     pub fn key(&self, arg: &[u8]) -> Vec<u8> {
-        let k = self.key_keeping_build_top(arg);
+        let k = self.key_keeping_build_top_cow(arg);
         match &self.build_top {
-            Some(bt) => bt.mask(&k).into_owned(),
-            None => k,
+            Some(bt) => then(k, |k| bt.mask(k)).into_owned(),
+            None => k.into_owned(),
         }
     }
 
@@ -272,9 +306,14 @@ impl Store {
     /// reads back, such as a cc `-D` define (`ec-cc-mode.md §Relocatable keys`, item 2).
     #[must_use]
     pub fn key_keeping_build_top(&self, arg: &[u8]) -> Vec<u8> {
-        let k = mask_random_names(&normalize_path_arg(arg));
+        self.key_keeping_build_top_cow(arg).into_owned()
+    }
+
+    /// `key_keeping_build_top`, borrowing `arg` while no step changes it (C4).
+    fn key_keeping_build_top_cow<'a>(&self, arg: &'a [u8]) -> Cow<'a, [u8]> {
+        let k = mask_random_names_cow(normalize_path_arg_cow(arg));
         if self.by_content() {
-            mask_hashes(&k)
+            then(k, mask_hashes_cow)
         } else {
             k
         }
@@ -284,7 +323,7 @@ impl Store {
     #[must_use]
     pub fn mask_for_replay<'a>(&self, text: &'a [u8]) -> Cow<'a, [u8]> {
         if self.by_content() {
-            Cow::Owned(mask_hashes(text))
+            mask_hashes_cow(text)
         } else {
             Cow::Borrowed(text)
         }
@@ -315,7 +354,11 @@ impl Store {
         } else {
             (&real, &placeholder)
         };
-        Cow::Owned(replace_all(bytes, from, into))
+        // borrowed when the out hash does not occur (C4)
+        match replace_all_cow(bytes, from, into) {
+            Cow::Borrowed(_) => Cow::Borrowed(bytes),
+            Cow::Owned(o) => Cow::Owned(o),
+        }
     }
 
     /// `MaskOut(bytes)`: `STORE/<out_hash>-` → `STORE/eeee…e-`. Identity without an out hash.
@@ -401,7 +444,7 @@ impl Store {
     #[must_use]
     pub fn stored<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         if self.by_content() && !bytes.contains(&0) {
-            Cow::Owned(mask_hashes(bytes))
+            mask_hashes_cow(bytes)
         } else {
             Cow::Borrowed(bytes)
         }
@@ -988,6 +1031,57 @@ mod tests {
         );
         st.remember_identity(fp, b"C:00".to_vec());
         assert_eq!(st.input_id_streamed(fp, &mut buf).unwrap(), b"C:00");
+    }
+
+    /// C4: `key` borrows its argument until a step changes it; the result is still each step
+    /// applied in turn, in both modes and with a build directory.
+    #[test]
+    fn key_is_the_steps_in_turn() {
+        let real = s([STORE_DIR, b"/0123456789abcdfghijklmnpqrsvwxyz-zlib/include"].concat());
+        let top = "/nix/var/nix/builds/nix-1-2";
+        let args = [
+            "-c".to_owned(),
+            "-DX=a/./b".to_owned(),
+            "--sysroot=/a/./b/".to_owned(),
+            "--flag".to_owned(),
+            "-Ia/b".to_owned(),
+            "-I./x".to_owned(),
+            "-I/a/b".to_owned(),
+            format!("-I{real}"),
+            format!("-I{real}/../x"),
+            format!("{top}/TryCompile-abc123/cmTC_12345.c"),
+            format!("-o{top}/out/./a.o"),
+            "plain".to_owned(),
+            ".".to_owned(),
+            "./".to_owned(),
+            String::new(),
+        ];
+        for mut st in [path_store(), content_store(&[])] {
+            for bt in [None, BuildTop::new(top.as_bytes())] {
+                st.set_build_top(bt.clone());
+                for a in &args {
+                    let mut want = mask_random_names(&normalize_path_arg(a.as_bytes()));
+                    if st.by_content() {
+                        want = mask_hashes(&want);
+                    }
+                    assert_eq!(st.key_keeping_build_top(a.as_bytes()), want, "{a}");
+                    if let Some(bt) = &bt {
+                        want = bt.mask(&want).into_owned();
+                    }
+                    assert_eq!(st.key(a.as_bytes()), want, "{a}");
+                }
+            }
+        }
+        // replace_all and mask_out borrow when nothing matches
+        assert!(matches!(
+            crate::bytes::replace_all_cow(b"abc", b"x", b"y"),
+            Cow::Borrowed(_)
+        ));
+        let out = s([STORE_DIR, b"/0123456789abcdfghijklmnpqrsvwxyz-pkg"].concat());
+        let st = content_store(&[("out", &out)]);
+        assert!(matches!(st.mask_out(b"no out here"), Cow::Borrowed(_)));
+        assert!(matches!(st.unmask_out(b"no out here"), Cow::Borrowed(_)));
+        assert!(matches!(mask_hashes_cow(b"/x/y"), Cow::Borrowed(_)));
     }
 
     #[test]
