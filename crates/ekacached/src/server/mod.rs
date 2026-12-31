@@ -282,6 +282,7 @@ pub async fn serve_conn_with(mut stream: UnixStream, ctx: Arc<Ctx>, access: Arc<
         ver: 0,
         access,
         query: Tracker::default(),
+        chunk: Vec::new(),
     };
     let Hangup = conn.run().await;
     conn.query.settle(&ctx.queries);
@@ -321,12 +322,16 @@ struct Conn<'a> {
     access: Arc<Access>,
     /// §Query outcomes: the query this connection has open
     query: Tracker,
+    /// GET bodies are read into this, kept for the connection's life so that a GET does not
+    /// zero-fill a fresh buffer (`implementation/16-performance.md` §A4)
+    chunk: Vec<u8>,
 }
 
 /// A GET hit as [`Conn::lookup`] found it.
 enum Hit {
-    /// version 2: the reader, its first chunk, and how reading that chunk went
-    Raw(ValueReader, Vec<u8>, io::Result<()>),
+    /// version 2: the reader, the length of its first chunk (in [`Conn::chunk`]), and how
+    /// reading that chunk went
+    Raw(ValueReader, usize, io::Result<()>),
     /// versions 0 and 1: the whole framed value, built before the header
     Framed(Framed),
 }
@@ -505,7 +510,7 @@ impl Conn<'_> {
         for &ns in &access.read {
             found = match ns {
                 Ns::Main => self.get_main(key, framed).await?,
-                Ns::Extra(_) => Self::lookup(ctx, ns, key, framed).await?,
+                Ns::Extra(_) => self.lookup(ns, key, framed).await?,
             };
             if found.is_some() {
                 // §Time saved (2026-12-28): the cost of the open query's compile
@@ -528,8 +533,9 @@ impl Conn<'_> {
             let mut buf = Vec::new();
             if let Some(mut v) = c.store_of(ns).get(&k)
                 && usize::try_from(v.len()).is_ok_and(|n| n <= cost::MAX_LEN)
-                && read_chunk(&mut v, &mut buf).is_ok()
+                && let (n, Ok(())) = read_chunk(&mut v, &mut buf)
             {
+                buf.truncate(n);
                 return buf;
             }
             Vec::new()
@@ -545,7 +551,7 @@ impl Conn<'_> {
             Ahead::Get(s) => s.remove(key),
             _ => false,
         };
-        let mut found = Self::lookup(ctx, Ns::Main, key, framed).await?;
+        let mut found = self.lookup(Ns::Main, key, framed).await?;
         // ecd-remote.md §Local GET, §Read-ahead: a miss reads through, with the GETs pipelined
         // behind it, then the local store answers. A key read-ahead asked about is not asked
         // again.
@@ -563,7 +569,7 @@ impl Conn<'_> {
                     s.extend(sent);
                 }
             }
-            found = Self::lookup(ctx, Ns::Main, key, framed).await?;
+            found = self.lookup(Ns::Main, key, framed).await?;
         }
         Ok(found)
     }
@@ -605,50 +611,47 @@ impl Conn<'_> {
     /// the buffer. A short copy hangs up after a partial body (Q-PROTO-8).
     async fn reply_get(&mut self, found: Option<Hit>) -> Result<(), Hangup> {
         let ctx = self.ctx;
-        let (mut val, mut buf, mut res) = match found {
+        let (mut val, mut n, mut res) = match found {
             None => {
                 self.wr.write(b"MISS\n").await?;
                 return Ok(());
             }
             Some(Hit::Framed(f)) => {
                 ctx.hits.fetch_add(1, Ordering::Relaxed);
-                self.wr
-                    .write(format!("OK {}\n", f.len()).as_bytes())
-                    .await?;
+                self.wr.write(&ok_len(f.len())).await?;
                 self.wr.flush().await?;
                 send_framed(self.wr.get_mut(), Arc::new(f)).await?;
                 return Ok(());
             }
-            Some(Hit::Raw(val, buf, res)) => (val, buf, res),
+            Some(Hit::Raw(val, n, res)) => (val, n, res),
         };
         ctx.hits.fetch_add(1, Ordering::Relaxed);
-        self.wr
-            .write(format!("OK {}\n", val.len()).as_bytes())
-            .await?;
+        self.wr.write(&ok_len(val.len())).await?;
         self.wr.flush().await?;
-        let sock = self.wr.get_mut();
         loop {
             // ecd-store.md §Integrity: the chunk that failed the check is not sent
             if res.as_ref().is_err_and(is_crc_error) {
                 return Err(Hangup);
             }
-            sock.write_all(&buf).await?;
+            self.wr.get_mut().write_all(&self.chunk[..n]).await?;
             if res.is_err() {
                 return Err(Hangup);
             }
             if val.remaining() == 0 {
                 return Ok(());
             }
-            if buf.is_empty() {
+            if n == 0 {
                 // the pack is shorter than the index says: Go's io.Copy comes up short
                 return Err(Hangup);
             }
-            (val, buf, res) = blocking(move || {
-                let res = read_chunk(&mut val, &mut buf);
-                (val, buf, res)
+            let mut buf = std::mem::take(&mut self.chunk);
+            (val, buf, n, res) = blocking(move || {
+                let (n, res) = read_chunk(&mut val, &mut buf);
+                (val, buf, n, res)
             })
             .await
             .ok_or(Hangup)?;
+            self.chunk = buf;
         }
     }
 
@@ -678,34 +681,32 @@ impl Conn<'_> {
     /// the first chunk is a miss (ecd-store.md §Integrity). With `framed` (versions 0 and 1) the
     /// whole value is read and framed instead (§GET, B2): a bad record anywhere in it is a miss,
     /// and any other failure (a spool error, a pack shorter than its index) a hang-up.
-    async fn lookup(
-        ctx: &Arc<Ctx>,
-        ns: Ns,
-        key: &[u8],
-        framed: bool,
-    ) -> Result<Option<Hit>, Hangup> {
-        let (c, k) = (Arc::clone(ctx), key.to_vec());
-        blocking(move || {
+    async fn lookup(&mut self, ns: Ns, key: &[u8], framed: bool) -> Result<Option<Hit>, Hangup> {
+        let (c, k) = (Arc::clone(self.ctx), key.to_vec());
+        let mut buf = std::mem::take(&mut self.chunk);
+        let (found, buf) = blocking(move || {
             let store = c.store_of(ns);
             let Some(mut v) = store.get(&k) else {
-                return Ok(None);
+                return (Ok(None), buf);
             };
             if framed {
-                return match framing::frame_value(v, || store.create_spool()) {
+                let hit = match framing::frame_value(v, || store.create_spool()) {
                     Ok(f) => Ok(Some(Hit::Framed(f))),
                     Err(e) if is_crc_error(&e) => Ok(None),
                     Err(_) => Err(Hangup),
                 };
+                return (hit, buf);
             }
-            let mut buf = Vec::new();
-            let res = read_chunk(&mut v, &mut buf);
+            let (n, res) = read_chunk(&mut v, &mut buf);
             if res.as_ref().is_err_and(is_crc_error) {
-                return Ok(None);
+                return (Ok(None), buf);
             }
-            Ok(Some(Hit::Raw(v, buf, res)))
+            (Ok(Some(Hit::Raw(v, n, res))), buf)
         })
         .await
-        .ok_or(Hangup)?
+        .ok_or(Hangup)?;
+        self.chunk = buf;
+        found
     }
 
     /// A PUT from the connection (§PUT, adopted 2026-12-08): validate, read the body (into
@@ -926,31 +927,61 @@ pub(crate) async fn send_framed<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Fill `buf` with the next bytes of the value, up to `CHUNK`; empty at the end of the value or
-/// of the pack file.
-pub(crate) fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> io::Result<()> {
+/// Read the next bytes of the value, up to `CHUNK`, into the front of `buf`: how many (0 at
+/// the end of the value or of the pack file), and how reading went. `buf` only grows, so a
+/// buffer kept across GETs is zero-filled once.
+pub(crate) fn read_chunk(v: &mut ValueReader, buf: &mut Vec<u8>) -> (usize, io::Result<()>) {
     let want = usize::try_from(v.remaining())
         .unwrap_or(usize::MAX)
         .min(CHUNK);
-    buf.resize(want, 0);
     if want == 0 {
         // an empty value (or the end of one): the reader still checks the record
-        return v.read(&mut []).map(|_| ());
+        return (0, v.read(&mut []).map(|_| ()));
+    }
+    if buf.len() < want {
+        buf.resize(want, 0);
     }
     let mut done = 0;
     while done < want {
-        match v.read(&mut buf[done..]) {
+        match v.read(&mut buf[done..want]) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                buf.truncate(done);
-                return Err(e);
-            }
+            Err(e) => return (done, Err(e)),
         }
     }
-    buf.truncate(done);
-    Ok(())
+    (done, Ok(()))
+}
+
+/// `OK <n>\n`, formatted on the stack (`implementation/16-performance.md` §A4).
+pub(crate) struct OkLen {
+    buf: [u8; 24],
+    start: usize,
+}
+
+impl std::ops::Deref for OkLen {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+
+/// The header of a GET hit of `n` bytes: decimal, no sign, no leading zeros (§GET).
+pub(crate) fn ok_len(mut n: u64) -> OkLen {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len() - 1;
+    buf[i] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 3;
+    buf[i..i + 3].copy_from_slice(b"OK ");
+    OkLen { buf, start: i }
 }
 
 /// A Unix socket address as Go's `syscall.anyToSockaddr` names it: the path up to its first NUL,
@@ -980,4 +1011,16 @@ fn go_unix_name(addr: &rustix::net::SocketAddrAny) -> Vec<u8> {
     };
     let p = unix.path_bytes().unwrap_or_default();
     p[..p.iter().position(|&c| c == 0).unwrap_or(p.len())].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ok_len;
+
+    #[test]
+    fn ok_len_is_the_go_format() {
+        for n in [0u64, 7, 10, 4096, 1 << 31, u64::MAX] {
+            assert_eq!(&*ok_len(n), format!("OK {n}\n").as_bytes());
+        }
+    }
 }

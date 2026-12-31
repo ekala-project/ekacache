@@ -8,6 +8,10 @@
 //! - [`GoBufWriter`] is `bufio.NewWriter(conn)` (4 096 bytes): `Write` fills the buffer to the
 //!   brim and flushes it, and writes a large chunk straight through when the buffer is empty.
 //!   That is why `IDS 5000` cut short by EOF delivers exactly 4 096 bytes.
+//!
+//! Neither buffer is zero-filled (`implementation/16-performance.md` §D7): the reader reads into
+//! the spare capacity of a `Vec` of exactly `1<<16` bytes, and the writer appends to one of
+//! 4 096. A connection that only ever sends a few short lines touches a page or two.
 
 use std::io;
 
@@ -29,12 +33,15 @@ pub enum LineError {
 }
 
 /// `bufio.Reader` over the connection, as far as `ReadSlice`, `Read` and `fill` go.
+///
+/// `buf.len()` is Go's `b.w` (the bytes filled) and `cap` the buffer size; `buf` never holds
+/// more than `cap` bytes.
 #[derive(Debug)]
 pub struct LineReader<R> {
     inner: R,
-    buf: Box<[u8]>,
+    buf: Vec<u8>,
+    cap: usize,
     r: usize,
-    w: usize,
     /// Go's `b.err`: returned once, after the buffered bytes
     err: Option<LineError>,
 }
@@ -47,20 +54,24 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     pub fn with_capacity(inner: R, cap: usize) -> LineReader<R> {
         LineReader {
             inner,
-            buf: vec![0u8; cap].into_boxed_slice(),
+            buf: Vec::with_capacity(cap),
+            cap,
             r: 0,
-            w: 0,
             err: None,
         }
     }
 
     /// Bytes buffered and not consumed.
     pub fn buffered(&self) -> usize {
-        self.w - self.r
+        self.buf.len() - self.r
     }
 
     pub fn get_ref(&self) -> &R {
         &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
     }
 
     /// The stream, dropping whatever is buffered.
@@ -77,7 +88,7 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
                 Scan::Failed(e) => return Err(e),
                 Scan::NeedMore => {}
             }
-            s = self.w - self.r;
+            s = self.buffered();
             self.fill().await;
         }
     }
@@ -95,7 +106,7 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     /// Up to `max` lines that are complete in the buffer after the read position, without
     /// consuming them or reading (`ecd-remote.md` §Read-ahead step 1).
     pub fn peek_lines(&self, max: usize) -> impl Iterator<Item = &[u8]> {
-        let mut rest = &self.buf[self.r..self.w];
+        let mut rest = &self.buf[self.r..];
         std::iter::from_fn(move || {
             let i = memchr(b'\n', rest)?;
             let line = &rest[..i];
@@ -107,40 +118,48 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
 
     /// One pass of `ReadSlice`'s loop body over the buffer, from offset `s` of the unread bytes.
     fn scan(&mut self, s: usize) -> Scan {
-        if let Some(i) = memchr(b'\n', &self.buf[self.r + s..self.w]) {
+        if let Some(i) = memchr(b'\n', &self.buf[self.r + s..]) {
             let start = self.r;
             let end = self.r + s + i;
             self.r = end + 1;
             return Scan::Line(start, end);
         }
         if let Some(e) = self.err.take() {
-            self.r = self.w;
+            self.r = self.buf.len();
             return Scan::Failed(e);
         }
-        if self.buffered() >= self.buf.len() {
-            self.r = self.w;
+        if self.buffered() >= self.cap {
+            self.r = self.buf.len();
             return Scan::Failed(LineError::TooLong);
         }
         Scan::NeedMore
     }
 
-    /// `fill()`: slide the unread bytes to the front, then one successful read.
-    async fn fill(&mut self) {
+    /// Slide the unread bytes to the front.
+    fn slide(&mut self) {
         if self.r > 0 {
-            self.buf.copy_within(self.r..self.w, 0);
-            self.w -= self.r;
+            self.buf.drain(..self.r);
             self.r = 0;
         }
+    }
+
+    /// One read into the spare capacity, up to `cap` bytes in all. The caller makes sure there
+    /// is room: `Vec::with_capacity` gave exactly `cap`, so `read_buf` never grows `buf`.
+    async fn read_more(&mut self) -> io::Result<usize> {
+        debug_assert!(self.buf.len() < self.cap && self.buf.capacity() == self.cap);
+        self.inner.read_buf(&mut self.buf).await
+    }
+
+    /// `fill()`: slide the unread bytes to the front, then one successful read.
+    async fn fill(&mut self) {
+        self.slide();
         loop {
-            match self.inner.read(&mut self.buf[self.w..]).await {
+            match self.read_more().await {
                 Ok(0) => {
                     self.err = Some(LineError::Eof);
                     return;
                 }
-                Ok(n) => {
-                    self.w += n;
-                    return;
-                }
+                Ok(_) => return,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     self.err = Some(LineError::Io(e));
@@ -156,18 +175,25 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         if p.is_empty() {
             return Ok(0);
         }
-        if self.r == self.w {
+        if self.r == self.buf.len() {
             if let Some(e) = self.err.take() {
                 return Err(e);
             }
-            if p.len() >= self.buf.len() {
+            if p.len() >= self.cap {
                 return read_some(&mut self.inner, p).await;
             }
             self.r = 0;
-            self.w = 0;
-            self.w = read_some(&mut self.inner, &mut self.buf).await?;
+            self.buf.clear();
+            loop {
+                match self.read_more().await {
+                    Ok(0) => return Err(LineError::Eof),
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(LineError::Io(e)),
+                }
+            }
         }
-        let n = p.len().min(self.w - self.r);
+        let n = p.len().min(self.buffered());
         p[..n].copy_from_slice(&self.buf[self.r..self.r + n]);
         self.r += n;
         Ok(n)
@@ -183,17 +209,15 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
             if self.err.is_some() {
                 return;
             }
-            if self.r > 0 && self.w == self.buf.len() {
-                self.buf.copy_within(self.r..self.w, 0);
-                self.w -= self.r;
-                self.r = 0;
+            if self.buf.len() == self.cap {
+                self.slide();
             }
-            if self.w == self.buf.len() {
+            if self.buf.len() == self.cap {
                 std::future::pending::<()>().await;
             }
-            match self.inner.read(&mut self.buf[self.w..]).await {
+            match self.read_more().await {
                 Ok(0) => self.err = Some(LineError::Eof),
-                Ok(n) => self.w += n,
+                Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => self.err = Some(LineError::Io(e)),
             }
@@ -219,17 +243,16 @@ enum Scan {
     NeedMore,
 }
 
-fn memchr(needle: u8, hay: &[u8]) -> Option<usize> {
-    hay.iter().position(|&b| b == needle)
-}
+use memchr::memchr;
 
 /// `bufio.Writer` over the connection. After a write error the writer is dead (Go keeps
 /// `b.err`); the server hangs up on the first one anyway.
 #[derive(Debug)]
 pub struct GoBufWriter<W> {
     inner: W,
-    buf: Box<[u8]>,
-    n: usize,
+    /// the bytes waiting for a flush; its capacity is the buffer size
+    buf: Vec<u8>,
+    cap: usize,
     failed: bool,
 }
 
@@ -245,19 +268,19 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
     pub fn with_capacity(inner: W, cap: usize) -> GoBufWriter<W> {
         GoBufWriter {
             inner,
-            buf: vec![0u8; cap].into_boxed_slice(),
-            n: 0,
+            buf: Vec::with_capacity(cap),
+            cap,
             failed: false,
         }
     }
 
     fn available(&self) -> usize {
-        self.buf.len() - self.n
+        self.cap - self.buf.len()
     }
 
     /// Bytes waiting for a flush.
     pub fn buffered(&self) -> usize {
-        self.n
+        self.buf.len()
     }
 
     /// `Write(p)`.
@@ -266,7 +289,7 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
             if self.failed {
                 return Err(dead());
             }
-            let n = if self.n == 0 {
+            let n = if self.buf.is_empty() {
                 // a large write into an empty buffer goes straight through
                 if let Err(e) = self.inner.write_all(p).await {
                     self.failed = true;
@@ -275,8 +298,7 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
                 p.len()
             } else {
                 let n = self.available();
-                self.buf[self.n..].copy_from_slice(&p[..n]);
-                self.n += n;
+                self.buf.extend_from_slice(&p[..n]);
                 self.flush().await?;
                 n
             };
@@ -285,8 +307,7 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
         if self.failed {
             return Err(dead());
         }
-        self.buf[self.n..self.n + p.len()].copy_from_slice(p);
-        self.n += p.len();
+        self.buf.extend_from_slice(p);
         Ok(())
     }
 
@@ -295,14 +316,14 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
         if self.failed {
             return Err(dead());
         }
-        if self.n == 0 {
+        if self.buf.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.inner.write_all(&self.buf[..self.n]).await {
+        if let Err(e) = self.inner.write_all(&self.buf).await {
             self.failed = true;
             return Err(e);
         }
-        self.n = 0;
+        self.buf.clear();
         Ok(())
     }
 
