@@ -200,13 +200,44 @@ where
             .iter()
             .position(|&c| c == b'=')
             .map_or(entry, |i| &entry[..i]);
-        let wrapper = links && name.starts_with(b"NIX_") && !VOLATILE.contains(&name);
-        if wrapper || COMPILER_VARS.contains(&name) {
+        if env_kept(name, links) {
             kept.push(entry.to_vec());
         }
     }
+    sorted_lines(kept)
+}
+
+/// `key_environment` over `(name, value)` pairs, as `Env::pairs` holds them: only the kept
+/// entries are spelt `NAME=value` (C4). The name is cut at its first `=`, as the entry's would
+/// be, so the result is `key_environment` of the `NAME=value` entries.
+#[must_use]
+pub fn key_environment_pairs<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+    pairs: &[(K, V)],
+    links: bool,
+) -> Vec<u8> {
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    for (k, v) in pairs {
+        let (k, v) = (k.as_ref(), v.as_ref());
+        let name = k.iter().position(|&c| c == b'=').map_or(k, |i| &k[..i]);
+        if env_kept(name, links) {
+            let mut e = Vec::with_capacity(k.len() + 1 + v.len());
+            e.extend_from_slice(k);
+            e.push(b'=');
+            e.extend_from_slice(v);
+            kept.push(e);
+        }
+    }
+    sorted_lines(kept)
+}
+
+fn env_kept(name: &[u8], links: bool) -> bool {
+    let wrapper = links && name.starts_with(b"NIX_") && !VOLATILE.contains(&name);
+    wrapper || COMPILER_VARS.contains(&name)
+}
+
+fn sorted_lines(mut kept: Vec<Vec<u8>>) -> Vec<u8> {
     kept.sort();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(kept.iter().map(|e| e.len() + 1).sum());
     for e in kept {
         out.extend_from_slice(&e);
         out.push(b'\n');
@@ -218,6 +249,41 @@ where
 mod tests {
     use super::*;
     use crate::hasher::Hasher;
+
+    /// C4: `key_environment_pairs` is `key_environment` of the `NAME=value` entries, for any
+    /// names and values, wrapper variables included.
+    #[test]
+    fn key_environment_pairs_matches_entries() {
+        use proptest::prelude::*;
+        let names = prop_oneof![
+            Just(b"CPATH".to_vec()),
+            Just(b"NIX_CFLAGS_COMPILE".to_vec()),
+            Just(b"NIX_BUILD_TOP".to_vec()),
+            Just(b"NIX_".to_vec()),
+            Just(b"=NIX_X".to_vec()),
+            Just(b"PATH".to_vec()),
+            Just(Vec::new()),
+            proptest::collection::vec(
+                prop_oneof![Just(b'='), Just(b'C'), Just(b'N'), any::<u8>()],
+                0..6
+            ),
+        ];
+        let pairs =
+            proptest::collection::vec((names, proptest::collection::vec(any::<u8>(), 0..6)), 0..8);
+        proptest::test_runner::TestRunner::default()
+            .run(&(pairs, any::<bool>()), |(pairs, links)| {
+                let entries: Vec<Vec<u8>> = pairs
+                    .iter()
+                    .map(|(k, v)| [&k[..], b"=", &v[..]].concat())
+                    .collect();
+                prop_assert_eq!(
+                    key_environment_pairs(&pairs, links),
+                    key_environment(&entries, links)
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn prefixes() {
