@@ -4,8 +4,9 @@ Status: review done 2026-12-08 against main at `4d1150d`, with the benchmark sui
 [doc/benchmarks.md](../doc/benchmarks.md). Done, each with its numbers: the pipelined PUTs
 (§E), A1 and B4 ("Decided on 2026-12-08" below), D6 another way, D8, part of D2 and part of B1.
 Decoding a large GET on several threads was tried and declined ("Decided on 2026-12-10"), and
-masking the name of `$out` was prototyped and not proposed ("Decided on 2026-12-31"). The
-rest is not implemented. Items marked
+masking the name of `$out` was prototyped and not proposed ("Decided on 2026-12-31").
+Done on 2026-12-31 without numbers yet (each paragraph says how): the rest of B1, B2, B3, B5,
+C1 to C4 and the ec part of D7. The rest is not implemented. Items marked
 **needs sign-off** change something a behaviour doc specifies and wait for adoption
 (`behaviors/README.md` §Adopted changes). The rest leave every byte, key, message and on-disk
 format as it is.
