@@ -18,6 +18,8 @@
 
 - `ec slot` and C/C++ mode print `ec: cannot execute …` or `ec: fork failed` when they cannot
   run the program, instead of exiting 127 silently.
+- `ec cache` prints its usage and exits 2 on a wrong argument count or an unknown verb; a
+  mistyped verb no longer acts as `get`.
 
 ## 0.3.0 (2026-12-27)
 

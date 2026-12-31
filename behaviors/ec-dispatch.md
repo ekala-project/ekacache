@@ -153,11 +153,14 @@ verbatim as the server key (no prefix). Values travel as in `ec-cache-client.md`
 
 | Condition | stdout/stderr | Exit |
 |---|---|---|
-| not exactly 3 arguments after `cache` | nothing | 1 |
+| exactly `--help` or `-h` after `cache` (adopted 2026-12-31) | stdout: the `ec cache` usage | 0 |
+| not exactly 3 arguments after `cache` (adopted 2026-12-31, Q-DISPATCH-3) | stderr: the `ec cache` usage | 2 |
+| a verb other than `get`, `put`, `put-dir`, `get-dir` (adopted 2026-12-31, Q-DISPATCH-3) | stderr `ec: cache: unknown verb "<verb>"\n`, then the usage | 2 |
 | `put-dir`/`get-dir`: cannot connect | nothing | 2 |
-| `put`/`get` (and any other verb): cannot connect | nothing | 2 |
+| `put`/`get`: cannot connect | nothing | 2 |
 | `put`: `<path>` unreadable | nothing | 1 |
-| `put`: sent (reply unchecked, `ec-cache-client.md` Q-CLIENT-2) | nothing | 0 |
+| `put`: acknowledged | nothing | 0 |
+| `put`: not acknowledged (adopted Q-CLIENT-2, `ec-cache-client.md`) | stderr `ec: cache put <key> failed\n` | 1 |
 | `get`: miss, or writing `<path>` failed | nothing | 1 |
 | `get`: written (atomic temp-file + rename) | nothing | 0 |
 | `put-dir`: done | stderr `ec: put-dir <key>: <files> files, <new> new\n` | 0 |
@@ -165,7 +168,9 @@ verbatim as the server key (no prefix). Values travel as in `ec-cache-client.md`
 | `get-dir`: some blobs missing | stderr `ec: get-dir <key>: <n> files, <missing> missing\n`; every file and symlink written by this run is removed again | 1 |
 | `get-dir`: complete | stderr `ec: get-dir <key>: <n> files, 0 missing\n` | 0 |
 
-Any verb other than `put`, `put-dir` and `get-dir` is treated as `get` (Q-DISPATCH-3).
+Before the adoption of Q-DISPATCH-3 (2026-12-31), any verb other than `put`, `put-dir` and
+`get-dir` was treated as `get`, and a wrong argument count exited 1 silently. The usage text
+is in `ec-cache-commands.md` §ec cache.
 
 `put-dir` listing format, one line per entry, in `recursive_directory_iterator` order:
 `f <mode-octal> <hash>\t<relpath>\n` for regular files (`<mode>` = `st_mode & 0777` in octal
@@ -339,7 +344,13 @@ as `<hit|hit-fail|miss-*|plain-*> <source> <ms>`, which is stale (the real forma
 
 **Impact**: `ec cache gte k f` silently fetches. Scripts cannot tell a failed put.
 
-**Recommendation**: keep as-is (change needs sign-off).
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** A wrong argument count prints the
+`ec cache` usage on stderr and exits 2; a verb other than `get`, `put`, `put-dir` and
+`get-dir` prints `ec: cache: unknown verb "<verb>"\n` and the usage on stderr and exits 2;
+both are checked before connecting. `ec cache --help` and `ec cache -h` print the usage on
+stdout and exit 0 (`ec-cache-commands.md` §ec cache). `put` exiting 1 on a refused value is
+adopted Q-CLIENT-2; `put-dir` still exits 0 when a PUT is refused
+(`implementation/STATUS.md` decision 7).
 
 ### Q-DISPATCH-4: `fork` failure text is dropped for inherited stderr
 

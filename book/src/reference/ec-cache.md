@@ -10,7 +10,16 @@ ec cache put-dir <key> <dir>
 ec cache get-dir <key> <dir>
 ```
 
-All four take exactly two arguments after the verb. `ec cache` prints no usage message.
+All four take exactly two arguments after the verb. Anything else prints the usage and
+exits 2:
+
+```text
+usage: ec cache get|put <key> <file>
+       ec cache get-dir|put-dir <key> <dir>
+```
+
+An unknown verb, such as `ec cache gte k f`, prints `ec: cache: unknown verb "gte"` before
+the usage and exits 2. `ec cache --help` prints the usage on stdout and exits 0.
 
 ## Keys
 
@@ -34,10 +43,7 @@ rename, with mode `0666 & ~umask`. `-` is an ordinary file name, not stdin or st
 | `put`: the file cannot be read | nothing | 1 |
 | `put`: `ecd` refused the value (for example, over 2 GiB, no room for its temporary file, or shutting down) | `ec: cache put <key> failed` | 1 |
 | no daemon | nothing | 2 |
-| wrong number of arguments | nothing | 1 |
-
-Any verb other than `put`, `put-dir` and `get-dir` acts as `get`, so `ec cache gte k f`
-fetches.
+| wrong number of arguments, or an unknown verb | the usage | 2 |
 
 ## put-dir
 

@@ -70,22 +70,52 @@ fn need_daemon() -> Option<Daemon> {
     d
 }
 
+const CACHE_USAGE: &[u8] =
+    b"usage: ec cache get|put <key> <file>\n       ec cache get-dir|put-dir <key> <dir>\n";
+
+/// ADOPTED Q-DISPATCH-3: a wrong argument count prints the usage and exits 2, an unknown verb
+/// is an error rather than `get`, both checked before connecting; `--help` and `-h` print the
+/// usage on stdout.
 #[test]
-fn argument_count_and_no_daemon() {
+fn cache_usage_errors() {
     let dir = tempfile::tempdir().unwrap();
     let nosock = dir.path().join("nosock");
-    // Q-DIR-6 kept: a wrong argument count is a silent 1, checked before connecting
+    assert_eq!(ekacache::cache_cmd::CACHE_USAGE, CACHE_USAGE);
     for args in [
         &["cache"][..],
         &["cache", "get", "k"],
         &["cache", "put", "k", "f", "x"],
+        &["cache", "--help", "x"],
     ] {
         let o = ec(&nosock, args);
-        assert_eq!(o.status.code(), Some(1), "{args:?}");
-        assert!(o.stdout.is_empty() && o.stderr.is_empty());
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty());
+        assert_eq!(o.stderr, CACHE_USAGE, "{args:?}");
     }
+    let target = dir.path().join("absent");
+    for verb in ["gte", "fetch", "GET", ""] {
+        let o = ec(&nosock, &["cache", verb, "k", target.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "{verb}");
+        assert!(o.stdout.is_empty());
+        let mut want = format!("ec: cache: unknown verb \"{verb}\"\n").into_bytes();
+        want.extend_from_slice(CACHE_USAGE);
+        assert_eq!(o.stderr, want, "{verb}");
+        assert!(!target.exists());
+    }
+    for flag in ["--help", "-h"] {
+        let o = ec(&nosock, &["cache", flag]);
+        assert_eq!(o.status.code(), Some(0), "{flag}");
+        assert_eq!(o.stdout, CACHE_USAGE);
+        assert!(o.stderr.is_empty());
+    }
+}
+
+#[test]
+fn no_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let nosock = dir.path().join("nosock");
     // no daemon: 2, before the file or directory is touched
-    for verb in ["get", "put", "typo", "put-dir", "get-dir"] {
+    for verb in ["get", "put", "put-dir", "get-dir"] {
         let target = dir.path().join("absent");
         let o = ec(&nosock, &["cache", verb, "k", target.to_str().unwrap()]);
         assert_eq!(o.status.code(), Some(2), "{verb}");
@@ -205,8 +235,8 @@ fn blobs() {
     std::fs::write(&src, &data).unwrap();
     let o = cache(rust(), &d.sock, "put", "user/key", &src, &[]);
     assert_eq!((o.status.code(), o.stderr.as_slice()), (Some(0), &b""[..]));
-    // any verb but put/put-dir/get-dir is get (Q-DIR-6 kept); `-` is a file name
-    for (verb, name) in [("get", "out"), ("fetch", "-")] {
+    // `-` is a file name
+    for (verb, name) in [("get", "out"), ("get", "-")] {
         let dst = dir.path().join(name);
         let o = Command::new(EC)
             .args(["cache", verb, "user/key", name])
