@@ -103,6 +103,12 @@ through the 64 KiB staging buffer (`client.rs`). `ec/client/get/64M` runs at 2.0
   the 64 KiB buffer, as `ec-cache-client.md` specifies for `Fill()`. A lying daemon can now make
   ec reserve up to 2 GiB of address space, which is not touched unless the bytes arrive.
   Reading straight into the `Vec` is still open.
+- **Done (2026-12-31):** once the staging buffer is drained and at least 64 KiB of the value
+  is still due, `recv_exactly` reads straight into the `Vec`'s spare capacity, never past the
+  value's end, so no byte of the next reply is read early. A shorter tail still goes through
+  `Fill`, so small pipelined replies still arrive in one `read`. The bytes, the short-read
+  failure and the connection handling are unchanged (`client::tests::large_values_read_directly`);
+  only the `read` sizes differ, which no caller or daemon can see.
 
 **B2. `unmask_out(…).into_owned()` copies the object, the depfile and stderr** even when the
 `Cow` is borrowed, which it always is in path mode (`cc/lookup.rs`). Take the `Vec` back when
