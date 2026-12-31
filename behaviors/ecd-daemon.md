@@ -202,7 +202,7 @@ accept iff any of:
 | Code | When |
 |---|---|
 | 0 | `--help` / `-h`, or a normal shutdown after the accept loop ends (signal or accept error) |
-| 1 | any `log.Fatal`: no home directory, `OpenStore` failure (including the `O_EXCL` collisions of Q-STORE-3 and Q-STORE-4), mkdir, listen or chmod of the socket, `store.Close` failure |
+| 1 | any `log.Fatal`: no home directory, `OpenStore` failure (the `O_EXCL` collisions of ecd-store.md Q-STORE-3 and Q-STORE-4 cannot happen since they were adopted), mkdir, listen or chmod of the socket, `store.Close` failure |
 | 2 | wrong argument count (usage on stderr). Rust port also: invalid `EKACACHED_SIZE`/`EKACACHED_COLD_SIZE` (adopted Q-DAEMON-1). Go's runtime also exits 2 on SIGQUIT and on an unrecovered panic |
 | signal | SIGHUP or SIGKILL terminate the process by signal |
 

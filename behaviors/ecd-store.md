@@ -656,12 +656,12 @@ for t in 0 .. len(tiers)-1:                         # fast tier first
     names = sort_bytewise(glob(tiers[t].Dir + "/*.pack"))
     for name in names:
         id = parsePackName(basename(name))         # not a pack name -> skip silently (no log)
+        last = max(last, id)                       # adopted Q-STORE-4: whether it loads or not
         if id in packs:                            # already known, from a faster tier
             remove(name); remove(tiers[t].Dir/%06d.hint(id))   # errors ignored
             continue
-        if load(t, id) fails with err:
-            log "pack %06d: <err> (skipped)"; continue        # `last` NOT updated
-        last = max(last, id)
+        if load(t, id) fails with err:             # adopted Q-STORE-4: nothing stays registered
+            log "pack %06d: <err> (skipped)"
 rotate(last + 1)                                    # error -> fatal (OpenStore returns it)
 start demoter goroutine                             # NOT kicked (Q-STORE-5)
 ```
@@ -691,7 +691,15 @@ Q-STORE-9.
 leftover of an interrupted demotion. The slower copy and the hint named after the id **in that
 slower tier** are deleted; the loaded pack's own hint is in a faster tier and is never touched.
 Because tiers are scanned fast first, the fast copy wins (`TestReopenNewestAcrossTiers`). The
-check is "id is in `packs`", and a pack that failed late in `load` is in `packs` (Q-STORE-4).
+check is "id is in `packs`". A pack whose load failed is not in `packs` (adopted Q-STORE-4), so
+a slower tier's copy of it is loaded instead, and the failed file is left where it is.
+
+**Load failures** (adopted Q-STORE-4, 2026-12-31). A pack whose `load` returns an error is
+logged and leaves nothing behind: it is not in `packs`, none of its records or blocks are in the
+index, the entries of other packs that its records had replaced are indexed again (with their
+`live`), and its bytes are not in its tier's total. Its file is not removed. Its id still counts
+in `last`, so `rotate(last + 1)` never names an existing pack file, and the next start tries the
+pack again.
 
 ### load(tier, id)
 
@@ -703,7 +711,7 @@ if size >= 4 and the first 4 bytes are EKR1 or EKRD:   # §Old packs (B2)
     remove Dir/%06d.pack(id) and Dir/%06d.hint(id)  # errors ignored
     return ok                                       # nothing registered; `last` is updated
 p = { id, tier, file, size, live 0, used = touched = mtime }
-packs[id] = p                                       # registered from here on
+packs[id] = p                                       # registered; a later error unregisters it (Q-STORE-4)
 add(key, l):                                        # the later record wins, whatever the load order
     if key in index and (index[key].pack, index[key].off) > (l.pack, l.off): return
     if key in index: packs[index[key].pack].live -= index[key].len
@@ -754,10 +762,10 @@ else:                     # unsealed: active, or its seal deferred, when the dae
     if skipped > 0: log "pack %06d: skipped %d torn records"
     if off != size:
         log "pack %06d: truncating torn tail at %d (was %d)"
-        ftruncate(file, off)                         # error -> return it (partial state stays)
+        ftruncate(file, off)                         # error -> return it (unregistered, Q-STORE-4)
         p.size = off
     tiers[tier].total += p.size
-    return seal(p)                                   # error -> return it (partial state stays)
+    return seal(p)                                   # error -> return it (unregistered, Q-STORE-4)
 
 scanSpan(o, end):                                    # the records one PUT wrote
     while o < end:
@@ -1019,8 +1027,12 @@ so tier 0 stays over budget.
 **Impact**: One unwritable or unreadable pack file can stop the daemon from starting or
 disable demotion.
 
-**Recommendation**: keep as-is for compatibility. A change (unregister on failure and update
-`last` from every parsed id) needs sign-off.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** Unregister on failure and update
+`last` from every parsed id (§OpenStore, Load failures): a pack whose load fails is not in
+`packs`, its records and blocks leave the index, the older entries they had replaced come back,
+and it is not counted in its tier's total. `last` counts every pack name, loaded or not, so
+`rotate(last + 1)` cannot collide with a failed pack, and no half-registered hintless pack is
+ever a victim. A slower tier's copy of a failed id is loaded instead of deleted.
 
 ### Q-STORE-5: The demoter is not kicked at startup and only Put kicks
 
@@ -1133,7 +1145,7 @@ that the existing file is the same pack. The daemon then opens the destination a
 pack at it.
 
 **Impact**: In normal operation the destination cannot exist, because ids are unique and
-leftovers are deleted at startup. With foreign files (Q-STORE-3, Q-STORE-4), the daemon could
+leftovers are deleted at startup. With a stale file that could not be loaded or deleted, the daemon could
 serve bytes from an unrelated file.
 
 **Recommendation**: keep as-is.
