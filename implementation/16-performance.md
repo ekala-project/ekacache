@@ -77,14 +77,10 @@ it cheaper, but it stays proportional to the block count. Benchmark: `store/cont
 a fresh buffer of up to 256 KiB on every GET, and `format!("OK {}\n")` allocates. Keep a chunk
 buffer on `Conn`, read into its spare capacity, and format the length into a stack buffer.
 Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones. **Done
-(2026-12-31), the server half:** each connection keeps its GET chunk buffer, zero-filled once
-as it grows, and `OK <n>\n` is formatted on the stack (`server::ok_len`), on the Unix socket
-and the network. `lookup` still copies the key, which the blocking call needs.
-Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones. **Store half done
-(2026-12-31):** `get` shares the index's `Arc<[u8]>` key with its reader instead of copying it.
-The chunk buffer, its zero-filling and the `OK` line are in the server (`server/mod.rs`
-`read_chunk`) and are left to that side; the store's own buffers are reused (`Recipe::run`,
-`cur`) or sized to one record.
+(2026-12-31).** Server half: each connection keeps its GET chunk buffer, zero-filled once as it
+grows, and `OK <n>\n` is formatted on the stack (`server::ok_len`), on the Unix socket and the
+network. Store half: `get` shares the index's `Arc<[u8]>` key with its reader instead of
+copying it; the store's own buffers are reused (`Recipe::run`, `cur`) or sized to one record.
 
 **A5. `block_in_place` for every GET, HAS and PUT** (`server::blocking`). It hands the worker
 core to another thread (a futex wake) even for a page-cache hit. A fast path could do the
@@ -325,9 +321,9 @@ reader reads into the spare capacity of its 64 KiB `Vec` and the reply buffer ap
 | Change | Saves | Spec it touches |
 |---|---|---|
 | Coalesce replies to pipelined requests | ~1 µs per reply | `ecd-protocol.md` §Replies and flushing; **done (2026-12-31)**: no flush while the next line is buffered, on both protocols |
-| A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |
-| Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies; **done (2026-12-31)**: network protocol version 2, negotiated by HELLO |
 | Hint write and pack unlink outside the store lock (adopted and done 2026-12-31, D1) | p99 GET during rotation/eviction | `ecd-store.md` §seal, §moveDown |
+| Raw bodies on the network protocol | the central's per-GET zstd | `ecd-remote.md` §Bodies; **done (2026-12-31)**: network protocol version 2, negotiated by HELLO |
+| A stat-keyed persistent id cache for rustc externs | re-hashing every extern on every invocation | new on-disk state. **Adopted and done (2026-12-31):** `rustc/id_cache.rs`, ec-rustc-mode.md §Extern id cache |
 
 Decided on 2026-12-08:
 
