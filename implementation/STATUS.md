@@ -36,6 +36,17 @@ header and first chunk in one write (A3); network protocol version 2 with raw bo
 server half, D5 and ecd's D7 items; A5 was not done ([16-performance.md](16-performance.md)
 §A5). The models needed no change (`ecd-protocol.md` §Limits and timeouts; `spec/remote.qnt`
 does not model bodies).
+The same day, the rest of that sign-off and the other open items:
+- store: strict pack names and ids above 999 999 (Q-STORE-3, -9), a failed load leaves nothing
+  registered (Q-STORE-4), rotation creates the new pack first (Q-STORE-11), and the seal, hint
+  write and unlinks run outside the store lock (D1, `spec/store.qnt` `sealing`/`doSeal`); D2's
+  batched pwrites, D3, D4, A6 and A4's store half;
+- ec: fork and exec diagnostics (Q-DISPATCH-3, -4, -5), `put-dir` errors and `get-dir` path
+  checks (Q-DIR-4, -5); B1–B3, B5, C1–C4 and ec's D7; the rustc extern id cache
+  (`ec-rustc-mode.md` §Extern id cache);
+- N3 of [18](18-local-namespaces.md): `ekacache_local_unread_hits_total`;
+- C23 `#embed` confirmed as a depfile input with GCC 15.3 and clang 20.1
+  (`cc_mode::embed_is_an_input`).
 
 Each phase lists its exit criterion from [README.md §Phases](README.md#phases), and what met it
 or what is still missing.
