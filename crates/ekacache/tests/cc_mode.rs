@@ -421,6 +421,57 @@ fn time_saved_end_to_end() {
     assert_eq!(stats_field(&d, "cc_saved_cpu_us"), 2 * cpu);
 }
 
+/// C23 `#embed` (ec-cc-mode.md open question 5): GCC 15 and clang 19+ list the embedded file
+/// in the depfile, so it is an input like a header and needs no rule like Q-CC-12. Compilers
+/// without `#embed` skip.
+#[test]
+fn embed_is_an_input() {
+    let Some(d) = daemon("EC_RUST_ECD") else {
+        eprintln!("skipped: EC_RUST_ECD not set");
+        return;
+    };
+    for compiler in [gcc(), clang()].into_iter().flatten() {
+        let w = Work::new(&d);
+        w.write("data.bin", "hello");
+        w.write(
+            "e.c",
+            "static const char d[] = {\n#embed \"data.bin\"\n};\nint f(void) { return sizeof d; }\n",
+        );
+        let probe = Command::new(&compiler)
+            .args(["-std=c23", "-fsyntax-only", "e.c"])
+            .current_dir(w.path())
+            .stderr(Stdio::null())
+            .status_busy()
+            .unwrap();
+        if !probe.success() {
+            eprintln!("skipped: {} has no #embed", compiler.display());
+            continue;
+        }
+        let args = ["-std=c23", "-c", "e.c", "-o", "e.o"];
+        let (out, log) = w.ec(rust(), &compiler, &args);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            log,
+            row("compiled", "e.c new-key"),
+            "{}",
+            compiler.display()
+        );
+        let (_, log) = w.ec(rust(), &compiler, &args);
+        assert_eq!(log, row("cached", "e.c"));
+        let object = w.read("e.o");
+        w.write("data.bin", "hello, world");
+        let (out, log) = w.ec(rust(), &compiler, &args);
+        assert!(out.status.success(), "{out:?}");
+        // GCC names the file as written, clang by its absolute path
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(
+            log[0].starts_with("cc\tcompiled\te.c inputs-changed:") && log[0].ends_with("data.bin"),
+            "{log:?}"
+        );
+        assert_ne!(w.read("e.o"), object);
+    }
+}
+
 /// The adopted rules A–D and Q-CC-5.
 #[test]
 fn adopted_rules() {
