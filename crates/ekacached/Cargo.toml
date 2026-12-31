@@ -18,6 +18,7 @@ path = "src/main.rs"
 ekacache-core = { workspace = true, features = ["frame"] }
 zstd.workspace = true
 tokio.workspace = true
+memchr.workspace = true
 rustix.workspace = true
 libc.workspace = true
 serde.workspace = true
