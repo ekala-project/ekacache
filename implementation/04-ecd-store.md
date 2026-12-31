@@ -99,7 +99,9 @@ Follows `ecd-store.md §OpenStore` and `§load` line by line, including:
 
 - the bytewise-sorted glob of `*.pack`, and the **exact** `Sscanf("%06d.pack")` table
   (`42.pack` → 42 then open `000042.pack`; ` 00042.pack` → 42; `0000042.pack` → skip; …).
-  `naming::scanf_pack_id` gets one unit test per table row (Q-STORE-9 reproduced);
+  `naming::scanf_pack_id` gets one unit test per table row (Q-STORE-9 reproduced). Since
+  2026-12-31 (adopted Q-STORE-3, Q-STORE-9) only the id's own `%06d.pack` name is a pack:
+  `naming::parse_pack_name`;
 - duplicate ids across tiers: delete the slower copy and the hint named after the id;
 - hint loading: stop silently on a short read; skip entries past EOF; newest pack id wins;
 - unsealed packs: scan, truncate the torn tail with the exact log line, then seal;

@@ -1,6 +1,6 @@
 //! Startup: `OpenStore` and `load` (`ecd-store.md` §Startup: OpenStore and load, §Old packs,
-//! §Each start makes a new pack, §Hint file format; B2; quirks Q-STORE-2 (adopted), Q-STORE-4, Q-STORE-6 (adopted), Q-STORE-9,
-//! Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
+//! §Each start makes a new pack, §Hint file format; B2; quirks Q-STORE-2, Q-STORE-3, Q-STORE-6,
+//! Q-STORE-9 (adopted), Q-STORE-4, Q-STORE-14, Q-STORE-15; purge rules: `ecd-remote.md` §Purges).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -27,14 +27,14 @@ pub(crate) fn open_store(s: &Shared) -> Result<(), GoErr> {
     for t in 0..s.tiers.len() {
         gofs::mkdir_all(&s.tiers[t].dir, 0o755)?;
         for (path, name) in naming::glob_packs(&s.tiers[t].dir) {
-            // Q-STORE-9: Sscanf is loose (`42.pack`, ` 00042.pack`, `000042.pack.pack`), and
-            // Q-STORE-3: 7-digit ids do not parse and are skipped silently
-            let Some(id) = naming::scanf_pack_id(&name) else {
+            // ADOPTED Q-STORE-3, Q-STORE-9: exactly `%06d.pack` of an id, any number of digits;
+            // any other name is a foreign file, ignored silently
+            let Some(id) = naming::parse_pack_name(&name) else {
                 continue;
             };
             if inner.packs.contains_key(&id) {
-                // a leftover of an interrupted demotion (or a stray name, Q-STORE-9): delete
-                // this copy and the hint named after the id; errors ignored
+                // a leftover of an interrupted demotion (an id has one name, so this is a
+                // slower tier's copy): delete this copy and its hint; errors ignored
                 let _ = gofs::remove(&path);
                 let _ = gofs::remove(&s.name(t, id, "hint"));
                 continue;

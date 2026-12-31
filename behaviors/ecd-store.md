@@ -66,7 +66,7 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 
 | File | Name | Mode at creation | Notes |
 |---|---|---|---|
-| pack | `%06d.pack`: decimal id, zero-padded to at least 6 digits | `0644` &~umask, `O_RDWR\|O_CREAT\|O_EXCL` | ids above 999 999 get 7 or more digits (Q-STORE-3) |
+| pack | `%06d.pack`: decimal id, zero-padded to at least 6 digits | `0644` &~umask, `O_RDWR\|O_CREAT\|O_EXCL` | ids above 999 999 get 7 or more digits, and are read back (adopted Q-STORE-3) |
 | hint | `%06d.hint` | `0666` &~umask (`os.Create`) | written as `%06d.hint.tmp`, then renamed |
 | hint temp | `%06d.hint.tmp` | `0666` &~umask, truncating | a leftover is never cleaned up, and the next seal overwrites it |
 | put spool | `put-<random>.tmp` in tier 0 | `0600` (`os.CreateTemp`) | unlinked straight after creation |
@@ -655,8 +655,8 @@ for t in 0 .. len(tiers)-1:                         # fast tier first
     MkdirAll(tiers[t].Dir, 0755)                    # error -> fatal
     names = sort_bytewise(glob(tiers[t].Dir + "/*.pack"))
     for name in names:
-        id = sscanf(basename(name), "%06d.pack")   # failure -> skip silently (no log)
-        if id in packs:                            # already known (normally from a faster tier)
+        id = parsePackName(basename(name))         # not a pack name -> skip silently (no log)
+        if id in packs:                            # already known, from a faster tier
             remove(name); remove(tiers[t].Dir/%06d.hint(id))   # errors ignored
             continue
         if load(t, id) fails with err:
@@ -666,25 +666,32 @@ rotate(last + 1)                                    # error -> fatal (OpenStore 
 start demoter goroutine                             # NOT kicked (Q-STORE-5)
 ```
 
-**Parsing names with `Sscanf("%06d.pack")`** is looser than the name format (checked with Go
-1.25). Matching is on `basename`, and the glob also matches names that merely end in `.pack`:
+**Pack names** (adopted Q-STORE-3 and Q-STORE-9, 2026-12-31). `parsePackName` accepts exactly
+the names ecd writes: the basename is `%06d.pack` of a `uint32` id, that is 6 to 10 ASCII
+digits with no leading zero beyond the padding to 6, then `.pack`, and nothing else. Every id
+has exactly one such name, so two files in one directory never name the same id. Any other
+name that the glob matches is a **foreign file**: it is skipped silently, never opened, never
+deleted, and its digits do not count towards `last`.
 
 | Basename | Parsed id |
 |---|---|
 | `000042.pack` | 42 |
-| `42.pack` | 42 (then `load` opens `000042.pack`) |
-| ` 00042.pack` (leading space) | 42 |
-| `000042.pack.pack` | 42 (trailing text ignored) |
 | `999999.pack` | 999 999 |
-| `1000000.pack`, `0000042.pack` | skip (at most 6 digits are read, then `.pack` must follow) |
-| `+00042.pack`, `-00001.pack`, `abc.pack` | skip |
+| `1000000.pack` | 1 000 000 |
+| `4294967295.pack` | 4 294 967 295 |
+| `42.pack`, `0000042.pack` (not the id's own name) | foreign |
+| ` 00042.pack` (leading space), `000042.pack.pack`, `000042.packed` | foreign |
+| `4294967296.pack` (above `uint32`), `+00042.pack`, `-00001.pack`, `abc.pack` | foreign |
 
-The Rust implementation MUST reproduce this table (Q-STORE-9 describes the consequences).
+The Go daemon parsed names with `Sscanf("%06d.pack")`, which reads at most 6 digits after
+optional white space and ignores what follows `.pack`; the table it gave is in Q-STORE-3 and
+Q-STORE-9.
 
-**Duplicates.** If an id has already been loaded, the file is a leftover of an interrupted
-demotion. The slower copy and the hint **named after the id** are deleted. Because tiers are
-scanned fast first, the fast copy wins (`TestReopenNewestAcrossTiers`). The check is "id is in
-`packs`", and a pack that failed late in `load` is in `packs` (Q-STORE-4).
+**Duplicates.** If an id has already been loaded, the file is in a slower tier and is a
+leftover of an interrupted demotion. The slower copy and the hint named after the id **in that
+slower tier** are deleted; the loaded pack's own hint is in a faster tier and is never touched.
+Because tiers are scanned fast first, the fast copy wins (`TestReopenNewestAcrossTiers`). The
+check is "id is in `packs`", and a pack that failed late in `load` is in `packs` (Q-STORE-4).
 
 ### load(tier, id)
 
@@ -986,8 +993,10 @@ file through `O_EXCL`, and `OpenStore` fails. The daemon exits 1 with
 **Impact**: Reaching this takes about a million packs or restarts (256 TB written, or a
 million restarts), so it is unlikely but permanent once it happens.
 
-**Recommendation**: change, needs sign-off: parse any run of decimal digits followed by
-`.pack`. Until then, the Rust daemon MUST behave the same way.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** A pack name is any run of decimal
+digits followed by `.pack` that is the id's own `%06d.pack` name (§OpenStore, Pack names), so
+`1000000.pack` and every longer id up to 4 294 967 295 are loaded, counted, demoted and
+evicted like any other pack, and `last` passes 999 999. Writing still uses `%06d`.
 
 ### Q-STORE-4: A load failure leaves partial state and does not update `last`
 
@@ -1090,15 +1099,32 @@ No power loss is needed for this.
 
 ### Q-STORE-9: Pack name parsing is loose and can delete a live hint
 
-**Current behavior**: `42.pack`, ` 00042.pack` and `000042.pack.pack` all parse as id 42
-(§OpenStore). If `000042.pack` also exists, it sorts first and loads. The stray file is then
+**Current behavior** (the Go daemon; checked with Go 1.25): `Sscanf("%06d.pack")` skips
+leading white space, reads 1 to 6 digits, needs `.pack` next and ignores anything after it:
+
+| Basename | Parsed id |
+|---|---|
+| `000042.pack` | 42 |
+| `42.pack` | 42 (then `load` opens `000042.pack`) |
+| ` 00042.pack` (leading space) | 42 |
+| `000042.pack.pack` | 42 (trailing text ignored) |
+| `999999.pack` | 999 999 |
+| `1000000.pack`, `0000042.pack` | skip (at most 6 digits are read, then `.pack` must follow) |
+| `+00042.pack`, `-00001.pack`, `abc.pack` | skip |
+
+So `42.pack`, ` 00042.pack` and `000042.pack.pack` all parse as id 42. If `000042.pack` also exists, it sorts first and loads. The stray file is then
 treated as a duplicate, and the daemon removes the stray file **and `000042.hint`**, the hint
 of the live pack. The next start scans pack 42 instead (data is kept). If no `000042.pack`
 exists, `load` fails to open it and logs `(skipped)`.
 
 **Impact**: Foreign files in the pack directory have surprising effects.
 
-**Recommendation**: keep as-is. A change to strict parsing needs sign-off.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** Strict parsing (§OpenStore, Pack
+names): only the id's own name `%06d.pack` is a pack, with `%06d.hint` as its hint. `42.pack`,
+`0000042.pack`, ` 00042.pack` and `000042.pack.pack` are foreign files: skipped silently,
+never opened or deleted, and not counted in `last`. As an id has one name per directory, two
+names never map to one id in a tier, and the only duplicate left is a slower tier's copy, whose
+deletion removes the hint in that slower tier, never the live pack's.
 
 ### Q-STORE-10: Demotion accepts an existing destination file
 
@@ -1193,7 +1219,7 @@ is marked dead (`EKRD`) otherwise. Model: `spec/store.qnt` `doReserve`, `doWrite
   so for those keys the first stored value stays where the model would keep the last. The
   replay in `tests/store_itf.rs` opens its store without write-once, as the central store does.
 - **Not modeled.** The model has no I/O failures (Q-STORE-4, Q-STORE-11) other than a PUT
-  body that ends early with nothing written, no name parsing (Q-STORE-3, Q-STORE-9), no hint
+  body that ends early with nothing written, no file names (Q-STORE-3, Q-STORE-9), no hint
   read errors (Q-STORE-15), no writers (every record has the local, empty writer), no purges,
   and no GET-time CRC failures (the bytes on disk are the bytes written). Its `openStore`
   iterates ids `1..maxId` numerically, which matches the code's lexical order only while every
