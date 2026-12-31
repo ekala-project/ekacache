@@ -72,9 +72,9 @@ impl Hasher {
 
     /// `itoa(len) ":" d` (`Field`): no byte sequence inside a field can fake a boundary.
     pub fn field(&mut self, d: &[u8]) -> &mut Self {
-        let mut buf = itoa_buf(d.len());
-        buf.push(b':');
-        self.0.update(&buf);
+        // the length and `:` formatted on the stack (C2)
+        let mut buf = [0u8; 21];
+        self.0.update(len_prefix(d.len(), &mut buf));
         self.0.update(d);
         self
     }
@@ -89,8 +89,20 @@ impl Hasher {
     }
 }
 
-fn itoa_buf(n: usize) -> Vec<u8> {
-    n.to_string().into_bytes()
+/// `itoa(n) ":"`, written at the end of `buf` (`usize::MAX` has 20 digits).
+fn len_prefix(mut n: usize, buf: &mut [u8; 21]) -> &[u8] {
+    let mut i = buf.len() - 1;
+    buf[i] = b':';
+    loop {
+        i -= 1;
+        // `n % 10` is a digit
+        buf[i] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
 }
 
 /// `HashOf(d)`: plain BLAKE3-128 with no framing.
@@ -124,6 +136,27 @@ pub fn hash_reader(r: &mut impl Read) -> std::io::Result<(Digest, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C2: the stack-formatted length prefix is `itoa(n) ":"`.
+    #[test]
+    fn len_prefix_is_itoa() {
+        for n in [
+            0,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            12345,
+            1 << 20,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            let mut buf = [0u8; 21];
+            assert_eq!(len_prefix(n, &mut buf), format!("{n}:").as_bytes());
+        }
+    }
 
     #[test]
     fn finish_is_not_consuming() {

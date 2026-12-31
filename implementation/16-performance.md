@@ -162,6 +162,10 @@ versions, kept in the tests (`store_path::tests::*_matches_splicing`).
 `Hasher::field` makes a `to_string` for the length prefix. Format lengths into a stack buffer,
 borrow the path when `resolve` returns it unchanged, and compare the `S:` id without building
 it. Expected about 2× on validation, which is 10% of a hit with 300 store headers.
+**Done (2026-12-31):** `Hasher::field` formats the length into a stack buffer
+(`len_prefix`, tested against `format!`); `manifest::Entry::path` is a `Cow` that borrows the
+line when `resolve` returns it unchanged; validation compares with `Store::input_id_is`, which
+checks an `S:` id (and a remembered id) in place (`input_id_is_agrees_with_input_id`).
 
 **C3. rustc `--extern` files are read whole and, in content mode, copied again by `mask_out`
 before hashing** (`rustc/key.rs` → `Store::input_id_with` → `content_id`).

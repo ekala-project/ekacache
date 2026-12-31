@@ -13,6 +13,7 @@
 //! it returns one answer per path (`""` = no answer), or an empty vector when the request
 //! failed. `ask` is never called with an empty list.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::bytes::{find_byte_from, os_path, split};
@@ -164,8 +165,9 @@ pub fn build_with_env<I: AsRef<[u8]>, A: AsRef<[u8]>, L: AsRef<[u8]>>(
 /// One parsed manifest line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry<'a> {
-    /// The path in this build's store roots; `""` when the build lacks the root.
-    pub path: Vec<u8>,
+    /// The path in this build's store roots; `""` when the build lacks the root. Borrowed from
+    /// the line when `resolve` leaves it as it is (C2).
+    pub path: Cow<'a, [u8]>,
     /// The line as stored.
     pub line: &'a [u8],
     /// Index of the first `\t`; `None` for a `!` line.
@@ -196,20 +198,14 @@ pub fn parse<'a>(store: &Store, text: &'a [u8]) -> Vec<Entry<'a>> {
     let mut entries = Vec::new();
     for line in split(text, b'\n', false) {
         if line.first() == Some(&b'!') {
-            let path = store
-                .resolve(&line[1..])
-                .map(std::borrow::Cow::into_owned)
-                .unwrap_or_default();
+            let path = store.resolve(&line[1..]).unwrap_or_default();
             entries.push(Entry {
                 path,
                 line,
                 tab: None,
             });
         } else if let Some(tab) = find_byte_from(line, b'\t', 0) {
-            let path = store
-                .resolve(&line[..tab])
-                .map(std::borrow::Cow::into_owned)
-                .unwrap_or_default();
+            let path = store.resolve(&line[..tab]).unwrap_or_default();
             entries.push(Entry {
                 path,
                 line,
@@ -300,8 +296,8 @@ fn validate_impl(
                 }
             }
             (Some(_), _) => {
-                let id = store.input_id_with(&e.path, &mut |bytes| seen(&e.path, bytes));
-                if id.as_deref() != e.stored_id() {
+                let stored = e.stored_id().unwrap_or_default();
+                if !store.input_id_is(&e.path, stored, &mut |bytes| seen(&e.path, bytes)) {
                     let mut why = b"inputs-changed:".to_vec();
                     why.extend_from_slice(e.stored_path());
                     return Err(why);
