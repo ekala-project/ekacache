@@ -243,8 +243,10 @@ These quirks are kept, though they look unreasonable:
   - The process does not remember a version-0 HELLO result across connections. That is
     allowed, and every mode connects at most once.
   - Children are started with `fork` and `execvp`, not `std::process::Command`. Command
-    folds a failed fork and a failed exec into one error, and legacy reports the two
-    differently (Q-DISPATCH-4).
+    folds a failed fork and a failed exec into one error, and ec reports the two
+    differently (`ec: fork failed` and `ec: cannot execute …`, adopted Q-DISPATCH-4 and
+    Q-DISPATCH-5). A failed exec's `errno` comes back to the parent through a close-on-exec
+    pipe, so the child never formats text after `fork`.
   - A refused PUT logs `log::put_failed` with the mode's usual subject, in every mode.
 - **Driver:** `ekacache.json` and `$PKGS_CC` are read by a hand-written parser. The plan proposed
   `serde_json`, but probing legacy found nlohmann behaviour that `serde_json` cannot match: a

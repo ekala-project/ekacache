@@ -8,9 +8,10 @@
 //!
 //! Adopted here: Q-CLIENT-2 (`ec cache put` exits 1 when the PUT is not acknowledged, and every
 //! failed PUT is reported as `ec: cache put <key> failed`), Q-DIR-1 / Q-KEY-1 (path mode stores
-//! and restores text unchanged: `Store::stored` / `Store::restored`). Everything else is
-//! reproduced, including Q-DIR-2 (readdir order), Q-DIR-3 (double read), Q-DIR-4 (aborts),
-//! Q-DIR-5 (no path sanitising), Q-DIR-6 and Q-DIR-7.
+//! and restores text unchanged: `Store::stored` / `Store::restored`), Q-DISPATCH-4 /
+//! Q-DISPATCH-5 (`ec slot` reports a failed fork or exec, superseding Q-DIR-7; done in
+//! `process::run`). Everything else is reproduced, including Q-DIR-2 (readdir order), Q-DIR-3
+//! (double read), Q-DIR-4 (aborts), Q-DIR-5 (no path sanitising) and Q-DIR-6.
 
 use std::fs::{FileType, ReadDir};
 use std::io::Write;
@@ -74,7 +75,7 @@ pub fn slot(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
     };
     let mut client = Client::new();
     slot_guard::hold(&mut client, &ctx.socket, &mut ctx.env, |_, env| {
-        // Q-DIR-7 kept: a failed exec is the child's silent `_exit(127)`
+        // ADOPTED Q-DISPATCH-4, Q-DISPATCH-5: `run` reports a failed fork or exec on stderr
         process::run(program, rest, Capture::Inherit, env).status
     })
 }

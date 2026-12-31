@@ -83,6 +83,24 @@ fn launcher_exec() {
     );
 }
 
+/// ADOPTED Q-DISPATCH-5: cc mode that cannot run its compiler (a wrong `EKACACHE_CC`) says so
+/// as launcher `Exec` does, and exits 127.
+#[test]
+fn cc_mode_reports_exec_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = Command::new(EC)
+        .args(["cc", "--version"])
+        .env("EKACACHE_CC", "/nonexistent/cc")
+        .env("EKACACHE_SOCK", dir.path().join("nosock"))
+        .output_busy()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127), "{o:?}");
+    assert_eq!(
+        o.stderr,
+        b"ec: cannot execute /nonexistent/cc: No such file or directory\n"
+    );
+}
+
 #[test]
 fn launcher_go_sets_gocacheprog() {
     let dir = tempfile::tempdir().unwrap();

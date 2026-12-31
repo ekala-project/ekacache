@@ -203,6 +203,8 @@ An empty listing creates nothing (not even `dir`), prints `… 0 files, 0 missin
 | Condition | stderr | Exit |
 |---|---|---|
 | no program | `usage: ec slot <program> [args...]\n` | **2** |
+| the program cannot be executed (adopted 2026-12-31, Q-DISPATCH-5) | `ec: cannot execute <program>: <strerror(errno)>\n` | **127** |
+| `fork` fails (adopted 2026-12-31, Q-DISPATCH-4) | `ec: fork failed\n` | **127** |
 | otherwise | the program's own | the program's status |
 
 1. `Slot(cache, socket_path)`: no-op if `$EKACACHE_SLOT` is non-empty. Otherwise connect (no daemon
@@ -210,7 +212,10 @@ An empty listing creates nothing (not even `dir`), prints `… 0 files, 0 missin
    `EKACACHE_SLOT=1` for the child.
 2. `Run(program, args, kInherit)`: `fork` + `execvp` (PATH search), with stdin, stdout and
    stderr inherited. If exec fails the child exits **127 with no message**. Death by signal N
-   gives `128+N`.
+   gives `128+N`. **Adopted (2026-12-31):** a failed exec prints
+   `ec: cannot execute <program>: <strerror(errno)>\n` on stderr, with `<program>` as given,
+   and a failed `fork` prints `ec: fork failed\n`; both still exit 127 (`ec-dispatch.md` §Run,
+   Q-DISPATCH-4, Q-DISPATCH-5).
 3. The Slot destructor sends `DONE <build>`, waits for the reply, and unsets `EKACACHE_SLOT`.
 
 ---
@@ -488,7 +493,9 @@ through symlinks created by the same listing.
 
 **Impact**: confusing diagnostics.
 
-**Recommendation**: keep as-is.
+**Recommendation**: superseded by `ec-dispatch.md` Q-DISPATCH-5, **ADOPTED (signed off
+2026-12-31)**: the exit status stays 127, and `ec: cannot execute <program>: <strerror>\n` is
+printed on stderr (§ec slot).
 
 ---
 

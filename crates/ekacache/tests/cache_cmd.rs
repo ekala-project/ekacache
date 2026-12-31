@@ -108,12 +108,68 @@ fn slot_without_daemon() {
     );
     assert_eq!(o.status.code(), Some(3));
     assert_eq!(o.stdout, b"[]\n");
-    // Q-DIR-7 kept: exec failure is a silent 127
-    let o = ec(&nosock, &["slot", "/nonexistent/prog"]);
-    assert_eq!(o.status.code(), Some(127));
-    assert!(o.stderr.is_empty());
     let o = ec(&nosock, &["slot", "sh", "-c", "kill -TERM $$"]);
     assert_eq!(o.status.code(), Some(128 + 15));
+}
+
+/// ADOPTED Q-DISPATCH-5: a program `ec slot` cannot run is 127 with `ec: cannot execute …`.
+#[test]
+fn slot_reports_exec_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let nosock = dir.path().join("nosock");
+    let o = ec(&nosock, &["slot", "/nonexistent/prog", "x"]);
+    assert_eq!(o.status.code(), Some(127));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        o.stderr,
+        b"ec: cannot execute /nonexistent/prog: No such file or directory\n"
+    );
+    let o = ec(&nosock, &["slot", "ec-no-such-program-on-path"]);
+    assert_eq!(o.status.code(), Some(127));
+    assert_eq!(
+        o.stderr,
+        b"ec: cannot execute ec-no-such-program-on-path: No such file or directory\n"
+    );
+    // a program that exits 127 itself is not reported
+    let o = ec(&nosock, &["slot", "sh", "-c", "exit 127"]);
+    assert_eq!(
+        (o.status.code(), o.stderr.as_slice()),
+        (Some(127), &b""[..])
+    );
+}
+
+/// ADOPTED Q-DISPATCH-4: a failed `fork` with inherited stderr prints `ec: fork failed`.
+#[test]
+fn slot_reports_fork_failure() {
+    use std::os::unix::process::CommandExt as _;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("root ignores RLIMIT_NPROC: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(EC);
+    cmd.args(["slot", "true"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("EKACACHE_SOCK", dir.path().join("nosock"));
+    // SAFETY: setrlimit is async-signal-safe; no allocation between fork and exec.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &raw const none) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let o = cmd.output_busy().unwrap();
+    assert_eq!(o.status.code(), Some(127), "{o:?}");
+    assert!(o.stdout.is_empty());
+    assert_eq!(o.stderr, b"ec: fork failed\n");
 }
 
 #[test]
