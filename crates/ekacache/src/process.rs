@@ -11,18 +11,25 @@
 //! - when any variable changes it rebuilds the child's environment sorted and de-duplicated
 //!   (last duplicate wins); legacy `setenv`s its own environment, which keeps the order and lets
 //!   the first duplicate win;
-//! - it folds a failed `fork` and a failed `exec` into one `io::Error`; legacy reports
-//!   `127` + `ec: fork failed\n` for the first and a silent `127` for the second (Q-DISPATCH-4,
-//!   Q-DISPATCH-5).
+//! - it folds a failed `fork` and a failed `exec` into one `io::Error`; `run` keeps the two
+//!   apart: `127` + `ec: fork failed\n` for the first, `127` +
+//!   `ec: cannot execute <program>: <strerror>\n` for the second.
+//!
+//! Adopted 2026-12-31 (`behaviors/ec-dispatch.md` §Run, Q-DISPATCH-4, Q-DISPATCH-5): the
+//! `fork failed` text is written to ec's stderr whenever the child's stderr is inherited, and a
+//! failed `execvp` is reported where the child's stderr goes. The child does not format the
+//! message itself: it writes `errno` (four bytes) into a close-on-exec pipe and `_exit`s, and the
+//! parent, which reads that pipe to EOF before anything else, formats it with `strerror` as
+//! launcher `Exec` does. A successful `exec` closes the pipe with nothing written.
 //!
 //! Adopted 2026-12-28 (`behaviors/ec-dispatch.md` §Process execution, `ec-keys.md` §Compile
 //! cost): the wait is `wait4`, which also returns the child's resource use, and `run` reports
 //! the child's CPU time (its waited-for descendants included) and its wall-clock time from
 //! before `fork` to after the wait. Nothing observable changes.
 //!
-//! Between `fork` and `exec` the child calls only `dup2`, `execvp` and `_exit`, and stores the
-//! prepared environment pointer: everything it needs is allocated before `fork`, so this is
-//! sound in a multi-threaded test process as well.
+//! Between `fork` and `exec` the child calls only `dup2`, `execvp`, `write` and `_exit`, and
+//! stores the prepared environment pointer: everything it needs is allocated before `fork`, so
+//! this is sound in a multi-threaded test process as well.
 
 use std::ffi::{CString, c_char};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -125,7 +132,10 @@ pub struct RunResult {
     /// `WEXITSTATUS`, `128 + signal`, `127` when `fork` or `exec` failed, `1` when `waitpid`
     /// failed (Q-DISPATCH-6).
     pub status: i32,
-    /// The captured stream; `ec: fork failed\n` after a failed `fork` (Q-DISPATCH-4).
+    /// The captured stream. After a failed `fork` it is `ec: fork failed\n` when stderr is
+    /// captured, and empty otherwise (ADOPTED Q-DISPATCH-4: the text went to ec's stderr).
+    /// After a failed `exec` with stderr captured it is `ec: cannot execute …` (ADOPTED
+    /// Q-DISPATCH-5).
     pub captured: Vec<u8>,
     /// Adopted 2026-12-28: what the child cost. Zero CPU time when `fork` or `waitpid` failed.
     pub cost: Cost,
@@ -171,16 +181,27 @@ pub fn run<A: AsRef<[u8]>>(
         Capture::Stderr | Capture::Stdout | Capture::TeeStderr => cloexec_pipe(),
     };
 
+    // ADOPTED Q-DISPATCH-5: the child reports a failed exec's errno here; exec closes it. If it
+    // cannot be made (out of descriptors), a failed exec stays silent.
+    let errno_pipe = cloexec_pipe();
+    // where the child's stderr goes: the capture pipe, or ec's own stderr
+    let stderr_captured = pipe.is_some() && matches!(capture, Capture::Stderr | Capture::TeeStderr);
+
     let started = Instant::now();
     // SAFETY: fork has no preconditions; the child below only calls async-signal-safe
     // functions on memory prepared above.
     #[allow(unsafe_code)]
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        let captured = b"ec: fork failed\n".to_vec();
-        if tee {
-            forward(&captured);
-        }
+        let text: &[u8] = b"ec: fork failed\n";
+        let captured = if capture == Capture::Stderr {
+            // the caller writes the captured text to stderr (cc mode's store)
+            text.to_vec()
+        } else {
+            // ADOPTED Q-DISPATCH-4: inherited stderr (and `TeeStderr`) gets the text now
+            forward(text);
+            if tee { text.to_vec() } else { Vec::new() }
+        };
         return RunResult {
             status: EXEC_FAILED,
             captured,
@@ -188,8 +209,8 @@ pub fn run<A: AsRef<[u8]>>(
         };
     }
     if pid == 0 {
-        // SAFETY: the child of fork: dup2, the environ store, execvp and _exit only. The argv
-        // and envp arrays point into CStrings that live until exec replaces the image.
+        // SAFETY: the child of fork: dup2, the environ store, execvp, write and _exit only. The
+        // argv and envp arrays point into CStrings that live until exec replaces the image.
         #[allow(unsafe_code)]
         unsafe {
             if let Some((_, write_end)) = &pipe {
@@ -199,10 +220,20 @@ pub fn run<A: AsRef<[u8]>>(
                 sys::set_environ(envp.as_ptr());
             }
             libc::execvp(argv_ptrs[0], argv_ptrs.as_ptr());
+            if let Some((_, report)) = &errno_pipe {
+                // ADOPTED Q-DISPATCH-5: four bytes into a pipe, no allocation; the parent
+                // formats the message
+                let errno = sys::errno().to_ne_bytes();
+                libc::write(report.as_raw_fd(), errno.as_ptr().cast(), errno.len());
+            }
             libc::_exit(EXEC_FAILED);
         }
     }
 
+    let exec_errno = errno_pipe.and_then(|(read_end, write_end)| {
+        drop(write_end);
+        read_exec_errno(&read_end)
+    });
     let mut captured = Vec::new();
     if let Some((read_end, write_end)) = pipe {
         drop(write_end);
@@ -213,6 +244,18 @@ pub fn run<A: AsRef<[u8]>>(
                 forward(&buf[..n]);
             }
             captured.extend_from_slice(&buf[..n]);
+        }
+    }
+    if let Some(errno) = exec_errno {
+        // ADOPTED Q-DISPATCH-5: where the child's stderr went
+        let text = cannot_execute(program, errno);
+        if stderr_captured {
+            if tee {
+                forward(&text);
+            }
+            captured.extend_from_slice(&text);
+        } else {
+            forward(&text);
         }
     }
     let mut wstatus: libc::c_int = 0;
@@ -250,6 +293,32 @@ pub fn run<A: AsRef<[u8]>>(
         captured,
         cost,
     }
+}
+
+/// The child's report from the errno pipe: four bytes after a failed exec, EOF after a
+/// successful one.
+fn read_exec_errno(read_end: &OwnedFd) -> Option<i32> {
+    let mut buf = [0u8; 4];
+    let mut got = 0;
+    while got < buf.len() {
+        match rustix::io::read(read_end, &mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+    (got == buf.len()).then(|| i32::from_ne_bytes(buf))
+}
+
+/// `ec: cannot execute <program>: <strerror(errno)>\n`, as launcher `Exec` prints it.
+fn cannot_execute(program: &[u8], errno: i32) -> Vec<u8> {
+    let mut msg = b"ec: cannot execute ".to_vec();
+    msg.extend_from_slice(program);
+    msg.extend_from_slice(b": ");
+    msg.extend_from_slice(&sys::strerror(errno));
+    msg.push(b'\n');
+    msg
 }
 
 /// A `timeval` of resource use as a duration; a negative field counts as zero.
@@ -314,13 +383,7 @@ pub fn exec<A: AsRef<[u8]>>(program: &[u8], args: &[A], env: &ProcEnv) -> i32 {
             }
         }
     }
-    let err = sys::errno();
-    let mut msg = b"ec: cannot execute ".to_vec();
-    msg.extend_from_slice(program);
-    msg.extend_from_slice(b": ");
-    msg.extend_from_slice(&sys::strerror(err));
-    msg.push(b'\n');
-    let _ = std::io::stderr().write_all(&msg);
+    let _ = std::io::stderr().write_all(&cannot_execute(program, sys::errno()));
     EXEC_FAILED
 }
 
@@ -402,18 +465,52 @@ mod tests {
         }
     }
 
+    /// ADOPTED Q-DISPATCH-5: a failed `execvp` is 127 with `ec: cannot execute …` where the
+    /// child's stderr goes: the captured text when stderr is captured, ec's stderr otherwise.
     #[test]
-    fn exec_failure_is_a_silent_127() {
+    fn exec_failure_is_reported() {
         let e = env();
-        let r = run(b"/nonexistent/prog", &[b"x"], Capture::Stderr, &e);
-        assert_eq!((r.status, r.captured), (127, Vec::new()));
+        for capture in [Capture::Stderr, Capture::TeeStderr] {
+            let r = run(b"/nonexistent/prog", &[b"x"], capture, &e);
+            assert_eq!(
+                (r.status, r.captured),
+                (
+                    127,
+                    b"ec: cannot execute /nonexistent/prog: No such file or directory\n".to_vec()
+                ),
+                "{capture:?}"
+            );
+        }
+        // the PATH search reports the name as given
         let r = run(
             b"ec-no-such-program-on-path",
             &[] as &[&[u8]],
             Capture::Stderr,
             &e,
         );
-        assert_eq!(r.status, 127);
+        assert_eq!(
+            (r.status, r.captured),
+            (
+                127,
+                b"ec: cannot execute ec-no-such-program-on-path: No such file or directory\n"
+                    .to_vec()
+            )
+        );
+        // stderr inherited: nothing is captured (the message is on ec's stderr, checked end to
+        // end in `tests/cache_cmd.rs` and `tests/binary.rs`)
+        for capture in [Capture::Stdout, Capture::Inherit] {
+            let r = run(b"/nonexistent/prog", &[b"x"], capture, &e);
+            assert_eq!((r.status, r.captured), (127, Vec::new()), "{capture:?}");
+        }
+        // a program that runs and exits 127 itself is not reported
+        let r = sh("exit 127", Capture::Stderr, &e);
+        assert_eq!((r.status, r.captured), (127, Vec::new()));
+        // permission denied: a directory is not executable
+        let r = run(b"/", &[] as &[&[u8]], Capture::Stderr, &e);
+        assert_eq!(
+            (r.status, r.captured),
+            (127, b"ec: cannot execute /: Permission denied\n".to_vec())
+        );
     }
 
     #[test]

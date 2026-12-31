@@ -37,4 +37,5 @@ A build is identified by `$NIX_BUILD_TOP`, and everything outside Nix shares one
 | no program given | 2, after the usage message |
 | program exits with N | N |
 | program killed by signal N | 128 + N |
-| program cannot be run | 127, with no message |
+| program cannot be run | 127, after `ec: cannot execute <program>: <error>` |
+| no process can be started | 127, after `ec: fork failed` |

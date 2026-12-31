@@ -165,6 +165,12 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 |---|---|---|
 | Compile cost and time saved: ec waits for the compiler with `wait4` and every cc and rustc store also PUTs `t/<k2>` = `<cpu_us> <wall_us>\n`, the run's CPU time (descendants included) and wall time. Lookups ask for `t/` before the result (cc `r/ t/ o/ d/ e/`, rustc `t/ o/ e/`). ecd gives an open query the cost its found `t/` GET holds and adds it to the tool's time saved when the query settles as a hit: STATS ends with six `cc_*`/`rustc_*` fields (`timed`, `saved_cpu_us`, `saved_wall_us`), `/metrics` gains `ekacache_local_timed_hits_total`, `ekacache_local_saved_cpu_seconds_total` and `ekacache_local_saved_wall_seconds_total{tool}`, and `ec stats` prints a `saved` line per tool | ec-keys.md §Key types and prefixes, §Compile cost; ec-dispatch.md §Run; ec-cc-mode.md §Lookup, §Artifact slots under k2, §Failure, §Success; ec-rustc-mode.md §Lookup, §Compile and store; ecd-protocol.md §STATS, §Time saved; ecd-remote.md §Upstream §STATS, §Metrics; ec-cache-commands.md §Reading STATS, §Output | keys and the other stored values unchanged; one more small entry per store and one more GET per hit. Entries stored before have no `t/` and count as hits with no time. A STATS reader that matches the whole line must allow the new fields |
 
+## Adopted changes (signed off 2026-12-31)
+
+| Change | Specified in | Compatibility |
+|---|---|---|
+| A failed `execvp` in `Run` prints `ec: cannot execute <program>: <strerror>` where the child's stderr goes, as launcher `Exec` does, and a failed `fork` prints `ec: fork failed` on ec's stderr whenever the child's stderr is not captured; both still exit 127 (Q-DISPATCH-4, Q-DISPATCH-5, Q-DIR-7) | ec-dispatch.md §Run, §slot subcommand; ec-cache-commands.md §ec slot | stderr gains a line where 127 was silent: `ec slot`, uncached compiles, a wrong `EKACACHE_CC`. In cc mode the message is captured compiler stderr, subject to §Failure like any other |
+
 ## Proposed changes awaiting sign-off
 
 These quirks recommend a change. Until a change is moved to the table above, the Rust port keeps
@@ -181,7 +187,7 @@ the current behaviour.
 | keys | Q-RS-9 | rustc: `RUSTUP_TOOLCHAIN` and `rustc -vV` in k1 | rustc keys change (`rs-schema` bump) |
 | rustc | Q-RS-10 | uncacheable: `@argfile` arguments and `-Z` flags that print to stdout | fewer hits; no key changes |
 | client | Q-CLIENT-9 | cc/rustc: failed PUTs logged to `$EKACACHE_LOG` only, not stderr (narrows adopted Q-CLIENT-2) | stderr bytes change |
-| parsing | Q-DIR-4, -5, Q-DISPATCH-3..5 | path sanitising for get-dir; errors instead of aborts; exec/fork diagnostics | none for valid input |
+| parsing | Q-DIR-4, -5, Q-DISPATCH-3 | path sanitising for get-dir; errors instead of aborts | none for valid input |
 | nix | Q-NIX-4..9 | see ec-nix-store.md | per item |
 | driver/fixup | Q-DRV-1, -9, -10, Q-FIX-3, -4, -7, -10, -11, -17 | see those docs | per item |
 
