@@ -201,6 +201,15 @@ fn unregister(inner: &mut Inner, tier: usize, id: u32, undo: Undo) {
 /// or an unknown kind ends it silently (Q-STORE-15); an entry whose record would end past the
 /// pack's size at open is skipped.
 fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: &[u8]) {
+    // room for every entry the hint lists, so the maps grow at most once per pack
+    let (keys, blocks) = hint_entries(hint).fold((0, 0), |(k, b), e| match e {
+        HintItem::Key { .. } => (k + 1, b),
+        HintItem::Block(..) => (k, b + 1),
+    });
+    inner.index.reserve(keys);
+    inner.blocks.reserve(blocks);
+    // the writer of the entry before, interned once for a run of entries by one writer
+    let mut last_writer: Option<(&[u8], u32)> = None;
     for e in hint_entries(hint) {
         match e {
             HintItem::Key {
@@ -214,14 +223,23 @@ fn load_hint(inner: &mut Inner, id: u32, size: i64, hint: &[u8]) {
                 if end > size as u64 {
                     continue;
                 }
+                let wid = match last_writer {
+                    Some((w, wid)) if w == writer => wid,
+                    _ => {
+                        let wid = inner.intern(writer);
+                        last_writer = Some((writer, wid));
+                        wid
+                    }
+                };
                 let loc = Loc {
                     pack: id,
                     off: (h.off + head) as u32,
                     len: h.vlen,
-                    writer: inner.intern(writer),
+                    writer: wid,
                     time: h.time,
                     recipe,
                 };
+                // the key is built once, straight from the hint's bytes
                 add(inner, id, key.into(), loc, None);
             }
             HintItem::Block(off, bs, br, flags, hash) => {
