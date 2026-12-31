@@ -27,7 +27,21 @@ pub fn write_file(path: &[u8], data: &[u8]) -> bool {
 /// `remove(3)` (usually `ENOENT`: the temp file was never created) replaces the write's error;
 /// after a failed rename, rename's.
 pub fn write_file_errno(path: &[u8], data: &[u8]) -> Result<(), i32> {
+    write_file_impl(path, data, None)
+}
+
+/// `WriteFile(path, data)`, then the permissions set to exactly `mode`, errors ignored, as
+/// `UnpackFiles` does. The mode is set with `fchmod` on the temp file before the rename (B3),
+/// which gives the file the same mode as a `chmod` of `path` after it, without a second path
+/// lookup.
+#[must_use]
+pub fn write_file_with_mode(path: &[u8], data: &[u8], mode: u32) -> bool {
+    write_file_impl(path, data, Some(mode)).is_ok()
+}
+
+fn write_file_impl(path: &[u8], data: &[u8], mode: Option<u32>) -> Result<(), i32> {
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     let mut name = format!(".ekacache{}.", std::process::id()).into_bytes();
     name.extend_from_slice(fspath::filename(path));
     let tmp = fspath::join(&fspath::parent_path(path), &name);
@@ -36,7 +50,13 @@ pub fn write_file_errno(path: &[u8], data: &[u8]) -> Result<(), i32> {
         .create(true)
         .truncate(true)
         .open(os_path(&tmp))
-        .and_then(|mut f| f.write_all(data));
+        .and_then(|mut f| {
+            f.write_all(data)?;
+            if let Some(mode) = mode {
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+            }
+            Ok(())
+        });
     if let Err(e) = written {
         let write_errno = e.raw_os_error().unwrap_or(libc::EIO);
         return Err(if sys::remove(&tmp) {

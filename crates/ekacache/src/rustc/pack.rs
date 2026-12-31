@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use ekacache_core::bytes::{os_path, parse_uint, parse_uint_octal, replace_all, split};
 use ekacache_core::fspath;
 
-use crate::util::{read_file, write_file};
+use crate::util::{read_file, write_file_with_mode};
 
 /// The permission bits a record carries (`kPermissionBits`).
 const PERMISSION_BITS: u32 = 0o777;
@@ -106,12 +106,12 @@ pub fn unpack_files(mut blob: &[u8], dir: &[u8], stem: &[u8]) -> bool {
             return false;
         }
         let out = fspath::join(dir, &name);
-        if !write_file(&out, &body[..size]) {
+        // chmod, errors ignored, on the open temp file before the rename (B3). ADOPTED
+        // Q-RS-11: `& 0777` (legacy: `& perms::mask`, 07777)
+        let bits = u32::try_from(mode & u64::from(PERMISSION_BITS)).unwrap_or(0);
+        if !write_file_with_mode(&out, &body[..size], bits) {
             return false;
         }
-        // chmod, errors ignored. ADOPTED Q-RS-11: `& 0777` (legacy: `& perms::mask`, 07777)
-        let bits = u32::try_from(mode & u64::from(PERMISSION_BITS)).unwrap_or(0);
-        let _ = std::fs::set_permissions(os_path(&out), std::fs::Permissions::from_mode(bits));
         blob = &body[size..];
     }
     true
@@ -219,6 +219,20 @@ mod tests {
         // the header is split on single spaces, empty fields dropped
         assert!(unpack_files(b"  v  644   1 \nq", &dir, b""));
         assert_eq!(std::fs::read(dst.path().join("v")).unwrap(), b"q");
+        // B3: the mode is set before the rename, so modes without write permission still
+        // restore whole, and a read-only file is replaced on the next hit
+        for _ in 0..2 {
+            assert!(unpack_files(
+                b"r 444 2
+ro0 0 1
+z",
+                &dir,
+                b""
+            ));
+            assert_eq!(mode_of(&dst.path().join("r")), 0o444);
+            assert_eq!(mode_of(&dst.path().join("0")), 0);
+            assert_eq!(std::fs::read(dst.path().join("r")).unwrap(), b"ro");
+        }
     }
 
     /// Q-RS-8: every `@` becomes the stem, one in the original name too.
