@@ -170,6 +170,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | Change | Specified in | Compatibility |
 |---|---|---|
 | A failed `execvp` in `Run` prints `ec: cannot execute <program>: <strerror>` where the child's stderr goes, as launcher `Exec` does, and a failed `fork` prints `ec: fork failed` on ec's stderr whenever the child's stderr is not captured; both still exit 127 (Q-DISPATCH-4, Q-DISPATCH-5, Q-DIR-7) | ec-dispatch.md §Run, §slot subcommand; ec-cache-commands.md §ec slot | stderr gains a line where 127 was silent: `ec slot`, uncached compiles, a wrong `EKACACHE_CC`. In cc mode the message is captured compiler stderr, subject to §Failure like any other |
+| `ec cache`: a wrong argument count prints the `ec cache` usage on stderr and exits 2; a verb other than `get`, `put`, `put-dir`, `get-dir` prints `ec: cache: unknown verb "<verb>"` and the usage and exits 2, instead of acting as `get`; `ec cache --help`/`-h` prints the usage on stdout (Q-DISPATCH-3, Q-DIR-6) | ec-cache-commands.md §ec cache; ec-dispatch.md §cache subcommands | a wrong argument count exits 2, not 1; a mistyped verb no longer fetches |
 
 ## Proposed changes awaiting sign-off
 
@@ -187,7 +188,7 @@ the current behaviour.
 | keys | Q-RS-9 | rustc: `RUSTUP_TOOLCHAIN` and `rustc -vV` in k1 | rustc keys change (`rs-schema` bump) |
 | rustc | Q-RS-10 | uncacheable: `@argfile` arguments and `-Z` flags that print to stdout | fewer hits; no key changes |
 | client | Q-CLIENT-9 | cc/rustc: failed PUTs logged to `$EKACACHE_LOG` only, not stderr (narrows adopted Q-CLIENT-2) | stderr bytes change |
-| parsing | Q-DIR-4, -5, Q-DISPATCH-3 | path sanitising for get-dir; errors instead of aborts | none for valid input |
+| parsing | Q-DIR-4, -5 | path sanitising for get-dir; errors instead of aborts | none for valid input |
 | nix | Q-NIX-4..9 | see ec-nix-store.md | per item |
 | driver/fixup | Q-DRV-1, -9, -10, Q-FIX-3, -4, -7, -10, -11, -17 | see those docs | per item |
 

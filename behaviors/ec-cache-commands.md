@@ -64,17 +64,31 @@ Grammar: `ec cache <verb> <key> <path>`. Exactly three arguments are required.
 
 | Condition, checked in order | stdout | stderr | Exit |
 |---|---|---|---|
-| argument count ≠ 3 | — | — | **1** |
+| exactly one argument, `--help` or `-h` (adopted 2026-12-31) | usage | — | **0** |
+| argument count ≠ 3 (adopted 2026-12-31, Q-DISPATCH-3) | — | usage | **2** |
 | verb `put-dir` | — | see §put-dir | `PutDir` |
 | verb `get-dir` | — | see §get-dir | `GetDir` |
+| verb other than `get` and `put` (adopted 2026-12-31, Q-DISPATCH-3) | — | `ec: cache: unknown verb "<verb>"\n`, then the usage | **2** |
 | `Connect(socket)` fails | — | — | **2** |
-| verb `put`, file readable | — | — | **0** (whatever the daemon replied) |
+| verb `put`, file readable, PUT acknowledged | — | — | **0** |
+| verb `put`, PUT not acknowledged (adopted Q-CLIENT-2) | — | `ec: cache put <key> failed\n` | **1** |
 | verb `put`, file unreadable | — | — | **1** |
-| any other verb (treated as `get`), hit, file written | — | — | **0** |
-| treated as `get`, miss, or write fails | — | — | **1** |
+| verb `get`, hit, file written | — | — | **0** |
+| verb `get`, miss, or write fails | — | — | **1** |
+
+The usage text (adopted 2026-12-31), byte for byte, each line ending in `\n`:
+
+```
+usage: ec cache get|put <key> <file>
+       ec cache get-dir|put-dir <key> <dir>
+```
+
+Verbs are compared exactly and case-sensitively. Before the adoption of Q-DISPATCH-3, a wrong
+argument count exited 1 with no message, any verb other than `put`, `put-dir` and `get-dir`
+was treated as `get`, and `--help` was a wrong argument count.
 
 - `put`: `PUT <key>` with the file's bytes, unmodified (no masking). The daemon's reply is read
-  and ignored.
+  and, since the adoption of Q-CLIENT-2 (`ec-cache-client.md`), checked.
 - `get`: `GET <key>`, then `WriteFile(path, value)` (temp `<dir>/.ekacache<pid>.<name>` + rename,
   mode `0666 & ~umask`). `-` is a file name. stdout is never used.
 - stdin is never read. Nothing is printed on any path.
@@ -476,16 +490,18 @@ through symlinks created by the same listing.
 ### Q-DIR-6: `ec cache` corner cases
 
 **Current behavior**:
-- a wrong argument count exits 1 with no message;
-- any verb other than `put`, `put-dir` and `get-dir` (including typos) behaves as `get`;
-- `put` exits 0 even if the daemon dropped the PUT;
+- a wrong argument count exits 1 with no message (superseded by adopted Q-DISPATCH-3,
+  2026-12-31: usage, exit 2);
+- any verb other than `put`, `put-dir` and `get-dir` (including typos) behaves as `get`
+  (superseded by adopted Q-DISPATCH-3: `ec: cache: unknown verb …`, exit 2);
+- `put` exits 0 even if the daemon dropped the PUT (superseded by adopted Q-CLIENT-2: exit 1);
 - keys are not prefixed. ecd splits request lines with `strings.Fields`, so a key containing
   whitespace makes ecd hang up, which ec reports as a miss or an ignored put;
 - symlink targets containing whitespace produce a listing line that `get-dir` skips.
 
 **Impact**: silent failures, and possible collisions with internal key spaces.
 
-**Recommendation**: keep as-is.
+**Recommendation**: keep as-is for the bullets that are not superseded.
 
 ### Q-DIR-7: `ec slot` exec failure is silent
 

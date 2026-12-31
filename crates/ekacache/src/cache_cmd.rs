@@ -10,8 +10,10 @@
 //! failed PUT is reported as `ec: cache put <key> failed`), Q-DIR-1 / Q-KEY-1 (path mode stores
 //! and restores text unchanged: `Store::stored` / `Store::restored`), Q-DISPATCH-4 /
 //! Q-DISPATCH-5 (`ec slot` reports a failed fork or exec, superseding Q-DIR-7; done in
-//! `process::run`). Everything else is reproduced, including Q-DIR-2 (readdir order), Q-DIR-3
-//! (double read), Q-DIR-4 (aborts), Q-DIR-5 (no path sanitising) and Q-DIR-6.
+//! `process::run`), Q-DISPATCH-3 (`ec cache` usage errors and unknown verbs exit 2 with the
+//! usage, superseding the first two points of Q-DIR-6). Everything else is reproduced,
+//! including Q-DIR-2 (readdir order), Q-DIR-3 (double read), Q-DIR-4 (aborts), Q-DIR-5 (no path
+//! sanitising) and the rest of Q-DIR-6.
 
 use std::fs::{FileType, ReadDir};
 use std::io::Write;
@@ -34,16 +36,39 @@ const DEFAULT_MODE: u64 = 0o644;
 const PERM_BITS: u32 = 0o777;
 const SLOT_USAGE: &[u8] = b"usage: ec slot <program> [args...]\n";
 
+/// `ec cache`'s usage text (ADOPTED Q-DISPATCH-3, §ec cache).
+pub const CACHE_USAGE: &[u8] = b"usage: ec cache get|put <key> <file>
+       ec cache get-dir|put-dir <key> <dir>
+";
+
 /// `RunCacheMode(args, socket)` (§ec cache): exactly three arguments.
 pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
-    // Q-DIR-6 kept: a wrong argument count exits 1 without a message
+    if let [flag] = args
+        && (flag == b"--help" || flag == b"-h")
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(CACHE_USAGE);
+        let _ = out.flush();
+        return 0;
+    }
+    // ADOPTED Q-DISPATCH-3: a wrong argument count is a usage error
     let [verb, key, path] = args else {
-        return 1;
+        let _ = std::io::stderr().write_all(CACHE_USAGE);
+        return 2;
     };
     match verb.as_slice() {
         b"put-dir" => return put_dir(&ctx.socket, &ctx.store, key, path),
         b"get-dir" => return get_dir(&ctx.socket, &ctx.store, key, path),
-        _ => {}
+        b"get" | b"put" => {}
+        _ => {
+            // ADOPTED Q-DISPATCH-3: an unknown verb is an error, not `get`
+            let mut msg = b"ec: cache: unknown verb \"".to_vec();
+            msg.extend_from_slice(verb);
+            msg.extend_from_slice(b"\"\n");
+            msg.extend_from_slice(CACHE_USAGE);
+            let _ = std::io::stderr().write_all(&msg);
+            return 2;
+        }
     }
     let mut client = Client::new();
     if !client.connect(&ctx.socket) {
@@ -60,7 +85,7 @@ pub fn run(args: &[Vec<u8>], ctx: &mut Ctx) -> i32 {
         log::put_failed(key);
         return 1;
     }
-    // Q-DIR-6 kept: any other verb, typos included, is `get`
+    // `get`
     match client.get(key) {
         Some(blob) if util::write_file(path, &blob) => 0,
         _ => 1,
