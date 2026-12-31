@@ -45,7 +45,7 @@ use crate::framing::{self, DecodeError};
 use crate::goerr::GoErr;
 use crate::log::Logger;
 use crate::server::bufio::{GoBufWriter, LineError, LineReader};
-use crate::server::{CHUNK, blocking, send_framed};
+use crate::server::{CHUNK, blocking, send_framed_after};
 use crate::store::{Body, MAX_VALUE, SPOOL_MIN, is_crc_error};
 use proto::{Num, Req};
 use timed::{ReadTimeout, Timed};
@@ -979,9 +979,9 @@ impl Conn {
             st.hits.fetch_add(1, Ordering::Relaxed);
         }
         let len = framed.len();
+        // ADOPTED (2026-12-31, ecd-protocol.md §GET, A3): the header leaves with the first chunk
         self.wr.write(&crate::server::ok_len(len)).await?;
-        self.flush().await?;
-        send_framed(self.wr.get_mut(), Arc::new(framed)).await?;
+        send_framed_after(&mut self.wr, Arc::new(framed)).await?;
         self.io_bytes += len as i64;
         Ok(())
     }

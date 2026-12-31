@@ -28,6 +28,7 @@
   writing anything (`ec: get-dir <key>: unsafe path in listing: …`, exit 1).
 - `STATS` `puts` (and `ekacache_local_puts_total`) counts only PUTs answered `OK`, not refused ones.
 - `ecd` sends the replies to pipelined requests together, in fewer writes.
+- `ecd` sends a hit's `OK <len>` header and the first part of its value in one write.
 
 ## 0.3.0 (2026-12-27)
 

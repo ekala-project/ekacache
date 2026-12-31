@@ -361,6 +361,40 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
         Ok(())
     }
 
+    /// Flush the buffer and `body` together, in one vectored write where the stream takes it
+    /// (`ecd-protocol.md` §GET, adopted 2026-12-31: a GET header leaves with the first chunk of
+    /// the value). The bytes and their order are those of `flush` then `write_all(body)`.
+    pub async fn write_through(&mut self, body: &[u8]) -> io::Result<()> {
+        if self.failed {
+            return Err(dead());
+        }
+        let (mut head, mut off) = (0, 0);
+        while head < self.buf.len() || off < body.len() {
+            let bufs = [
+                io::IoSlice::new(&self.buf[head..]),
+                io::IoSlice::new(&body[off..]),
+            ];
+            let n = match self.inner.write_vectored(&bufs).await {
+                Ok(0) => {
+                    self.failed = true;
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            };
+            let from_head = n.min(self.buf.len() - head);
+            head += from_head;
+            off += n - from_head;
+        }
+        self.buf.clear();
+        self.committed = 0;
+        Ok(())
+    }
+
     /// The connection itself, for the GET body that bypasses the buffer (Go `io.Copy(conn, ..)`
     /// after a flush).
     pub fn get_mut(&mut self) -> &mut W {

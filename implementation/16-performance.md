@@ -70,6 +70,9 @@ it cheaper, but it stays proportional to the block count. Benchmark: `store/cont
 - **Spec:** `ecd-protocol.md` §GET says "write and flush the header". The bytes and their
   order are identical, and Q-PROTO-8 (a hang-up after the header) still happens the same way.
   Arguably not observable; **ask for a wording sign-off.**
+- **Done (2026-12-31):** wording signed off; `GoBufWriter::write_through` sends the buffered
+  replies, the header and the first chunk (or the first piece of a framed value) in one
+  `write_vectored`, on the Unix socket and through TLS (`Timed` passes vectored writes on).
 
 **A4. Per-GET allocations.** `lookup` copies the key (`key.to_vec()`), `read_chunk` zero-fills
 a fresh buffer of up to 256 KiB on every GET, and `format!("OK {}\n")` allocates. Keep a chunk
