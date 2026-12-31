@@ -33,6 +33,9 @@
 - `ecd` sends a hit's `OK <len>` header and the first part of its value in one write.
 - Network protocol version 2 sends values raw (no zstd framing); older builders and servers keep version 1.
 - Unix sockets: at most `local.max_connections` (8192) connections, an idle timeout (1 h, never while a slot is held) and an I/O timeout (60 s).
+- The store: pack ids above 999 999 load, stray files in the pack directory are left alone,
+  one unreadable pack no longer stops `ecd` from starting, and sealing or evicting a pack no
+  longer makes lookups wait.
 
 ## 0.3.0 (2026-12-27)
 
