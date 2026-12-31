@@ -85,7 +85,7 @@ after a partial body (Q-PROTO-8 kept, `hits` already counted).
 | `HELLO n` | Adopted. Valid only when `first`; else hang up (H11). `n` parsed by `wire::parse_hello_ver`; bad → hang up. Reply `OK min(n, 2)` (`wire::PROTOCOL_MAX`; 2 since B2, raw values) and remember the version: below 2, PUT bodies are decoded and GET hits framed (`framing.rs`). Touches no counters. |
 | `GET k` | `gets += 1`; `spawn_blocking(store.get)`; MISS, or `hits += 1`, header, flush, body copy. |
 | `HAS k` | `store.get` (recency side effect), reply `1`/`0`, no counters (Q-PROTO-1). |
-| `PUT k n` | parse `n` (hang up without counting on failure); `puts += 1`; `store.validate_put` → log `put k: bad put` + hang up; read body (from the buffer first) into memory, or into an unlinked `put-*.tmp` spool in tier 0 when `n ≥ 4 MiB`; `spawn_blocking(store.put)`; `OK` or log + hang up. Log text follows Go formats (see §Error text). |
+| `PUT k n` | parse `n` (hang up on failure); `store.validate_put` → log `put k: bad put` + hang up; read body (from the buffer first) into memory, or into an unlinked `put-*.tmp` spool in tier 0 when `n ≥ 4 MiB`; `spawn_blocking(store.put)`; `puts += 1` and `OK` (adopted Q-PROTO-2, 2026-12-31), or log + hang up. Log text follows Go formats (see §Error text). |
 | `IDS n` | parse + range check; then for each path line: read, `spawn_blocking(identities.of)`, write answer into `GoBufWriter` (interleaved, as in Go). `IDS 0` writes nothing (Q-PROTO-6). |
 | `SLOT b` | see §SLOT with cancellation. |
 | `DONE b` | if `held[b] > 0`: decrement, `slots.release(b)`. Always `OK`. |

@@ -44,7 +44,7 @@ On Linux, the peer check applies, so run this as `ecd`'s user or as root.
 |---|---|
 | `gets` | lookups since `ecd` started |
 | `hits` | lookups that found their key |
-| `puts` | store requests, including failed ones |
+| `puts` | store requests answered `OK`; a request ecd refused (a bad key or size, a body cut short) is not counted |
 | `ids` | store-file identities remembered; this only grows |
 | `slots` | slots handed out right now |
 | `waiting` | slot requests queued right now |

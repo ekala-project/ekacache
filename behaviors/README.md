@@ -174,6 +174,7 @@ The content-addressed block store (decisions B-D1 to B-D13 in
 | `put-dir`: a `<dir>` or subdirectory that cannot be read, an entry whose type cannot be read, or an unreadable symlink prints `ec: put-dir <key>: cannot read <path>: <strerror>` and exits 1, and the listing is not PUT, instead of aborting (Q-DIR-4) | ec-cache-commands.md §put-dir; ec-dispatch.md §cache subcommands | exit 1 with a message instead of SIGABRT (134); blobs uploaded before the error stay |
 | `get-dir` checks the whole listing before writing anything: an `l` or `f` path that is absolute, has an empty, `.` or `..` component, contains a NUL, or lies below a symlink of the same listing prints `ec: get-dir <key>: unsafe path in listing: <rel>` and exits 1, creating nothing (Q-DIR-5) | ec-cache-commands.md §get-dir step 3; ec-dispatch.md §cache subcommands | none for listings `put-dir` writes; crafted listings are refused |
 | rustc mode keeps an `extern:` value per `--extern` path in `$TMPDIR/.ekacache-ids-<euid>`, keyed by the file's `stat` and its context, and reuses it while the stat is unchanged and the file is more than two seconds old; `EKACACHE_ID_CACHE=0` turns it off (16-performance.md §E) | ec-rustc-mode.md §Extern id cache; environment.md §ec | keys and values unchanged; a new per-user directory under `$TMPDIR` |
+| STATS `puts` counts the PUTs answered `OK` (queued, dropped as a write-once duplicate or on a socket with no `write` namespace), not every PUT whose length parsed (Q-PROTO-2) | ecd-protocol.md §PUT, §STATS, §Wire examples, Q-PROTO-2; ecd-remote.md §STATS, §Requests on a socket | the STATS line's fields are unchanged; `puts` and `ekacache_local_puts_total` no longer count PUTs that hung up |
 
 ## Proposed changes awaiting sign-off
 
@@ -183,7 +184,7 @@ the current behaviour.
 | Area | Quirks | Change | Compatibility cost |
 |---|---|---|---|
 | store | Q-STORE-3, -4, -9, -11 | strict pack-name parsing, ids > 999999, load-failure state | none |
-| daemon | Q-PROTO-2, -9 | correct `puts`, timeouts and connection limits on the Unix socket (network listeners have both, 2026-11-30) | none |
+| daemon | Q-PROTO-9 | timeouts and connection limits on the Unix socket (network listeners have both, 2026-11-30) | none |
 | keys | Q-KEY-6, Q-CC-3 | absent tracking inside the store and for GCC | fewer hits, more soundness |
 | keys | Q-RS-2, -4 | rustc: MaskOut, empty blobs | rustc keys change |
 | keys | Q-CC-6 | narrower build-system depfile detection | cc behaviour change |
