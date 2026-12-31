@@ -219,36 +219,25 @@ pub fn run(name: &[u8], args: &[Vec<u8>], launched: Option<&[u8]>, ctx: &mut Ctx
     primary.text.extend_from_slice(b"\ntoolchain=");
     let ids = primary::toolchain_ids(&mut client, &ctx.store, &compiler, &inv, &ctx.env);
     primary.text.extend_from_slice(&ids);
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => Some(cwd.into_os_string().into_encoded_bytes()),
-        // `key::current_dir` aborts, but only once connected, as before B5
-        Err(_) => None,
-    };
-    let k1 = cwd
-        .as_ref()
-        .map(|cwd| request_key(&ctx.store, &compiler, &inv, &primary.text, &ctx.env, cwd));
-    if !client.finish_hello() {
-        return uncached::run_uncached(
-            &mut client,
-            ctx,
-            &compiler,
-            &inv,
-            true,
-            &user_args,
-            ldflags,
-            &clock,
-        );
-    }
-    let k1 = k1.unwrap_or_else(|| {
-        request_key(
-            &ctx.store,
-            &compiler,
-            &inv,
-            &primary.text,
-            &ctx.env,
-            &key::current_dir(),
+    let run_uncached = |client: &mut Client, ctx: &mut Ctx| {
+        uncached::run_uncached(
+            client, ctx, &compiler, &inv, true, &user_args, ldflags, &clock,
         )
-    });
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        // as before B5, a failed HELLO runs uncached before anything else can happen.
+        // `fs::current_path()`: legacy throws `filesystem_error` when `getcwd` fails and dies
+        // by `std::terminate`; the port aborts without libstdc++'s text (as for Q-DRV-10)
+        if !client.finish_hello() {
+            return run_uncached(&mut client, ctx);
+        }
+        std::process::abort()
+    };
+    let cwd = cwd.into_os_string().into_encoded_bytes();
+    let k1 = request_key(&ctx.store, &compiler, &inv, &primary.text, &ctx.env, &cwd);
+    if !client.finish_hello() {
+        return run_uncached(&mut client, ctx);
+    }
     // step 9
     let miss = match lookup::lookup(&mut client, &ctx.store, &k1, &inv) {
         Ok(hit) => {
