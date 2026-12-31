@@ -118,6 +118,11 @@ borrowed. About 60–100 µs per MB of object. The bytes are unchanged.
 **B3. `unpack_files` sets permissions by path after the rename** (`rustc/pack.rs`,
 `util::write_file`). `fchmod` on the open fd before the rename saves a path lookup per file and
 gives the same final mode. Small; benchmark `ec/rustc/unpack_files/28M`.
+**Done (2026-12-31):** `util::write_file_with_mode` sets `mode & 0777` (Q-RS-11) with
+`fchmod` on the temp file after the write and before the rename, errors still ignored. The
+final file and its mode are those of the `chmod` after the rename (`pack::tests::unpack_modes`
+covers modes without write permission and replacing a read-only file). The one difference is
+the temp file a failed rename leaves behind, which now has the record's mode.
 
 **B4. Static linking of `ec`** (`default.nix`, release flags). On every invocation the dynamic
 loader maps libzstd and libgcc_s, applies about 540 relocations and probes about 22 hwcaps
