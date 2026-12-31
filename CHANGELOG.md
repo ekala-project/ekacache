@@ -20,6 +20,8 @@
   run the program, instead of exiting 127 silently.
 - `ec cache` prints its usage and exits 2 on a wrong argument count or an unknown verb; a
   mistyped verb no longer acts as `get`.
+- `ec cache put-dir` exits 1 with `ec: put-dir <key>: cannot read …` when the tree cannot be
+  read, instead of aborting.
 
 ## 0.3.0 (2026-12-27)
 

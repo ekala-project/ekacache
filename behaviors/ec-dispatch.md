@@ -164,6 +164,7 @@ verbatim as the server key (no prefix). Values travel as in `ec-cache-client.md`
 | `get`: miss, or writing `<path>` failed | nothing | 1 |
 | `get`: written (atomic temp-file + rename) | nothing | 0 |
 | `put-dir`: done | stderr `ec: put-dir <key>: <files> files, <new> new\n` | 0 |
+| `put-dir`: `<dir>` or a subdirectory cannot be read (adopted 2026-12-31, Q-DIR-4) | stderr `ec: put-dir <key>: cannot read <path>: <strerror>\n`; the listing is not PUT | 1 |
 | `get-dir`: listing missing | nothing | 1 |
 | `get-dir`: some blobs missing | stderr `ec: get-dir <key>: <n> files, <missing> missing\n`; every file and symlink written by this run is removed again | 1 |
 | `get-dir`: complete | stderr `ec: get-dir <key>: <n> files, 0 missing\n` | 0 |
@@ -178,8 +179,9 @@ without a leading zero, `<hash>` = `HashOf(Stored(bytes))`, blob under `b/<hash>
 `l 0 <target>\t<relpath>\n` for symlinks. Unreadable files are skipped. Blobs are uploaded in
 batches of 256, `HAS` first, then only the missing ones in one `PutMany`. The listing is put
 last. `Stored`/`Restored` mask and resolve store hashes in text (NUL-free) files; see
-`ec-keys.md` Q-KEY-1 for the path-mode effect. A missing or unreadable `<dir>` makes the
-iterator fail, which aborts the process, because ec is built without exceptions.
+`ec-keys.md` Q-KEY-1 for the path-mode effect. A missing or unreadable `<dir>` or
+subdirectory exits 1 with a message and no listing (adopted 2026-12-31, Q-DIR-4; before, the
+throwing iterator aborted the process).
 
 ## `slot` subcommand
 

@@ -166,6 +166,23 @@ on the filesystem (Q-DIR-2). Symlinks to directories are listed as `l` and not d
 5. stderr: `ec: put-dir <key>: <files> files, <uploaded> new\n`. Exit **0**, even if PUTs
    failed.
 
+**Filesystem errors (adopted 2026-12-31, Q-DIR-4).** If, in step 2, `<dir>` cannot be opened
+as a directory (missing, not a directory, no permission), a subdirectory cannot be opened or
+read, an entry's type cannot be determined, or a symlink cannot be read, `put-dir` stops at
+that point:
+
+- stderr: `ec: put-dir <key>: cannot read <path>: <strerror(errno)>\n`, where `<path>` is
+  `<dir>` as given for the root, and otherwise the walked path (`<dir>/<relpath>`, joined as
+  the walk joins it) of the directory or entry that failed;
+- no further blobs are uploaded and the listing is **not PUT**. Blobs uploaded by earlier
+  batches stay in the store (they are content-addressed and harmless);
+- the summary line of step 5 is not printed;
+- exit **1**.
+
+Files that cannot be read are still skipped silently (step 2), and other entries that are
+neither symlinks nor regular files are still skipped. The connection is made first, so a
+missing daemon is still exit 2 before the directory is touched.
+
 **Upload(batch)** (`:79-97`): one pipelined `HAS b/<hash>` per queued entry, and ecd answers
 `1` or `0` per line. For each entry whose answer is not `1`, the file is **read again** and
 `Stored()` is applied (Q-DIR-3). All of those are sent in one pipelined `PutMany`. Duplicate
@@ -473,8 +490,9 @@ the listing is PUT.
 
 **Impact**: the exit status is 134 from a shell. There is no ec message.
 
-**Recommendation**: change, needs sign-off. Exit 1 with a message. A Rust port MUST at least
-not PUT the listing in that case.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** `put-dir` prints
+`ec: put-dir <key>: cannot read <path>: <strerror(errno)>\n`, exits 1, and never PUTs the
+listing (§put-dir, Filesystem errors).
 
 ### Q-DIR-5: Listings are trusted, with no path sanitising
 

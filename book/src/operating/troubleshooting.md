@@ -102,6 +102,7 @@ is safe: the next start recovers.
 | `ec: cannot execute <program>: <error>` (127) | `ec` could not run the program: in launcher mode, `ec slot`, or C/C++ mode (for example a wrong `EKACACHE_CC`) |
 | `ec: fork failed` (127) | `ec` could not start a process, for example at the user's process limit |
 | `ec: cache put <key> failed` | a result was not stored; the build is unaffected |
+| `ec: put-dir <key>: cannot read <path>: <error>` (1) | `ec cache put-dir` could not read the tree; no listing was stored |
 
 ## Builds behave differently with the cache
 
