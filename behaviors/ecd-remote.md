@@ -238,6 +238,13 @@ differ (§Requests). Below, "the Unix socket" means
 - Replies are as on the Unix socket plus `ERR <code>\n`. The server flushes after each reply,
   as there.
   Pipelining is allowed: replies come in request order.
+- (Adopted 2026-12-31.) Replies to pipelined requests are coalesced as on the Unix socket
+  ([ecd-protocol.md §Replies and flushing](ecd-protocol.md#replies-and-flushing)): no flush
+  (of the reply buffer, then of TLS) while the next request line is already complete in the
+  input buffer, and always before the server waits for request bytes (a line or a PUT body),
+  before a rate-limit wait (§Rate limits), and with a GET hit's header. An `ERR` that closes
+  the connection is sent after the replies before it; a close with no reply (a timeout, a
+  body that ends early, the drain) sends the replies of the requests answered before it.
 
 ### Connection opening
 
