@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use ekacache_core::bytes::contains;
 use ekacache_core::hasher::Hasher;
-use ekacache_core::keys::{RequestKey, Tool, key_environment};
+use ekacache_core::keys::{RequestKey, Tool, key_environment_pairs};
 use ekacache_core::store_path::Store;
 
 use super::Invocation;
@@ -61,7 +61,7 @@ pub fn request_key(
             &top(store.mask_for_replay(library_path)),
         ));
     }
-    let environment = key_environment(env.env().raw_entries(), links);
+    let environment = key_environment_pairs(env.env().pairs(), links);
     h.field(&field(
         b"env=",
         &top(store.mask_for_replay(&store.mask_out(&environment))),
@@ -105,6 +105,7 @@ mod tests {
     // jig_test.cc TestKeyEnvironment, through the ekacache-core function k1 uses
     #[test]
     fn key_environment_vector() {
+        use ekacache_core::keys::key_environment;
         let env = [
             "PATH=/bin",
             "NIX_HARDENING_ENABLE=bindnow relro",

@@ -143,18 +143,22 @@ pub fn build_with_env<I: AsRef<[u8]>, A: AsRef<[u8]>, L: AsRef<[u8]>>(
     for line in env_lines {
         add(line.as_ref()); // ADOPTED Q-RS-3
     }
-    // store paths stay absent; what exists by now the compiler wrote itself (-o, -MF)
+    // store paths stay absent; what exists by now the compiler wrote itself (-o, -MF). A line
+    // already written is skipped before the `stat` (C4): a path that exists is never added to
+    // `seen`, so the lines and their order are those of checking existence first.
     let mut seen = BTreeSet::new();
     for path in absent {
         let path = path.as_ref();
-        if path.is_empty() || is_store_path(path) || exists(path) {
+        if path.is_empty() || is_store_path(path) {
             continue;
         }
         let mut line = b"!".to_vec();
         line.extend_from_slice(&store.key(path));
-        if seen.insert(line.clone()) {
-            add(&line);
+        if seen.contains(&line) || exists(path) {
+            continue;
         }
+        add(&line);
+        seen.insert(line);
     }
     Ok(Manifest {
         text,
@@ -424,6 +428,38 @@ mod tests {
 
     fn no_daemon() -> impl FnMut(&[&[u8]]) -> Vec<Vec<u8>> {
         |_: &[&[u8]]| Vec::new()
+    }
+
+    /// C4: `!` lines are deduplicated before the `stat`. Two paths with one key (cmake scratch
+    /// names) give one line when either is missing, in the order of the first missing one, and
+    /// none when both exist.
+    #[test]
+    fn absent_lines_deduplicated_before_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).as_os_str().as_encoded_bytes().to_vec();
+        std::fs::create_dir(dir.path().join("TryCompile-aaaaaa")).unwrap();
+        std::fs::write(dir.path().join("TryCompile-aaaaaa/x.h"), "").unwrap();
+        let (here, gone, other) = (
+            p("TryCompile-aaaaaa/x.h"),
+            p("TryCompile-bbbbbb/x.h"),
+            p("y.h"),
+        );
+        let store = Store::from_env(&Env::default());
+        let k1 = RequestKey::new(Tool::Cc, &hash_of(b"k1"));
+        let line = |path: &[u8]| [&b"!"[..], &store.key(path), b"\n"].concat();
+        let text = |absent: &[&Vec<u8>]| {
+            build(&store, &k1, &[] as &[&[u8]], b"", absent, &mut no_daemon())
+                .unwrap()
+                .text
+        };
+        let one = [line(&gone), line(&other)].concat();
+        assert_eq!(text(&[&here, &gone, &other, &gone, &here]), one);
+        assert_eq!(text(&[&gone, &here, &other]), one);
+        assert_eq!(
+            text(&[&other, &here, &gone]),
+            [line(&other), line(&gone)].concat()
+        );
+        assert_eq!(text(&[&here, &here]), b"");
     }
 
     #[test]

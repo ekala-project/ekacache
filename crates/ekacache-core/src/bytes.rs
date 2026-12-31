@@ -4,6 +4,7 @@
 //! legacy uses (`Split`, `Trim`, `ReplaceAll`, `ParseUint`, `SplitWhitespace`, `HexEncode`), so
 //! that no `bstr` dependency is needed and every edge case is pinned here.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
@@ -84,18 +85,29 @@ pub fn split_once(s: &[u8], b: u8) -> Option<(&[u8], &[u8])> {
 /// after the inserted replacement. An empty `from` returns the text unchanged.
 #[must_use]
 pub fn replace_all(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    replace_all_cow(text, from, to).into_owned()
+}
+
+/// `replace_all`, borrowing `text` when nothing matches (C4).
+#[must_use]
+pub fn replace_all_cow<'a>(text: &'a [u8], from: &[u8], to: &[u8]) -> Cow<'a, [u8]> {
     if from.is_empty() {
-        return text.to_vec();
+        return Cow::Borrowed(text);
     }
+    let Some(first) = find(text, from) else {
+        return Cow::Borrowed(text);
+    };
     let mut out = Vec::with_capacity(text.len());
     let mut pos = 0;
-    while let Some(hit) = find_from(text, from, pos) {
+    let mut next = Some(first);
+    while let Some(hit) = next {
         out.extend_from_slice(&text[pos..hit]);
         out.extend_from_slice(to);
         pos = hit + from.len();
+        next = find_from(text, from, pos);
     }
     out.extend_from_slice(&text[pos..]);
-    out
+    Cow::Owned(out)
 }
 
 /// `Split(text, sep, keep_empty)` (`base.cc`). With `keep_empty == false` empty pieces are

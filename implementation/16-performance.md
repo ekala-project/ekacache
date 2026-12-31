@@ -190,6 +190,13 @@ before hashing** (`rustc/key.rs` → `Store::input_id_with` → `content_id`).
 - `build_with_env` stats each `!` path before deduplicating it.
 
 Each costs microseconds.
+**Done (2026-12-31):** cc mode builds `env=` with `keys::key_environment_pairs`, which spells
+`NAME=value` only for the entries it keeps (a proptest checks it against `key_environment`);
+`Store::key` chains `Cow`s, so an argument no step changes is copied once at the end
+(`key_is_the_steps_in_turn`); `replace_all_cow`, `mask_hashes_cow`, `mask_out` and
+`unmask_out` borrow when nothing matches; `build_with_env` skips an `!` line already written
+before its `stat`, and a path that exists is never marked seen, so the lines and their order
+are unchanged (`absent_lines_deduplicated_before_stat`).
 
 ## D. ecd: throughput, tail latency, start-up
 
