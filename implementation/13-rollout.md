@@ -45,6 +45,16 @@ needs converting in either direction.
 
 ## Legacy removal
 
+**Done 2026-11-19, differently from the plan below** ([README.md §Legacy removal](README.md#legacy-removal-2026-11-19)).
+Interoperability with jig deployments was dropped, so the 30-day difftest soak and the
+two-week fleet run did not happen. `legacy/`, its derivation and the legacy CI jobs were
+deleted (step 1). The difftest transcripts were not frozen as golden files (step 2): adopted
+changes are pinned by their named tests instead. The `file:line` citations in `behaviors/` are
+pinned to `86ea083`, the last commit with `legacy/` (step 3). The mixed-fleet steps of §Rollout
+order no longer apply; the rollout is now ecd and ec together on one builder, then all.
+
+The plan as written:
+
 When all of these hold:
 
 - every phase's exit criterion is met, and the difftest suite has been green for 30 days;
@@ -73,16 +83,11 @@ Items deliberately left for later:
   total build time. Also collect every compile that rule D (temp-dir patterns) catches and
   every compile that *never* hits, to look for further temp-dir patterns
   (`behaviors/ec-cc-mode.md` OQ on pattern completeness).
-- [ ] Answer the P9 decision list (11).
-- [ ] Flags raised in this plan that need a yes/no before their phase ships:
-  - 04: cap the loader's key allocation at the remaining file size (avoids an OOM; same result).
-  - 03: SIGQUIT exit status (Go exits 2; Rust core-dumps by default).
-  - 03: confirm `CGO_ENABLED` of the legacy jigd package (decides the nixbld lookup).
-  - 06/08/10: abort text for the libstdc++ `terminate` cases (Q-DRV-10, Q-DIR-4, Q-FIX-10):
-    keep the abort, but which message?
-  - 08: report a refused `ec cache put` (Q-DIR-6 vs adopted Q-CLIENT-2).
-  - 10: move Mach-O fixup from P9 into P8a for darwin cross-builds on Linux.
-  - 05: HELLO round-trip cost, if measurable.
+- [x] Answer the P9 decision list (11). Signed off 2026-11-18 (STATUS.md §Decisions signed off).
+- [x] Flags raised in this plan that needed a yes/no before their phase shipped: the loader's
+  key cap, the SIGQUIT exit status, the nixbld lookup, the abort text for the libstdc++
+  `terminate` cases, the refused `ec cache put`, the Mach-O fixup in P8a and the HELLO cost.
+  All were signed off 2026-11-18 as built (STATUS.md §Decisions signed off).
 - [ ] Proposed changes still awaiting sign-off (`behaviors/README.md §Proposed changes`).
   None is implemented. Revisit after P10, when the difftest suite makes each one cheap to
   evaluate.
