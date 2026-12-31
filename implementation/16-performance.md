@@ -86,7 +86,13 @@ core to another thread (a futex wake) even for a page-cache hit. A fast path cou
 index lookup and the first `pread` inline with `preadv2(RWF_NOWAIT)`, and fall back to
 `blocking` on `EAGAIN`. Expected about 3 µs per GET, more pipelined. It is a threading-model
 change (decision 6 in STATUS.md), so measure it with `daemon/get/*-concurrent-*` before and
-after. No behaviour change.
+after. No behaviour change. **Not done (2026-12-31):** a useful fast path needs more than a
+non-blocking read entry point: the index lookup takes the store lock, which a seal holds for
+milliseconds (D1), so it needs a try-lock variant too, and `RWF_NOWAIT` has to reach every
+`pread` of the coalesced block reads in `store/read.rs`. That is not the minimal store change
+this could be done with while the store is being reworked, and the shared benchmark host was
+too noisy to show that the concurrent GET benches would not regress. Worth doing after A6,
+with the store work settled.
 
 **A6. A small hit does two `pread`s** (`read.rs` `start` reads the head, then the value is read
 separately). When the whole record fits in a chunk, read head and value in one `pread`, check,
