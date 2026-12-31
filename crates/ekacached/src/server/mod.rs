@@ -662,21 +662,27 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
             Some(Hit::Framed(f)) => {
                 ctx.hits.fetch_add(1, Ordering::Relaxed);
                 self.wr.write(&ok_len(f.len())).await?;
-                self.wr.flush().await?;
-                send_framed(self.wr.get_mut(), Arc::new(f)).await?;
+                send_framed_after(&mut self.wr, Arc::new(f)).await?;
                 return Ok(());
             }
             Some(Hit::Raw(val, n, res)) => (val, n, res),
         };
         ctx.hits.fetch_add(1, Ordering::Relaxed);
+        // ADOPTED (2026-12-31, §GET, A3): the header leaves with the first chunk, in one write,
+        // after any replies still buffered
         self.wr.write(&ok_len(val.len())).await?;
-        self.wr.flush().await?;
+        let mut first = true;
         loop {
             // ecd-store.md §Integrity: the chunk that failed the check is not sent
             if res.as_ref().is_err_and(is_crc_error) {
                 return Err(Hangup);
             }
-            self.wr.get_mut().write_all(&self.chunk[..n]).await?;
+            if first {
+                self.wr.write_through(&self.chunk[..n]).await?;
+                first = false;
+            } else {
+                self.wr.get_mut().write_all(&self.chunk[..n]).await?;
+            }
             if res.is_err() {
                 return Err(Hangup);
             }
@@ -949,6 +955,33 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
     }
 }
 
+/// Send what `wr` holds (a GET header at least) and the framed value `f`, the first `CHUNK` of
+/// it in the same write (§GET, adopted A3), the rest in `CHUNK` pieces.
+pub(crate) async fn send_framed_after<W: AsyncWrite + Unpin>(
+    wr: &mut GoBufWriter<W>,
+    f: Arc<Framed>,
+) -> io::Result<()> {
+    if let Framed::Mem(v) = &*f {
+        return wr.write_through(v).await;
+    }
+    let (buf, res) = {
+        let f = Arc::clone(&f);
+        blocking(move || {
+            let mut buf = vec![0u8; CHUNK];
+            let res = f.read_at(&mut buf, 0);
+            (buf, res)
+        })
+        .await
+        .ok_or_else(|| io::Error::other("spool read panicked"))?
+    };
+    let n = res?;
+    if n == 0 && !f.is_empty() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    wr.write_through(&buf[..n]).await?;
+    send_framed_from(wr.get_mut(), f, n as u64, buf).await
+}
+
 /// Send a framed value in `CHUNK` pieces; spool reads run off the async workers.
 pub(crate) async fn send_framed<W: tokio::io::AsyncWrite + Unpin>(
     sock: &mut W,
@@ -957,8 +990,16 @@ pub(crate) async fn send_framed<W: tokio::io::AsyncWrite + Unpin>(
     if let Framed::Mem(v) = &*f {
         return sock.write_all(v).await;
     }
-    let mut off = 0u64;
-    let mut buf = vec![0u8; CHUNK];
+    send_framed_from(sock, f, 0, vec![0u8; CHUNK]).await
+}
+
+/// The spooled framed value `f` from `off`, in `CHUNK` pieces read into `buf`.
+async fn send_framed_from<W: AsyncWrite + Unpin>(
+    sock: &mut W,
+    f: Arc<Framed>,
+    mut off: u64,
+    mut buf: Vec<u8>,
+) -> io::Result<()> {
     while off < f.len() {
         let res;
         (buf, res) = {
@@ -1181,6 +1222,15 @@ mod tests {
     /// Serve `reads` (one chunk per socket read, then EOF) on one connection at version 2:
     /// every write the connection made.
     fn serve(ctx: &Arc<Ctx>, reads: &[&[u8]]) -> Vec<Vec<u8>> {
+        serve_at(ctx, 2, reads)
+    }
+
+    /// [`serve`] at version 0 (framed values).
+    fn serve_v0(ctx: &Arc<Ctx>, reads: &[&[u8]]) -> Vec<Vec<u8>> {
+        serve_at(ctx, 0, reads)
+    }
+
+    fn serve_at(ctx: &Arc<Ctx>, ver: u32, reads: &[&[u8]]) -> Vec<Vec<u8>> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1195,7 +1245,7 @@ mod tests {
                 held: BTreeMap::new(),
                 line: Vec::new(),
                 ahead: Ahead::None,
-                ver: 2,
+                ver,
                 access: Arc::new(Access::main()),
                 query: Tracker::default(),
                 chunk: Vec::new(),
@@ -1224,6 +1274,44 @@ mod tests {
             serve(&ctx, &[b"GET k\nPUT k 3\n", b"abc"]),
             vec![b"MISS\n".to_vec(), b"OK\n".to_vec()]
         );
+    }
+
+    /// Adopted 2026-12-31 (`ecd-protocol.md` §GET, A3): a GET hit's header leaves in one write
+    /// with the first chunk of the value (and the replies before it); the rest follows in
+    /// chunks. Framed values (version 0) too.
+    #[test]
+    fn a_get_header_leaves_with_the_first_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&dir);
+        let small: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..CHUNK as u32 + 5000).map(|i| (i % 249) as u8).collect();
+        let mut req = Vec::new();
+        for (k, v) in [(&b"s"[..], &small), (b"b", &big)] {
+            req.extend_from_slice(format!("PUT {} {}\n", k[0] as char, v.len()).as_bytes());
+            req.extend_from_slice(v);
+        }
+        serve(&ctx, &[&req]);
+        let writes = serve(&ctx, &[b"PUT x 3\nabcGET s\n"]);
+        let mut want = b"OK\nOK 1000\n".to_vec();
+        want.extend_from_slice(&small);
+        assert_eq!(writes, vec![want]);
+
+        let writes = serve(&ctx, &[b"GET b\n"]);
+        let mut first = format!("OK {}\n", big.len()).into_bytes();
+        first.extend_from_slice(&big[..CHUNK]);
+        assert_eq!(writes.len(), 2);
+        assert!(
+            writes[0] == first,
+            "header and the first chunk in one write"
+        );
+        assert_eq!(writes[1], big[CHUNK..]);
+
+        // version 0: the framed value, built before the header, leaves with it
+        let writes = serve_v0(&ctx, &[b"GET s\n"]);
+        let framed = ekacache_core::frame::encode(&small).unwrap();
+        let mut want = format!("OK {}\n", framed.len()).into_bytes();
+        want.extend_from_slice(&framed);
+        assert_eq!(writes, vec![want]);
     }
 
     /// Adopted 2026-12-31 (`ecd-protocol.md` §Every hang-up): a hang-up sends the replies of the

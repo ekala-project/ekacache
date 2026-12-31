@@ -297,6 +297,7 @@ After authentication:
 
 **GET and HAS** search the namespaces in `read` order and stop at the first hit. A hit is
 sent exactly like a GET on the Unix socket: the header is flushed, then the value is copied
+(adopted 2026-12-31: the header and the first chunk in one write, ecd-protocol.md §GET)
 from the pack, checked as ecd-store.md §Integrity says (a bad record is a miss before the
 header and a hang-up after it). A copy that fails or comes up short closes the connection
 after the partial body (Q-PROTO-8): the client sees EOF before `<len>` bytes. A key longer than 4 096 bytes, or one

@@ -224,6 +224,14 @@ miss:     MISS\n
   On a miss, write `MISS\n`. On a hit, increment `hits`, write and **flush** the header
   `OK <len>\n`, then copy the value straight from the pack file to the socket (`sendfile(2)`
   via `io.Copy(*net.UnixConn, *io.SectionReader)`).
+- (Adopted 2026-12-31, `implementation/16-performance.md` §A3.) On a hit, ecd sends the header
+  `OK <len>\n` and the first chunk of the value (the chunk it read and checked before the
+  header, up to 256 KiB; the first piece of the framed value on versions 0 and 1) in **one
+  vectored write**, after any replies still buffered (§Replies and flushing), and then the rest
+  of the value in chunks. The header is never sent without the bytes that follow it in that
+  write, except where the socket takes only part of the write. The bytes and their order are
+  those of "flush the header, then copy": a client cannot tell the two apart, and a hang-up
+  after the header (Q-PROTO-8, H9) happens as before, after the first chunk.
 - If the copy fails, or ends after fewer than `<len>` bytes because the pack file is shorter
   than the index claims, the daemon hangs up **after the header and part of the body were
   sent** (`main.go:54-57`). The client then reads EOF before `<len>` bytes and treats it as a
@@ -630,7 +638,9 @@ returns an empty identity.
 
 **Current behavior**: The `OK <len>\n` header is flushed before the body is copied. If the
 pack file turns out to be shorter (truncated outside the daemon, or a lost write), the daemon
-hangs up in the middle of the body. `hits` has already been incremented.
+hangs up in the middle of the body. `hits` has already been incremented. (Since 2026-12-31 the
+header leaves in one write with the first chunk, §GET; the hang-up comes at the same point in
+the byte stream.)
 
 **Impact**: The client sees EOF in the middle of the value and falls back to compiling.
 `hits` over-counts.
