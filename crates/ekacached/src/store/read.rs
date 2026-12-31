@@ -85,7 +85,7 @@ fn block_failed(s: &Shared, key: &[u8], h: &Hash, b: &Bloc) {
 #[derive(Debug, Clone)]
 struct Check {
     store: Weak<Shared>,
-    key: Box<[u8]>,
+    key: Arc<[u8]>,
     writer: Box<[u8]>,
     loc: Loc,
     rec_off: u64,
@@ -123,7 +123,7 @@ const RUN_MAX: usize = 128 << 10;
 #[derive(Debug, Clone)]
 struct Recipe {
     store: Weak<Shared>,
-    key: Box<[u8]>,
+    key: Arc<[u8]>,
     blocks: Arc<[Blk]>,
     /// the first block none of whose bytes were delivered
     next: usize,
@@ -168,7 +168,7 @@ fn follows(a: &Blk, b: &Blk) -> bool {
 }
 
 impl Recipe {
-    fn new(store: Weak<Shared>, key: Box<[u8]>, blocks: Arc<[Blk]>) -> Recipe {
+    fn new(store: Weak<Shared>, key: Arc<[u8]>, blocks: Arc<[Blk]>) -> Recipe {
         Recipe {
             store,
             key,
@@ -462,6 +462,20 @@ impl ValueReader {
         let Src::Record { file, check, .. } = &mut self.src else {
             return Err(crc_error());
         };
+        if check.crc.is_none() && self.pos == 0 && buf.len() as u64 >= self.len {
+            match read_whole(file, check, self.len, buf) {
+                Ok(Some(true)) => {
+                    self.pos = self.len;
+                    return Ok(buf.len().min(self.len as usize));
+                }
+                Ok(Some(false)) => return Err(self.fail(None)),
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let Src::Record { file, check, .. } = &mut self.src else {
+            return Err(crc_error());
+        };
         if check.crc.is_none() {
             match start(file, check, self.len) {
                 Ok(true) => {}
@@ -522,20 +536,51 @@ fn start(file: &File, c: &mut Check, len: u64) -> io::Result<bool> {
             Err(e)
         };
     }
-    let mut fixed = [0u8; REC_HEADER];
-    fixed.copy_from_slice(&head[..REC_HEADER]);
-    let h = parse_record_header(&fixed);
+    let Some(want) = head_matches(&head, c, len) else {
+        return Ok(false);
+    };
+    c.crc = Some((Crc::new().update(&head[8..]), want));
+    Ok(true)
+}
+
+/// Does a value record's head (bytes 0 .. `25 + w + k`) match the index entry? Its CRC if so.
+fn head_matches(head: &[u8], c: &Check, len: u64) -> Option<u32> {
+    let fixed: &[u8; REC_HEADER] = head.get(..REC_HEADER)?.try_into().ok()?;
+    let h = parse_record_header(fixed);
     let ok = h.magic == MAGIC
         && h.klen as usize == c.key.len()
         && u64::from(h.vlen) == len
         && usize::from(h.wlen) == c.writer.len()
+        && head.len() == REC_HEADER + c.writer.len() + c.key.len()
         && head[REC_HEADER..REC_HEADER + c.writer.len()] == c.writer[..]
         && head[REC_HEADER + c.writer.len()..] == c.key[..];
-    if !ok {
-        return Ok(false);
+    ok.then_some(h.crc)
+}
+
+/// The first read of a value record that asks for all of it (16-performance A6): head and
+/// value in one `pread`, then the checks `start` and the reads after it would make, in the
+/// same order. `Ok(None)` if the pack is shorter than the record: the caller reads as before,
+/// so a short pack fails exactly where it did.
+fn read_whole(file: &File, c: &mut Check, len: u64, buf: &mut [u8]) -> io::Result<Option<bool>> {
+    let head_len = REC_HEADER + c.writer.len() + c.key.len();
+    let n = usize::try_from(len).unwrap_or(usize::MAX);
+    let mut rec = vec![0u8; head_len + n];
+    match file.read_exact_at(&mut rec, c.rec_off) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     }
-    c.crc = Some((Crc::new().update(&head[8..]), h.crc));
-    Ok(true)
+    let (head, value) = rec.split_at(head_len);
+    let Some(want) = head_matches(head, c, len) else {
+        return Ok(Some(false));
+    };
+    let crc = Crc::new().update(&head[8..]).update(value);
+    c.crc = Some((crc, want));
+    if crc.finish() != want {
+        return Ok(Some(false));
+    }
+    buf[..n].copy_from_slice(value);
+    Ok(Some(true))
 }
 
 impl Read for ValueReader {
@@ -686,12 +731,15 @@ pub(crate) fn contains(s: &Shared, key: &[u8]) -> bool {
 /// once; a recipe is read and checked without the lock and its blocks looked up (§Get). Does
 /// not check `closed`.
 pub(crate) fn get(s: &Arc<Shared>, key: &[u8]) -> Option<ValueReader> {
-    let (l, file, writer, rec_off) = {
+    let (ikey, l, file, writer, rec_off) = {
         let inner = s.read();
-        let l = *inner.index.get(key)?;
+        // the index's own key, shared rather than copied (16-performance A4)
+        let (ikey, l) = inner.index.get_key_value(key)?;
+        let l = *l;
         let p = inner.packs.get(&l.pack)?;
         s.touch(p);
         (
+            Arc::clone(ikey),
             l,
             Arc::clone(&p.file),
             Box::<[u8]>::from(inner.writer(l.writer)),
@@ -708,7 +756,7 @@ pub(crate) fn get(s: &Arc<Shared>, key: &[u8]) -> Option<ValueReader> {
                 off: u64::from(l.off),
                 check: Check {
                     store: Arc::downgrade(s),
-                    key: key.into(),
+                    key: Arc::clone(&ikey),
                     writer,
                     loc: l,
                     rec_off,
@@ -722,7 +770,7 @@ pub(crate) fn get(s: &Arc<Shared>, key: &[u8]) -> Option<ValueReader> {
         len: total,
         pos: 0,
         bad: false,
-        src: Src::Blocks(Recipe::new(Arc::downgrade(s), key.into(), blocks.into())),
+        src: Src::Blocks(Recipe::new(Arc::downgrade(s), ikey, blocks.into())),
     })
 }
 
@@ -810,7 +858,7 @@ mod tests {
     }
 
     fn reader(blks: &[Blk]) -> Recipe {
-        Recipe::new(Weak::new(), b"k".to_vec().into(), blks.into())
+        Recipe::new(Weak::new(), Arc::from(&b"k"[..]), blks.into())
     }
 
     /// Read `bs` to the end, or to its first failure, `step` bytes at a time: the bytes and the

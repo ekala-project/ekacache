@@ -831,6 +831,55 @@ fn a_corrupt_value_fails_its_read_and_drops_the_entry() {
     assert_eq!(s.crc_errors(), 1);
 }
 
+// §Integrity when one read asks for a whole value record (16-performance A6: head and value in
+// one pread): a good record is delivered whole; a bad value or a bad head fails that read,
+// delivering nothing, and drops the entry; a pack cut short is read as before (the bytes there,
+// then the failure), as reading piece by piece does
+#[test]
+fn a_whole_value_read_checks_as_piecewise_reads_do() {
+    for mangle in ["none", "value", "head", "short"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = config(vec![tier(dir.path(), 0)], 1 << 20);
+        let s = Store::open(cfg).unwrap();
+        putb(&s, b"k", &[7; 100]);
+        s.close().unwrap();
+        drop(s);
+        let path = p(dir.path(), "000001.pack");
+        let mut pack = std::fs::read(&path).unwrap();
+        match mangle {
+            "value" => pack[26 + 50] ^= 1,
+            "head" => pack[25] = b'j',
+            _ => {}
+        }
+        std::fs::write(&path, &pack).unwrap();
+        let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+        let s = Store::open(cfg).unwrap();
+        if mangle == "short" {
+            // cut after load, so the entry is indexed
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(26 + 60).unwrap();
+        }
+        let mut r = s.get(b"k").unwrap();
+        let mut buf = [0u8; 4096];
+        if mangle == "short" {
+            // the bytes there are delivered, as before, and the read after them fails
+            assert_eq!(r.read(&mut buf).unwrap(), 60);
+        }
+        match (mangle, r.read(&mut buf)) {
+            ("none", Ok(n)) => {
+                assert_eq!(&buf[..n], &[7; 100][..]);
+                assert_eq!(r.read(&mut buf).unwrap(), 0);
+            }
+            (_, Err(e)) => {
+                assert!(ekacached::store::is_crc_error(&e), "{mangle}: {e}");
+                assert!(logged(&cap, "crc k: mismatch in pack 000001"), "{mangle}");
+                assert!(s.get(b"k").is_none(), "{mangle}");
+            }
+            (m, Ok(n)) => panic!("{m}: read {n} bytes"),
+        }
+    }
+}
+
 #[test]
 fn close_waits_for_outstanding_reservations() {
     let dir = tempfile::tempdir().unwrap();
