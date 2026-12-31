@@ -235,7 +235,10 @@ client-chosen, so keep the hasher seeded.
 
 **D5. Cold IDS hashes files one at a time** in one blocking call (`server/mod.rs`,
 `identity.rs`). Hashing the batch on a few threads keeps the answer order and the output.
-`hash_reader` also zero-fills a 64 KiB buffer per file. `daemon/ids/100-cold`: 1.3 ms.
+`hash_reader` also zero-fills a 64 KiB buffer per file. `daemon/ids/100-cold`: 1.3 ms. **Done
+(2026-12-31):** `Identities::of_many` answers a batch in turn for 200 µs (a warm batch never
+gets further) and shares the rest among up to four threads, answers in order; files are hashed
+through a per-thread buffer.
 
 **D6. The central server re-frames every GET hit** at zstd level 1 (`net/mod.rs`,
 `framing::frame_value`: `framing/frame_value/1M` takes 5.8 ms). An LRU of framed bytes keyed

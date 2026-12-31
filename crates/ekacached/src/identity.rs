@@ -17,18 +17,60 @@
 //! roots' (device, inode, ctime ns). While those are unchanged, a lookup answers from the memo
 //! with one `lstat` per root: no path walk, no open, no read. Everything else takes the full
 //! algorithm, as before.
+//!
+//! `implementation/16-performance.md` §D5 (no behaviour change): a batch of paths is answered
+//! in order, the first ones in turn; once that has taken [`SERIAL_BUDGET`], the rest are shared
+//! among up to [`IDS_THREADS`] threads and the answers put back in order. Files are hashed
+//! through a per-thread 64 KiB buffer, zero-filled once per thread rather than per file.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use ekacache_core::hasher::{Digest, Hasher};
 
 use crate::gofs;
 use crate::gopath;
 
 /// `C:` and 32 hex digits.
 pub const ID_LEN: usize = 34;
+
+/// §D5: how long a batch is answered on one thread before the rest is spread out. Memo hits
+/// and trusted roots take a microsecond or two each, so a warm batch never leaves this.
+const SERIAL_BUDGET: Duration = Duration::from_micros(200);
+/// §D5: most threads hashing one batch.
+pub const IDS_THREADS: usize = 4;
+
+thread_local! {
+    /// §D5: the read buffer of [`hash_file`], one per thread.
+    static HASH_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 1 << 16]);
+}
+
+/// `HashOf` over the first `want` bytes of `f`, and how many there were: the bytes and digest of
+/// `ekacache_core::hasher::hash_reader`, through the thread's buffer.
+fn hash_file(f: &File, want: u64) -> std::io::Result<(Digest, u64)> {
+    HASH_BUF.with_borrow_mut(|buf| {
+        let mut r = f.take(want);
+        let mut h = Hasher::new();
+        let mut total = 0u64;
+        loop {
+            match r.read(buf) {
+                Ok(0) => return Ok((h.finish(), total)),
+                Ok(n) => {
+                    h.update(&buf[..n]);
+                    total += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
 
 /// What guards a memo entry (Q-ID-3: no device, no ctime).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +146,40 @@ impl Identities {
         self.lookup(path).map(|id| id.to_vec()).unwrap_or_default()
     }
 
+    /// [`Identities::of`] for every path, in order (§D5): in turn for [`SERIAL_BUDGET`], then
+    /// the rest on up to [`IDS_THREADS`] threads.
+    pub fn of_many(&self, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let start = Instant::now();
+        let mut out = Vec::with_capacity(paths.len());
+        let mut i = 0;
+        while i < paths.len() && (i == 0 || start.elapsed() < SERIAL_BUDGET) {
+            out.push(self.of(&paths[i]));
+            i += 1;
+        }
+        let rest = &paths[i..];
+        let threads = IDS_THREADS.min(rest.len() / 2);
+        if threads < 2 {
+            out.extend(rest.iter().map(|p| self.of(p)));
+            return out;
+        }
+        let next = AtomicUsize::new(0);
+        let answers = Mutex::new(vec![Vec::new(); rest.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let j = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(p) = rest.get(j) else { return };
+                        let id = self.of(p);
+                        answers.lock().unwrap_or_else(PoisonError::into_inner)[j] = id;
+                    }
+                });
+            }
+        });
+        out.extend(answers.into_inner().unwrap_or_else(PoisonError::into_inner));
+        out
+    }
+
     fn lookup(&self, path: &[u8]) -> Option<[u8; ID_LEN]> {
         if !path.starts_with(&self.store) || gopath::clean(path) != path {
             return None;
@@ -154,7 +230,7 @@ impl Identities {
                 // exactly st_size bytes: a file that grew is hashed up to the stat size, one
                 // that shrank reads short and has no identity
                 let want = u64::try_from(stamp.size).ok()?;
-                let (digest, n) = ekacache_core::hasher::hash_reader(&mut (&f).take(want)).ok()?;
+                let (digest, n) = hash_file(&f, want).ok()?;
                 if n != want {
                     return None;
                 }
