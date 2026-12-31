@@ -885,7 +885,10 @@ that is `rustc` and exactly six ASCII letters or digits (§Additional uncacheabl
 4. Should `r/` be cleared, or ignored, when a later run under the same k2 succeeds (Q-CC-5)?
    Today that cannot happen without eviction, because the failure is replayed.
 5. C23 `#embed`: do GCC 15 and clang 19+ list embedded files in the depfile? If not, sources
-   that use `#embed` need a rule like Q-CC-12. Verify before the Rust port ships.
+   that use `#embed` need a rule like Q-CC-12. **Answered 2026-12-31:** yes. GCC 15.3 lists
+   the file as written and clang 20.1 by its absolute path, so an embedded file is an input
+   like a header (test `cc_mode::embed_is_an_input`). `__has_embed` is like `__has_include`:
+   clang lists a file it found and GCC does not, and neither lists a missing one (Q-KEY-6).
 6. The rule D patterns come from known tool behaviour, not from traces of real builds. A survey
    of `EKACACHE_LOG` output across nixpkgs (sources whose k1 never hits) would confirm or extend the
    list.

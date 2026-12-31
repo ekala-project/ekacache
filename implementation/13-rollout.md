@@ -91,4 +91,5 @@ Items deliberately left for later:
 - [ ] Proposed changes still awaiting sign-off (`behaviors/README.md §Proposed changes`).
   None is implemented. Revisit after P10, when the difftest suite makes each one cheap to
   evaluate.
-- [ ] Confirm the C23 `#embed` depfile behaviour (P5 probe), and update `ec-cc-mode.md`.
+- [x] Confirm the C23 `#embed` depfile behaviour (P5 probe), and update `ec-cc-mode.md`
+  (2026-12-31: both compilers list it; `cc_mode::embed_is_an_input`).
