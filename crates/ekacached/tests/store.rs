@@ -1,6 +1,7 @@
 //! Store behaviour beyond the ported Go tests (`ecd-store.md`; implementation/04 §Tests): the
 //! adopted changes (Q-STORE-1 sorted hints, Q-STORE-2 empty packs, Q-STORE-5 kick at start,
-//! Q-STORE-7 copy path), the loader quirks (Q-STORE-4, Q-STORE-9, duplicate ids), recency, put
+//! Q-STORE-7 copy path, Q-STORE-3 and Q-STORE-9 pack names), the loader quirks (Q-STORE-4,
+//! duplicate ids), recency, put
 //! validation and error texts, and the manual demoter the Quint replay drives.
 
 // helpers outside #[test] fns: a panic is the failure report
@@ -290,40 +291,61 @@ fn duplicate_id_in_slower_tier_is_deleted() {
     assert_eq!(read(&s, b"k").as_deref(), Some(&b"v"[..]));
 }
 
-// Q-STORE-4: a pack that cannot be loaded is logged and skipped, and its id does not count;
-// Q-STORE-9: names parse loosely but `load` opens the canonical name; Q-STORE-3: seven digits
-// are ignored silently
+// Q-STORE-4: a pack that cannot be loaded is logged and skipped, and its id does not count
 #[test]
 fn loader_quirks() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(p(dir.path(), "000009.pack")).unwrap();
-    std::fs::write(p(dir.path(), "42.pack"), record(b"loose", b"1")).unwrap();
-    std::fs::write(p(dir.path(), "1000000.pack"), record(b"seven", b"1")).unwrap();
     let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
     let path = |n: &str| p(dir.path(), n).display().to_string();
     assert_eq!(
         cap.strings(),
-        [
-            format!(
-                "pack 000009: open {}: is a directory (skipped)",
-                path("000009.pack")
-            ),
-            format!(
-                "pack 000042: open {}: no such file or directory (skipped)",
-                path("000042.pack")
-            ),
-        ]
+        [format!(
+            "pack 000009: open {}: is a directory (skipped)",
+            path("000009.pack")
+        )]
     );
-    assert!(read(&s, b"loose").is_none() && read(&s, b"seven").is_none());
     assert_eq!(s.snapshot().active, 1);
-    assert!(p(dir.path(), "42.pack").exists() && p(dir.path(), "1000000.pack").exists());
 }
 
-// Q-STORE-9: a stray name for a loaded id is a "duplicate": it goes, and so does the live
-// pack's hint; the next start scans the pack instead
+// adopted Q-STORE-3 (2026-12-31): a pack id of seven digits is loaded, counted and read, and the
+// next pack follows it
 #[test]
-fn stray_name_deletes_live_hint() {
+fn pack_ids_above_999_999_are_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(p(dir.path(), "1000000.pack"), record(b"seven", b"1")).unwrap();
+    let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert!(cap.lines().is_empty());
+    assert_eq!(read(&s, b"seven").as_deref(), Some(&b"1"[..]));
+    let snap = s.snapshot();
+    assert_eq!(snap.active, 1_000_001);
+    assert!(snap.packs[&1_000_000].sealed);
+    putb(&s, b"eight", b"2");
+    s.close().unwrap();
+    assert_eq!(
+        names(dir.path()),
+        [
+            "1000000.hint",
+            "1000000.pack",
+            "1000001.hint",
+            "1000001.pack"
+        ]
+    );
+    // and again from the hints
+    let (cfg, _cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
+    let s = Store::open(cfg).unwrap();
+    assert_eq!(read(&s, b"seven").as_deref(), Some(&b"1"[..]));
+    assert_eq!(read(&s, b"eight").as_deref(), Some(&b"2"[..]));
+    assert_eq!(s.snapshot().active, 1_000_002);
+}
+
+// adopted Q-STORE-9 (2026-12-31): a name that is not exactly `%06d.pack` of an id is a foreign
+// file: it is not loaded, not deleted, does not count for the next id, and the live pack's hint
+// stays
+#[test]
+fn foreign_pack_names_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(p(dir.path(), "000005.pack"), record(b"k", b"v")).unwrap();
     std::fs::write(
@@ -331,12 +353,28 @@ fn stray_name_deletes_live_hint() {
         hint_file(&[hint_entry(b"k", 1, 0)]),
     )
     .unwrap();
-    std::fs::write(p(dir.path(), "5.pack"), b"junk").unwrap();
+    let foreign = [
+        "5.pack",
+        " 00005.pack",
+        "0000005.pack",
+        "000005.pack.pack",
+        "0000099.pack",
+        "4294967296.pack",
+    ];
+    for f in foreign {
+        std::fs::write(p(dir.path(), f), record(b"stray", b"x")).unwrap();
+    }
     let (cfg, cap) = config(vec![tier(dir.path(), 0)], 1 << 20);
     let s = Store::open(cfg).unwrap();
     assert!(cap.lines().is_empty());
     assert_eq!(read(&s, b"k").as_deref(), Some(&b"v"[..]));
-    assert_eq!(names(dir.path()), ["000005.pack", "000006.pack"]);
+    assert!(read(&s, b"stray").is_none());
+    assert_eq!(s.snapshot().active, 6);
+    s.close().unwrap();
+    let mut want: Vec<String> = foreign.iter().map(|f| (*f).to_owned()).collect();
+    want.extend(["000005.hint".into(), "000005.pack".into()]);
+    want.sort();
+    assert_eq!(names(dir.path()), want);
 }
 
 // recency: `used` moves on every Get, the mtime at most every touchEvery
