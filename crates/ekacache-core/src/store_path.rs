@@ -58,23 +58,34 @@ fn is_store_hash(t: &[u8]) -> bool {
 
 /// `MaskHashes(text)` (`store.cc:61-72`): every `STORE/<32 base-32 chars>-` becomes
 /// `STORE/*-`; scanning resumes at `h + 1` in the modified text.
+///
+/// Built in one pass (C1). After a hit, `h + 1` in the modified text is `h + 32` in the
+/// original, right after the hash; a base-32 hash holds no `/`, and every match of `STORE/`
+/// starts with one, so nothing is skipped that legacy's rescan could match.
 #[must_use]
 pub fn mask_hashes(text: &[u8]) -> Vec<u8> {
-    let mut prefix = STORE_DIR.to_vec();
+    let mut prefix = Vec::with_capacity(STORE_DIR.len() + 1);
+    prefix.extend_from_slice(STORE_DIR);
     prefix.push(b'/');
-    let mut t = text.to_vec();
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
     let mut pos = 0;
-    while let Some(hit) = find_from(&t, &prefix, pos) {
+    while let Some(hit) = find_from(text, &prefix, pos) {
         let h = hit + prefix.len();
-        if t.len() > h + STORE_HASH_LENGTH
-            && t[h + STORE_HASH_LENGTH] == b'-'
-            && is_store_hash(&t[h..h + STORE_HASH_LENGTH])
+        if text.len() > h + STORE_HASH_LENGTH
+            && text[h + STORE_HASH_LENGTH] == b'-'
+            && is_store_hash(&text[h..h + STORE_HASH_LENGTH])
         {
-            t.splice(h..h + STORE_HASH_LENGTH, [b'*']);
+            out.extend_from_slice(&text[copied..h]);
+            out.push(b'*');
+            copied = h + STORE_HASH_LENGTH;
+            pos = copied;
+        } else {
+            pos = h + 1;
         }
-        pos = h + 1;
     }
-    t
+    out.extend_from_slice(&text[copied..]);
+    out
 }
 
 /// `MaskRandomNames`: cmake's `TryCompile-XXXXXX` and `cmTC_xxxxx` scratch names get one fixed
@@ -348,15 +359,25 @@ impl Store {
         }
         let mut t = mask_hashes(text);
         for (masked, real) in &self.roots {
+            // one pass per root (C1): the scan resumes at the end of the masked root, hit or
+            // not, so it never looks at the text it put in
+            let mut out: Option<Vec<u8>> = None;
+            let mut copied = 0;
             let mut pos = 0;
             while let Some(hit) = find_from(&t, masked, pos) {
                 let end = hit + masked.len();
+                pos = end;
                 if end < t.len() && t[end] != b'/' && !PATH_ENDS.contains(&t[end]) {
-                    pos = end;
                     continue;
                 }
-                t.splice(hit..end, real.iter().copied());
-                pos = hit + real.len();
+                let o = out.get_or_insert_with(|| Vec::with_capacity(t.len()));
+                o.extend_from_slice(&t[copied..hit]);
+                o.extend_from_slice(real);
+                copied = end;
+            }
+            if let Some(mut o) = out {
+                o.extend_from_slice(&t[copied..]);
+                t = o;
             }
         }
         Cow::Owned(t)
@@ -480,6 +501,101 @@ mod tests {
     /// The vectors below spell `/nix/store`; they hold only for the default `EKACACHE_STORE_DIR`.
     fn default_store_dir() -> bool {
         STORE_DIR == b"/nix/store"
+    }
+
+    /// `mask_hashes` before C1: a `splice` per hit.
+    fn mask_hashes_spliced(text: &[u8]) -> Vec<u8> {
+        let mut prefix = STORE_DIR.to_vec();
+        prefix.push(b'/');
+        let mut t = text.to_vec();
+        let mut pos = 0;
+        while let Some(hit) = find_from(&t, &prefix, pos) {
+            let h = hit + prefix.len();
+            if t.len() > h + STORE_HASH_LENGTH
+                && t[h + STORE_HASH_LENGTH] == b'-'
+                && is_store_hash(&t[h..h + STORE_HASH_LENGTH])
+            {
+                t.splice(h..h + STORE_HASH_LENGTH, *b"*");
+            }
+            pos = h + 1;
+        }
+        t
+    }
+
+    /// `resolve_all` before C1, content mode.
+    fn resolve_all_spliced(st: &Store, text: &[u8]) -> Vec<u8> {
+        let mut t = mask_hashes_spliced(text);
+        for (masked, real) in &st.roots {
+            let mut pos = 0;
+            while let Some(hit) = find_from(&t, masked, pos) {
+                let end = hit + masked.len();
+                if end < t.len() && t[end] != b'/' && !PATH_ENDS.contains(&t[end]) {
+                    pos = end;
+                    continue;
+                }
+                t.splice(hit..end, real.iter().copied());
+                pos = hit + real.len();
+            }
+        }
+        t
+    }
+
+    /// Text made of pieces that hit every branch: store prefixes, hashes (valid, short, with
+    /// an `e`), masked roots, path ends and stray bytes.
+    fn store_text() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        let piece = prop_oneof![
+            Just([STORE_DIR, b"/"].concat()),
+            Just(STORE_DIR.to_vec()),
+            Just(b"0123456789abcdfghijklmnpqrsvwxyz".to_vec()),
+            Just(b"1123456789abcdfghijklmnpqrsvwxy".to_vec()),
+            Just(b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_vec()),
+            Just([STORE_DIR, b"/*-zlib"].concat()),
+            Just([STORE_DIR, b"/*-zlib-ng"].concat()),
+            Just([STORE_DIR, b"/*-pkg"].concat()),
+            Just(b"-zlib".to_vec()),
+            Just(b"-pkg".to_vec()),
+            proptest::collection::vec(
+                prop_oneof![
+                    Just(b'-'),
+                    Just(b'/'),
+                    Just(b'*'),
+                    Just(b' '),
+                    Just(b':'),
+                    Just(b'\n'),
+                    Just(b'x'),
+                    Just(b'a'),
+                    any::<u8>()
+                ],
+                0..4
+            ),
+        ];
+        proptest::collection::vec(piece, 0..24).prop_map(|v| v.concat())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn mask_hashes_matches_splicing(text in store_text()) {
+            proptest::prop_assert_eq!(mask_hashes(&text), mask_hashes_spliced(&text));
+        }
+
+        #[test]
+        fn resolve_all_matches_splicing(text in store_text()) {
+            let roots = [
+                [STORE_DIR, b"/1123456789abcdfghijklmnpqrsvwxyz-zlib/include"].concat(),
+                [STORE_DIR, b"/2123456789abcdfghijklmnpqrsvwxyz-zlib-ng"].concat(),
+                [STORE_DIR, b"/3123456789abcdfghijklmnpqrsvwxyz-zlib"].concat(),
+            ];
+            let roots = roots
+                .iter()
+                .map(|r| String::from_utf8(r.clone()).unwrap())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let out = s([STORE_DIR, b"/0123456789abcdfghijklmnpqrsvwxyz-pkg"].concat());
+            let st = content_store(&[("out", &out), ("EKACACHE_STORE_ROOTS", &roots)]);
+            proptest::prop_assert_eq!(st.roots.len(), 3);
+            proptest::prop_assert_eq!(st.resolve_all(&text).into_owned(), resolve_all_spliced(&st, &text));
+        }
     }
 
     #[test]
