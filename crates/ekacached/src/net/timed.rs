@@ -1,5 +1,7 @@
 //! A stream whose reads and writes fail with `TimedOut` when they make no progress for a while
-//! (`behaviors/ecd-remote.md` §Limits and timeouts).
+//! (`behaviors/ecd-remote.md` §Limits and timeouts; adopted Q-PROTO-9, `ecd-protocol.md`
+//! §Limits and timeouts, for the halves of a Unix socket, where the read timeout can also be
+//! off: a connection that holds a slot, or waits for one, has none).
 //!
 //! It sits under TLS, so every byte the TLS layer waits for is covered. The read timeout is
 //! shared with the connection, which switches it between the idle timeout (waiting for a
@@ -14,7 +16,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -29,16 +31,23 @@ pub struct ReadTimeout(Arc<Shared>);
 
 #[derive(Debug)]
 struct Shared {
+    /// [`OFF`]: no read timeout
     ms: AtomicU64,
     /// bumped by every `set`
     epoch: AtomicU64,
+    /// a read or write of the stream timed out
+    fired: AtomicBool,
 }
+
+/// `Shared::ms` when reads have no timeout.
+const OFF: u64 = u64::MAX;
 
 impl ReadTimeout {
     pub fn new(d: Duration) -> ReadTimeout {
         ReadTimeout(Arc::new(Shared {
             ms: AtomicU64::new(ms(d)),
             epoch: AtomicU64::new(0),
+            fired: AtomicBool::new(false),
         }))
     }
 
@@ -47,17 +56,31 @@ impl ReadTimeout {
         self.0.epoch.fetch_add(1, Ordering::Release);
     }
 
-    fn get(&self) -> (Duration, u64) {
+    /// No read timeout until the next [`ReadTimeout::set`]; a read already pending stops
+    /// being timed.
+    pub fn off(&self) {
+        self.0.ms.store(OFF, Ordering::Relaxed);
+        self.0.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Did a read or write of a stream with this timeout time out?
+    pub fn fired(&self) -> bool {
+        self.0.fired.load(Ordering::Relaxed)
+    }
+
+    fn fire(&self) {
+        self.0.fired.store(true, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> (Option<Duration>, u64) {
         let epoch = self.0.epoch.load(Ordering::Acquire);
-        (
-            Duration::from_millis(self.0.ms.load(Ordering::Relaxed)),
-            epoch,
-        )
+        let ms = self.0.ms.load(Ordering::Relaxed);
+        ((ms != OFF).then(|| Duration::from_millis(ms)), epoch)
     }
 }
 
 fn ms(d: Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(d.as_millis()).unwrap_or(OFF).min(OFF - 1)
 }
 
 /// `S` with no-progress timeouts.
@@ -91,14 +114,17 @@ impl<S> Timed<S> {
     /// A pending read is timed from now (reset, not dropped, so its waker stays registered).
     fn restart_read(&mut self) {
         if let Some(s) = &mut self.rsleep {
-            let (d, _) = self.read_timeout.get();
-            s.as_mut().reset(tokio::time::Instant::now() + d);
+            match self.read_timeout.get() {
+                (Some(d), _) => s.as_mut().reset(tokio::time::Instant::now() + d),
+                (None, _) => self.rsleep = None,
+            }
         }
     }
 }
 
 fn timed_out() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "no progress")
+    // Go's text for a deadline that passed (`os.ErrDeadlineExceeded`), as a PUT body read logs it
+    io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")
 }
 
 /// `Ready(Err(TimedOut))` once the sleep armed at the first `Pending` has fired.
@@ -129,7 +155,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Timed<S> {
                     this.rsleep = None;
                     this.repoch = epoch;
                 }
+                let Some(d) = d else {
+                    return Poll::Pending;
+                };
                 if expired(&mut this.rsleep, d, cx) {
+                    this.read_timeout.fire();
                     Poll::Ready(Err(timed_out()))
                 } else {
                     Poll::Pending
@@ -156,6 +186,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             }
             Poll::Pending => {
                 if expired(&mut this.wsleep, this.write_timeout, cx) {
+                    this.read_timeout.fire();
                     Poll::Ready(Err(timed_out()))
                 } else {
                     Poll::Pending
@@ -180,6 +211,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             }
             Poll::Pending => {
                 if expired(&mut this.wsleep, this.write_timeout, cx) {
+                    this.read_timeout.fire();
                     Poll::Ready(Err(timed_out()))
                 } else {
                     Poll::Pending
@@ -201,6 +233,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Timed<S> {
             }
             Poll::Pending => {
                 if expired(&mut this.wsleep, this.write_timeout, cx) {
+                    this.read_timeout.fire();
                     Poll::Ready(Err(timed_out()))
                 } else {
                     Poll::Pending

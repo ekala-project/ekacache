@@ -295,7 +295,8 @@ A chmod failure is fatal, although the socket is already bound.
 ### Q-DAEMON-5: Any accept error shuts the daemon down cleanly (adopted 2026-11-30)
 
 **Current behavior**: The accept loop `break`s on any error. If the process runs out of file
-descriptors (`EMFILE`), which is reachable through unbounded idle connections (Q-PROTO-9), the
+descriptors (`EMFILE`), which is reachable through unbounded idle connections (Q-PROTO-9,
+adopted 2026-12-31: now capped), the
 daemon seals its pack, removes the socket and **exits 0**.
 
 **Impact**: A local user who passes `allowed()` can stop the daemon, and a supervisor that

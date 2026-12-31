@@ -21,6 +21,11 @@
 //!
 //! Adopted Q-PROTO-2 (2026-12-31, §PUT, §STATS): `puts` counts the PUTs answered `OK`.
 //!
+//! Adopted Q-PROTO-9 (2026-12-31, §Limits and timeouts): the local sockets share a connection
+//! cap ([`Ctx::limits`]; over it a connection is closed at accept), and each connection's halves
+//! sit in [`Timed`], whose read timeout is the idle one between requests while no slot token is
+//! held, off while one is held or a `SLOT` waits, and the I/O one inside a request.
+//!
 //! Adopted 2026-12-08 (§PUT, §STATS, `ecd-store.md` §Put queue): a PUT is answered once its
 //! body is read and queued, and the store's queue workers store it afterwards; STATS first
 //! waits for the PUTs queued before it.
@@ -41,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use ekacache_core::cost;
 use ekacache_core::wire::{self, Request};
@@ -51,10 +56,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::backoff::{self, Backoff};
+use crate::config::LocalLimits;
 use crate::framing::{self, Framed};
 use crate::goerr::GoErr;
 use crate::identity::Identities;
 use crate::log::Logger;
+use crate::net::timed::{ReadTimeout, Timed};
 use crate::peer::Auth;
 use crate::queries::{Queries, Tracker};
 use crate::slots::{Acquire, Slots};
@@ -131,6 +138,31 @@ pub struct Ctx {
     puts_denied: AtomicI64,
     /// §Query outcomes, over every local socket
     pub queries: Queries,
+    /// adopted Q-PROTO-9: the cap and timeouts of every local socket
+    pub limits: LocalLimits,
+    /// connections open on the local sockets, from accept to close
+    conns: AtomicUsize,
+    /// connections closed at accept by the cap
+    refused: AtomicI64,
+    /// connections closed by a timeout
+    timeouts: AtomicI64,
+}
+
+/// The local sockets' connection figures (`ecd-remote.md` §Metrics, adopted Q-PROTO-9).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConnFigures {
+    pub open: i64,
+    pub refused: i64,
+    pub timeouts: i64,
+}
+
+/// One open local connection, counted in [`Ctx::conns`] until dropped.
+struct LocalConn(Arc<Ctx>);
+
+impl Drop for LocalConn {
+    fn drop(&mut self) {
+        self.0.conns.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Ctx {
@@ -149,6 +181,19 @@ impl Ctx {
             puts: AtomicI64::new(0),
             puts_denied: AtomicI64::new(0),
             queries: Queries::default(),
+            limits: LocalLimits::default(),
+            conns: AtomicUsize::new(0),
+            refused: AtomicI64::new(0),
+            timeouts: AtomicI64::new(0),
+        }
+    }
+
+    /// Open, refused and timed-out connections of the local sockets.
+    pub fn conn_figures(&self) -> ConnFigures {
+        ConnFigures {
+            open: self.conns.load(Ordering::SeqCst) as i64,
+            refused: self.refused.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
         }
     }
 
@@ -222,7 +267,19 @@ pub async fn accept_loop_with(
         match res {
             Ok((stream, _)) => {
                 backoff.reset();
-                tokio::spawn(serve_conn_with(stream, Arc::clone(ctx), Arc::clone(access)));
+                // ADOPTED Q-PROTO-9: over the cap, closed at once, before the peer check
+                if ctx.conns.load(Ordering::SeqCst) >= ctx.limits.max_connections as usize {
+                    ctx.refused.fetch_add(1, Ordering::Relaxed);
+                    drop(stream);
+                    continue;
+                }
+                ctx.conns.fetch_add(1, Ordering::SeqCst);
+                let count = LocalConn(Arc::clone(ctx));
+                let (ctx, access) = (Arc::clone(ctx), Arc::clone(access));
+                tokio::spawn(async move {
+                    serve_conn_with(stream, ctx, access).await;
+                    drop(count);
+                });
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNABORTED | libc::EINTR)) => {}
             Err(e) => {
@@ -275,10 +332,15 @@ pub async fn serve_conn_with(mut stream: UnixStream, ctx: Arc<Ctx>, access: Arc<
     // borrowed halves: dropping them does not `shutdown(SHUT_WR)` first, so the peer sees the
     // same close as from Go
     let (r, w) = stream.split();
+    // ADOPTED Q-PROTO-9: no-progress timeouts on both halves; `request` sets the read one
+    let rto = ReadTimeout::new(ctx.limits.idle_timeout);
+    let r = Timed::new(r, rto.clone(), ctx.limits.io_timeout);
+    let w = Timed::new(w, rto.clone(), ctx.limits.io_timeout);
     let mut conn = Conn {
         ctx: &ctx,
         rd: LineReader::new(r),
         wr: GoBufWriter::new(w),
+        rto: rto.clone(),
         held: BTreeMap::new(),
         line: Vec::new(),
         ahead: Ahead::None,
@@ -288,6 +350,9 @@ pub async fn serve_conn_with(mut stream: UnixStream, ctx: Arc<Ctx>, access: Arc<
         chunk: Vec::new(),
     };
     let Hangup = conn.run().await;
+    if rto.fired() {
+        ctx.timeouts.fetch_add(1, Ordering::Relaxed);
+    }
     conn.query.settle(&ctx.queries);
     for (build, n) in std::mem::take(&mut conn.held) {
         for _ in 0..n {
@@ -323,11 +388,19 @@ impl SockNames for ReadHalf<'_> {
     }
 }
 
+impl<R: SockNames> SockNames for Timed<R> {
+    fn unix(&self) -> Option<&UnixStream> {
+        self.get_ref().unix()
+    }
+}
+
 /// A connection over the read half `R` and write half `W` of its socket.
 struct Conn<'a, R, W> {
     ctx: &'a Arc<Ctx>,
     rd: LineReader<R>,
     wr: GoBufWriter<W>,
+    /// the read timeout of the stream under `rd` (adopted Q-PROTO-9)
+    rto: ReadTimeout,
     /// serve()'s `held`: tokens per build this connection owns (sorted for the release order)
     held: BTreeMap<Vec<u8>, u64>,
     line: Vec<u8>,
@@ -393,7 +466,18 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
     /// before the read would wait for the socket.
     async fn request(&mut self, first: bool) -> Result<(), Hangup> {
         self.flush_before_wait().await?;
+        // ADOPTED Q-PROTO-9 (§Limits and timeouts): idle while nothing of the line is here and
+        // no slot token is held, no timeout while one is, I/O for the rest of a line
+        let limits = &self.ctx.limits;
+        if self.rd.buffered() > 0 {
+            self.rto.set(limits.io_timeout);
+        } else if self.held.is_empty() {
+            self.rto.set(limits.idle_timeout);
+        } else {
+            self.rto.off();
+        }
         let line = self.rd.read_line().await?;
+        self.rto.set(self.ctx.limits.io_timeout);
         self.line.clear();
         self.line.extend_from_slice(line);
         let line = std::mem::take(&mut self.line);
@@ -943,6 +1027,8 @@ impl<R: AsyncRead + Unpin + SockNames, W: AsyncWrite + Unpin> Conn<'_, R, W> {
         if self.wr.flush().await.is_err() {
             return !self.ctx.slots.cancel(ticket.id);
         }
+        // ADOPTED Q-PROTO-9: a SLOT in the queue waits with no read timeout
+        self.rto.off();
         tokio::select! {
             biased;
             r = &mut ticket.ready => r.is_ok(),
@@ -1116,6 +1202,7 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use tokio::io::ReadBuf;
 
@@ -1242,6 +1329,7 @@ mod tests {
                 ctx,
                 rd: LineReader::new(Script(reads.iter().map(|r| r.to_vec()).collect())),
                 wr: GoBufWriter::new(w),
+                rto: ReadTimeout::new(Duration::from_secs(1)),
                 held: BTreeMap::new(),
                 line: Vec::new(),
                 ahead: Ahead::None,

@@ -25,7 +25,8 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 ## Connection lifecycle
 
 1. The daemon accepts a connection and starts one goroutine (`serve`) for it. It sets no
-   limit on the number of connections and no read or write timeouts.
+   limit on the number of connections and no read or write timeouts. (Adopted Q-PROTO-9,
+   2026-12-31: ecd has a connection cap and timeouts, §Limits and timeouts.)
 2. **Peer check.** `allowed(conn)` runs before anything is read (`main.go:96`). If it fails,
    the daemon closes the connection without sending a byte or writing a log line. The rules
    are in [ecd-daemon.md §Peer authentication](ecd-daemon.md#peer-authentication).
@@ -41,6 +42,51 @@ reproduce it unless the maintainer accepts the recommendation in the matching Qu
 
 "Hang up" below means that `serve` returns: the connection is closed, step 5 runs, and no
 further bytes are sent. Nothing is logged unless stated otherwise.
+
+### Limits and timeouts (adopted Q-PROTO-9, 2026-12-31)
+
+The values come from the config's `local` section
+([ecd-remote.md §Local sockets and namespaces](ecd-remote.md#local-sockets-and-namespaces-adopted-2026-12-23), §Config). Without
+`EKACACHED_CONFIG`, or without the fields, the defaults below apply. They cover every Unix
+socket of the local role together, and they are read at startup only (`local` is not
+reloaded, ecd-remote.md §Reload).
+
+- **Connection cap** (`max_connections`, default 8 192). A connection counts from its accept
+  until it is closed. When that many are open on the local role's sockets, a new connection
+  is accepted and closed at once, before the peer check, with nothing read or written and
+  nothing logged (H14). It counts in `ekacache_local_refused_total`
+  ([ecd-remote.md §Metrics](ecd-remote.md#metrics)). The daemon keeps accepting: being over
+  the cap never stops it (compare Q-DAEMON-5). ec reads EOF in reply to its `HELLO`,
+  reconnects once without it, and when that is refused too it treats it as a failed connect
+  ([ec-cache-client.md §Connect](ec-cache-client.md#connect)): the compile runs uncached and
+  without a slot.
+- **Idle** (`idle_timeout_ms`, default 3 600 000: one hour). When the daemon starts to read a
+  request line and no byte of it is buffered yet, and the connection holds **no** slot token,
+  a read that makes no progress for this long closes the connection (H13). A connection that
+  holds a slot token waits for its next request with no timeout at all, however long its
+  compile runs ([ecd-slots.md](ecd-slots.md)), and a `SLOT` waiting in the queue has none
+  either: it only watches for the peer's hang-up (Q-SLOT-1).
+- **I/O** (`io_timeout_ms`, default 60 000). Inside a request (the rest of a line whose first
+  bytes are buffered, a PUT body, the path lines of an `IDS`), a read that makes no progress
+  for this long closes the connection (H13). So does a write of any reply, a GET body
+  included, that makes no progress for this long, whether or not the connection holds a slot.
+  A client that stops reading in the middle of a GET is closed within this time, which frees
+  the pack descriptor and the buffers it held.
+- "No progress": a read or a write that moves at least one byte restarts the clock.
+- What the daemon waits for other than the client has no timeout here: a `SLOT` in the queue,
+  a PUT waiting for room in the queue (ecd-store.md §Put queue), `STATS` waiting for queued
+  PUTs, and a read-through, which the upstream's own deadlines bound
+  (ecd-remote.md §Connections).
+- A timeout is a hang-up: no reply, cleanup step 5 runs (the connection's slot tokens are
+  released, though the idle timeout never closes a connection that holds one), and it counts
+  in `ekacache_local_timeouts_total`. It is not logged, except that a PUT whose body read
+  times out is a failed PUT and logs `put <key>: <error>` as any failed body read does
+  (§PUT), the error ending in `i/o timeout`.
+
+Neither model needs a change: `spec/slots.qnt` already lets a peer close an idle connection
+at any time (`peerCloses`), and a timeout closes only connections that hold and wait for no
+token; `spec/ecd_protocol.qnt` treats replies as atomic and already allows a hang-up at any
+request boundary.
 
 ## Framing
 
@@ -503,6 +549,8 @@ served from an upstream counts the cost the storing host measured.
 | H10 | any reply write or flush fails | possibly part of the reply | no |
 | H11 | (Rust only, adopted) `HELLO` that is not the first request, or with a bad `<maxver>` | none | no |
 | H12 | (Rust only, B2) `GET` at version 0 or 1: an I/O error while building the framed value | none | no |
+| H13 | (adopted Q-PROTO-9) the idle or I/O timeout (§Limits and timeouts) | possibly part of the reply being written | no (a PUT body: `put <key>: <err>`) |
+| H14 | (adopted Q-PROTO-9) over the connection cap, before the peer check | none (connection closed before reading) | no |
 
 After a hang-up the connection's slot tokens are released (cleanup step 5). No case sends an
 error message: the protocol has no error replies.
@@ -656,7 +704,22 @@ of connections is unbounded. Each connection costs about 68 KiB of buffers.
 **Impact**: Any user allowed to connect can exhaust memory or file descriptors (see
 Q-DAEMON-5 for what happens when `accept` fails).
 
-**Recommendation**: keep as-is. Adding limits needs sign-off.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** The local role's Unix sockets get a
+connection cap and two timeouts, as network listeners have (ecd-remote.md §Limits and
+timeouts), with defaults and knobs of their own in the config's `local` section, specified in
+§Limits and timeouts:
+
+- at most `max_connections` (8 192) open connections over every local socket; one more is
+  accepted and closed at once, before the peer check, with no reply and no log line, and
+  counted (`ekacache_local_refused_total`). Over the cap the daemon keeps running;
+- `idle_timeout_ms` (one hour) between requests, **only** while the connection holds no slot
+  token: a connection holding a token, or waiting for one in `SLOT`, can be idle for as long
+  as its compile runs;
+- `io_timeout_ms` (60 s) for a read or write that makes no progress inside a request, so a
+  client that stops reading mid-GET is bounded.
+
+A timeout is a silent hang-up, counted in `ekacache_local_timeouts_total`. Nothing changes on
+the wire for a client that keeps up.
 
 ### Q-PROTO-10: STATS is not a snapshot
 

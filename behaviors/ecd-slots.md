@@ -110,6 +110,11 @@ Returns `(out, len(waiting))`, reported as `slots=` and `waiting=` in STATS.
 - Tokens are released only by `DONE` or by the connection ending. The protocol has no lease,
   timeout or liveness check. A client process that is stopped (SIGSTOP) but not dead holds its
   token indefinitely.
+- (Adopted Q-PROTO-9, 2026-12-31; ecd-protocol.md §Limits and timeouts.) The Unix socket's
+  idle timeout never applies to a connection that holds a token or waits in `SLOT`: a
+  compile may run for hours between `OK` and `DONE`. Only the I/O timeout of a write that
+  makes no progress (a reply the client does not read) can end such a connection, and its
+  tokens are then released as for any hang-up.
 
 ## Client rule: EKACACHE_SLOT (informative, but required to avoid deadlock)
 
