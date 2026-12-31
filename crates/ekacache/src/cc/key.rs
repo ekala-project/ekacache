@@ -11,15 +11,6 @@ use ekacache_core::store_path::Store;
 use super::Invocation;
 use crate::process::ProcEnv;
 
-/// `fs::current_path()`. Legacy throws `filesystem_error` when `getcwd` fails and dies by
-/// `std::terminate`; the port aborts without libstdc++'s text (as for Q-DRV-10).
-pub fn current_dir() -> Vec<u8> {
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.into_os_string().into_encoded_bytes(),
-        Err(_) => std::process::abort(),
-    }
-}
-
 /// `ComputeRequestKey(compiler, inv, primary)`: `cc=`, `cwd=`, `src=` (not for `link`), `mode=`,
 /// `LIBRARY_PATH=` (links), `env=`, the key args, the primary. `cwd` is the current directory.
 #[must_use]
