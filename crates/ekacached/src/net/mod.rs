@@ -16,9 +16,11 @@
 //! [`IdentState`], kept for the life of the process. The drain is a watch flag that every wait
 //! for a request line also waits on.
 //!
-//! Bodies are framed values on every version (§Bodies, B2): a PUT body is decoded before it is
+//! At version 1 bodies are framed values (§Bodies, B2): a PUT body is decoded before it is
 //! stored (`ERR badvalue` if it is not one) and a GET hit is framed before its header
-//! ([`crate::framing`]).
+//! ([`crate::framing`]). Adopted 2026-12-31 (§Bodies, version 2): HELLO answers
+//! `OK min(maxver, 2)`, and at version 2 bodies are raw: a PUT is stored as it came and a GET is
+//! streamed from the store in checked chunks, as on the Unix socket at version 2.
 
 pub mod proto;
 pub mod timed;
@@ -45,12 +47,14 @@ use crate::framing::{self, DecodeError};
 use crate::goerr::GoErr;
 use crate::log::Logger;
 use crate::server::bufio::{GoBufWriter, LineError, LineReader};
-use crate::server::{CHUNK, blocking, send_framed_after};
+use crate::server::{CHUNK, blocking, ok_len, read_chunk, send_framed_after};
 use crate::store::{Body, MAX_VALUE, SPOOL_MIN, is_crc_error};
 use proto::{Num, Req};
 use timed::{ReadTimeout, Timed};
 
 const MAX_HELLO: u64 = (1 << 31) - 1;
+/// The highest network protocol version (§Bodies: version 2 has raw bodies, adopted 2026-12-31).
+pub const MAX_VERSION: u64 = 2;
 
 /// GET, HAS and PUT, the verbs that are rate limited and counted per identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,9 +235,20 @@ pub struct NetCtx {
     tls_errors: AtomicI64,
     busy: AtomicI64,
     denied: AtomicI64,
+    /// the highest version HELLO answers: [`MAX_VERSION`], or lower to stand in for an older
+    /// server in interoperability tests
+    max_version: AtomicU64,
 }
 
 impl NetCtx {
+    /// Answer HELLO with at most version `v` (1 or 2), as a server from before version 2 does
+    /// with 1. For tests of mixed fleets; the daemon always speaks [`MAX_VERSION`].
+    #[doc(hidden)]
+    pub fn limit_version(&self, v: u64) {
+        self.max_version
+            .store(v.clamp(proto::VERSION, MAX_VERSION), Ordering::SeqCst);
+    }
+
     pub fn new(
         store: CentralStore,
         identities: Vec<Identity>,
@@ -260,6 +275,7 @@ impl NetCtx {
             tls_errors: AtomicI64::new(0),
             busy: AtomicI64::new(0),
             denied: AtomicI64::new(0),
+            max_version: AtomicU64::new(MAX_VERSION),
         }
     }
 
@@ -538,6 +554,8 @@ async fn serve_conn(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, cou
         state: None,
         drain,
         io_bytes: 0,
+        ver: proto::VERSION,
+        chunk: Vec::new(),
     };
     let Close = conn.run(cert_ident).await;
     // §Framing (adopted 2026-12-31): a close with no reply still sends the replies of the
@@ -570,6 +588,10 @@ struct Conn {
     drain: watch::Receiver<bool>,
     /// value bytes the current request sent (GET) or read (PUT), for the byte bucket
     io_bytes: i64,
+    /// the version HELLO settled: 2 sends raw bodies (§Bodies, adopted 2026-12-31)
+    ver: u64,
+    /// version-2 GET bodies are read into this, kept for the connection's life
+    chunk: Vec<u8>,
 }
 
 impl Conn {
@@ -635,7 +657,11 @@ impl Conn {
         let line = self.line_or_badreq(read).await?;
         match proto::parse(&line) {
             Some(Req::Hello(Num::Ok(n))) if (proto::VERSION..=MAX_HELLO).contains(&n) => {
-                self.wr.write(b"OK 1\n").await?;
+                // ADOPTED (2026-12-31, §Connection opening): min(maxver, 2)
+                self.ver = n.min(self.ctx.max_version.load(Ordering::SeqCst));
+                self.wr
+                    .write(format!("OK {}\n", self.ver).as_bytes())
+                    .await?;
                 self.flush().await?;
             }
             Some(Req::Hello(Num::Ok(0))) => return Err(self.fail("version").await),
@@ -955,6 +981,9 @@ impl Conn {
     async fn get(&mut self, read: Vec<String>, key: &[u8]) -> Result<(), Close> {
         let ctx = Arc::clone(&self.ctx);
         ctx.gets.fetch_add(1, Ordering::Relaxed);
+        if self.ver >= 2 {
+            return self.get_raw(read, key).await;
+        }
         let (c, k) = (Arc::clone(&ctx), key.to_vec());
         // §Bodies: the whole framed value is built before the header, so a bad record found
         // while reading is a miss (ecd-store.md §Integrity); any other failure closes
@@ -986,6 +1015,67 @@ impl Conn {
         Ok(())
     }
 
+    /// GET at version 2 (§Bodies, adopted 2026-12-31): the lookup and the first chunk, checked,
+    /// before the header (a bad record there is a miss); the header leaves with that chunk, the
+    /// rest follows chunk by chunk, and a bad record after the header closes before the failing
+    /// chunk (as Q-PROTO-8).
+    async fn get_raw(&mut self, read: Vec<String>, key: &[u8]) -> Result<(), Close> {
+        let (c, k) = (Arc::clone(&self.ctx), key.to_vec());
+        let buf = std::mem::take(&mut self.chunk);
+        let (found, buf) = blocking(move || {
+            let mut buf = buf;
+            let Some((_, mut v)) = c.store.find(&read, &k) else {
+                return (None, buf);
+            };
+            let (n, res) = read_chunk(&mut v, &mut buf);
+            if res.as_ref().is_err_and(is_crc_error) {
+                return (None, buf);
+            }
+            (Some((v, n, res)), buf)
+        })
+        .await
+        .ok_or(Close)?;
+        self.chunk = buf;
+        let Some((mut val, mut n, mut res)) = found else {
+            self.wr.write(b"MISS\n").await?;
+            return Ok(());
+        };
+        self.ctx.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(st) = &self.state {
+            st.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.wr.write(&ok_len(val.len())).await?;
+        let mut first = true;
+        loop {
+            // ecd-store.md §Integrity: the chunk that failed the check is not sent
+            if res.as_ref().is_err_and(is_crc_error) {
+                return Err(Close);
+            }
+            if first {
+                self.wr.write_through(&self.chunk[..n]).await?;
+                first = false;
+            } else {
+                self.wr.get_mut().write_all(&self.chunk[..n]).await?;
+            }
+            self.io_bytes += n as i64;
+            if res.is_err() || (n == 0 && val.remaining() > 0) {
+                // a read error, or a pack shorter than its index: the client sees a short body
+                return Err(Close);
+            }
+            if val.remaining() == 0 {
+                return Ok(());
+            }
+            let mut buf = std::mem::take(&mut self.chunk);
+            (val, buf, n, res) = blocking(move || {
+                let (n, res) = read_chunk(&mut val, &mut buf);
+                (val, buf, n, res)
+            })
+            .await
+            .ok_or(Close)?;
+            self.chunk = buf;
+        }
+    }
+
     /// PUT, checked in the order of the table in §Requests.
     async fn put(&mut self, key: &[u8], size: Num) -> Result<(), Close> {
         let size = match size {
@@ -1014,12 +1104,16 @@ impl Conn {
             reservation = Some(r);
         }
         let body = self.read_body(&stored, size).await?;
-        // §Bodies: decode; a body that is not a framed value is `badvalue`, nothing stored
-        let (c, k) = (Arc::clone(&self.ctx), stored.clone());
-        let decoded =
+        // §Bodies: decode at version 1; a body that is not a framed value is `badvalue`, nothing
+        // stored. ADOPTED (2026-12-31): at version 2 the body is the value
+        let decoded = if self.ver >= 2 {
+            Ok((size, body))
+        } else {
+            let (c, k) = (Arc::clone(&self.ctx), stored.clone());
             blocking(move || framing::decode_body(body, size, || c.store.shard(&k).create_spool()))
                 .await
-                .ok_or(Close)?;
+                .ok_or(Close)?
+        };
         let (size, body) = match decoded {
             Ok(d) => d,
             Err(e) => {

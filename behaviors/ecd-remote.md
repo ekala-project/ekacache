@@ -32,7 +32,7 @@ An ecd process has up to three roles, chosen by its arguments and its config:
 | Role | Enabled by | Serves |
 |---|---|---|
 | local | the `<socket>` argument | protocol v0/v1 on a Unix socket: GET HAS PUT IDS SLOT DONE STATS HELLO, peer auth, local packs; with `local`, more sockets and local namespaces (§Local sockets and namespaces) |
-| central | one or more entries in `listen` | the network protocol (version 1) on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS PURGE CUTOFF, identities, the central store |
+| central | one or more entries in `listen` | the network protocol (versions 1 and 2) on TCP+TLS: HELLO AUTH GET HAS PUT PING STATS PURGE CUTOFF, identities, the central store |
 | upstream | `upstream` (needs the local role) | nothing to clients: the local role's link to central servers (§Upstream) |
 
 Roles combine freely. The local and central roles use separate stores.
@@ -220,6 +220,14 @@ differ (§Requests). Below, "the Unix socket" means
 [ecd-protocol.md](ecd-protocol.md). (Until 2026-12-01 this was called protocol v2, with
 `HELLO 2`, `OK 2` and ALPN `ekacache/2`; no release used it.)
 
+(Adopted 2026-12-31.) **Version 2** is version 1 with **raw bodies** (§Bodies): a PUT body and
+the bytes of a GET hit are the value itself, and `<size>` and `<len>` its length. Everything
+else is version 1. The version is negotiated by HELLO (§Connection opening), as on the Unix
+socket, not by ALPN, which stays `ekacache/1` for both: a server from before 2026-12-31
+answers every HELLO with `OK 1`, so a new client falls back to version 1 with it, and an old
+client, which sends `HELLO 1`, gets version 1 from a new server. Builders and servers of either
+age therefore work together in both directions.
+
 ### TLS
 
 - TLS 1.3 only, with rustls' default cipher suites and key exchange groups. ALPN is
@@ -251,12 +259,14 @@ differ (§Requests). Below, "the Unix socket" means
 ### Connection opening
 
 ```
--> HELLO <maxver>\n           <- OK 1\n
+-> HELLO <maxver>\n           <- OK <ver>\n
 -> AUTH <token>\n             <- OK <identity-name>\n           (unless a certificate identified the client)
 ```
 
 1. The **first** request MUST be `HELLO <maxver>` with `<maxver>` a number in `1 ..= 2^31-1`.
-   The reply is `OK 1\n`. `HELLO 0` gets `ERR version\n` and a close; any other
+   The reply is `OK 1\n`. (Adopted 2026-12-31.) The reply is `OK <ver>\n` with
+   `<ver>` = min(`<maxver>`, 2), the version the connection speaks from the next request on
+   (§Bodies). `HELLO 0` gets `ERR version\n` and a close; any other
    first line gets `ERR hello\n` and a close, except a line over 65 535 bytes, which is
    `ERR badreq\n` and a close (§Framing).
 2. If the client presented a certificate that maps to an identity (§Identity resolution), the
@@ -347,6 +357,36 @@ from either side of B2 work together.
   was not.
 - `HAS` is unchanged.
 
+**Version 2: raw bodies (adopted 2026-12-31;** `implementation/16-performance.md` §D6, §E).
+On a connection at version 2 the bodies are the values themselves; nothing is framed,
+compressed or decoded on either side:
+
+- **PUT.** `<size>` is the value's length, with the checks of §Requests in the same order
+  (check 1: above `2<<30` is `toolarge`). The body is read exactly as at version 1 (memory below
+  4 MiB, else a spool; check 5: a body that ends early or times out closes the connection and
+  nothing is stored) and stored as it is: there is no `badvalue`. The store computes the
+  record's CRC32C over the bytes it received (ecd-store.md §Pack file format).
+- **GET.** `<len>` is the value's length. The server reads the value as a Unix-socket GET at
+  version 2 does (ecd-protocol.md §GET): the lookup and the first chunk (up to 256 KiB), checked
+  against the record's CRC, before the header; a bad record found there is `MISS\n`
+  (`hits` not counted). The header leaves with that first chunk in one write, then the rest
+  follows chunk by chunk, each checked before it is sent. A bad record or a read error found
+  after the header closes the connection before the failing chunk (as Q-PROTO-8): the client
+  reads EOF before `<len>` bytes. Nothing has to be built before the header, so there is no
+  spool and no failure before the header other than the first chunk's.
+- **Integrity end to end.** Version 1 relied on the framing: a body whose frames did not decode
+  to the raw length in its header was refused. At version 2 the same guarantees come from
+  three checks: (1) TLS protects the bytes in transit (each record is authenticated, and a
+  truncation shows as a close); (2) the length is in the header line, and a receiver MUST treat
+  a body that ends before `<len>` or `<size>` bytes as a failure and store nothing (the server's
+  check 5; for the upstream, §Local GET step 3); (3) the sender never sends a byte its store
+  did not check: a GET's chunks are CRC-checked before they are written, and an upload's value
+  is read and checked in full before its PUT line (§Write-behind). The receiving store then
+  writes its own CRC over what it received. A bad record therefore never travels as a whole
+  value: it is a `MISS`, a cut connection, or a skipped upload.
+- `ekacache_net_received_bytes_total` and `ekacache_net_sent_bytes_total` count the body bytes
+  as they are on the wire: framed at version 1, raw at version 2.
+
 ### Error codes
 
 | Code | Meaning | Connection after it |
@@ -361,7 +401,7 @@ from either side of B2 work together.
 | `badreq` | malformed line, wrong field count, unknown or host-local verb, misplaced AUTH | closed |
 | `badkey` | PUT key too long with its namespace | open |
 | `toolarge` | PUT size above `2<<30` | closed |
-| `badvalue` | (B2) the PUT body is not a framed value (§Bodies) | open |
+| `badvalue` | (B2) the PUT body is not a framed value (§Bodies); version 1 only | open |
 | `internal` | the store failed the PUT, or a purge rule could not be written | open |
 
 A client MUST treat any `ERR` reply to GET or HAS as a miss and to PUT as a failed upload.
@@ -406,7 +446,7 @@ gets=%d hits=%d puts=%d conns=%d refused=%d tls_errors=%d busy=%d denied=%d crc_
 ### Wire example
 
 ```
--> HELLO 1\n                       <- OK 1\n
+-> HELLO 1\n                       <- OK 1\n          (HELLO 2 gets OK 2: raw bodies, §Bodies)
 -> AUTH s3cr3t-token-of-ci\n       <- OK ci\n
 -> PUT o/abc 3\nxyz                <- OK\n
 -> GET o/abc\n                     <- OK 3\nxyz
@@ -641,6 +681,10 @@ one, since it would not have the key.
 - A connection is TCP, then TLS 1.3 with ALPN `ekacache/1`, then `HELLO 1` (reply `OK 1`),
   then `AUTH <token>` (reply `OK <name>`) if `token_file` is set. Any other reply, or a
   failure, is a **failure** (§Breaker).
+- (Adopted 2026-12-31.) The HELLO is `HELLO 2`, and the reply may be `OK 1` (a server from
+  before version 2) or `OK 2`; the connection speaks that version (§Bodies), and any other
+  reply is a failure. Each connection keeps its own version, so a server upgraded or
+  downgraded while ecd runs is followed as its connections are replaced.
 - Each server has a pool of at most `connections` read connections, opened when needed and
   kept open between requests, and one upload connection. Reads never wait for an upload.
 - A request on a reused pooled connection that fails before its reply line is complete is
@@ -661,6 +705,10 @@ On a local miss for a key the local store accepts (§validate_put rules of ecd-s
    memory below 4 MiB, else into an unlinked spool file in tier 0, as a local PUT body), decode
    them as a framed value (§Bodies; B2), store the value with a local PUT, then reply as for a
    local hit, from the local store. A body that does not decode is logged as `upstream fill <key>: bad value` and is `MISS`.
+   (Adopted 2026-12-31.) On a version-2 connection the `n` bytes are the value: nothing is
+   decoded, and the local PUT stores them as they are. A body that ends before `n` bytes (the
+   server cut it on a bad record, or the connection failed) is a failure, as at version 1, and
+   nothing is stored.
 4. A failure at any step is `MISS`. A local PUT that fails is logged as
    `upstream fill <key>: <error>` and is `MISS`.
 
@@ -690,6 +738,13 @@ not merged.
   reading the pack or writing the spool) drops the key, counted in `up_dropped`, with the log
   line `upstream upload <key>: <error>`. Neither touches the server's breaker: nothing was
   sent.
+- (Adopted 2026-12-31.) Before a connection is taken, the value is read in full and checked
+  (in memory below 4 MiB, else in an unlinked spool file in tier 0), with the skips and drops of
+  the previous item. On a version-2 connection the PUT is `PUT <key> <n>` with `<n>` the value's
+  length, then the value as it is. On a version-1 connection the value is framed as above,
+  read again from the local store (a key gone or bad by then is dropped the same way, without
+  touching the breaker). A retry on a new connection (§Connections) sends whatever that
+  connection's version asks for.
 - Replies: `OK` counts in `up_puts`. `ERR denied` logs `upstream <addr>: uploads denied`
   and disables uploads to that server until the process restarts. `ERR busy`, `ERR badkey`
   and `ERR internal` drop the key and keep the connection, and are not failures. Anything
@@ -922,8 +977,8 @@ The central role:
 | `ekacache_net_put_memory_bytes` | gauge | | PUT body bytes held in memory now |
 | `ekacache_net_requests_total` | counter | `identity`, `verb` | GET, HAS and PUT requests read from authenticated connections, `verb` `get`, `has`, `put`, whatever the reply |
 | `ekacache_net_hits_total` | counter | `identity` | GETs answered `OK` |
-| `ekacache_net_received_bytes_total` | counter | `identity` | PUT body bytes read, stored or not (framed bytes, B2) |
-| `ekacache_net_sent_bytes_total` | counter | `identity` | GET value bytes written (framed bytes, B2) |
+| `ekacache_net_received_bytes_total` | counter | `identity` | PUT body bytes read, stored or not (framed bytes at version 1, B2; raw at version 2, 2026-12-31) |
+| `ekacache_net_sent_bytes_total` | counter | `identity` | GET value bytes written (framed at version 1, raw at version 2) |
 | `ekacache_net_rate_busy_total` | counter | `identity` | `ERR busy` from the rate limit |
 | `ekacache_net_throttled_seconds_total` | counter | `identity` | time requests waited for the rate limit |
 
