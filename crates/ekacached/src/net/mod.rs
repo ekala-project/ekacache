@@ -4,7 +4,8 @@
 //! central families of §Metrics; `implementation/14-ecd-remote.md`).
 //!
 //! One task per connection, as on the Unix socket, with the same buffers ([`LineReader`],
-//! [`GoBufWriter`]) over a TLS stream. Under TLS sits [`timed::Timed`], so every read and write
+//! [`GoBufWriter`]) over a TLS stream, and replies coalesced the same way (§Framing, adopted
+//! 2026-12-31). Under TLS sits [`timed::Timed`], so every read and write
 //! has a no-progress timeout: the handshake deadline until the connection is authenticated, then
 //! the idle timeout while waiting for a request and the I/O timeout inside one. Errors the
 //! stream survives get `ERR <code>` and the connection stays open; the others get `ERR <code>`
@@ -539,6 +540,11 @@ async fn serve_conn(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, cou
         io_bytes: 0,
     };
     let Close = conn.run(cert_ident).await;
+    // §Framing (adopted 2026-12-31): a close with no reply still sends the replies of the
+    // requests answered before it
+    if conn.wr.flush_committed().await.is_ok() {
+        let _ = conn.wr.get_mut().flush().await;
+    }
     // a clean TLS close (close_notify), so the client reads an `ERR` line and then EOF
     let Conn { rd, wr, slot, .. } = conn;
     drop(slot);
@@ -721,8 +727,12 @@ impl Conn {
         }
     }
 
-    /// One request: read, dispatch, reply, flush.
+    /// One request: read, dispatch, reply. ADOPTED (2026-12-31, §Framing): replies are flushed
+    /// only before the connection would wait for the next line, as on the Unix socket.
     async fn request(&mut self, second: bool) -> Result<(), Close> {
+        if !self.rd.has_line() {
+            self.flush().await?;
+        }
         let read = if self.ident.is_none() {
             self.read_unauthenticated().await?
         } else {
@@ -748,7 +758,7 @@ impl Conn {
             let name = i.name.clone();
             self.authenticate(i).await?;
             self.wr.write(format!("OK {name}\n").as_bytes()).await?;
-            self.flush().await?;
+            self.wr.mark();
             return Ok(());
         }
         if self.ident.is_none() {
@@ -766,7 +776,7 @@ impl Conn {
                 st.requests[v as usize].fetch_add(1, Ordering::Relaxed);
             }
             if !self.throttle(&req).await? {
-                self.flush().await?;
+                self.wr.mark();
                 return Ok(());
             }
         }
@@ -783,8 +793,16 @@ impl Conn {
             st.charge(i.requests_per_second, i.bytes_per_second, n);
         }
         res?;
-        self.flush().await?;
+        self.wr.mark();
         Ok(())
+    }
+
+    /// `rd.read(p)` for a body, flushing the replies first if it would read from the socket.
+    async fn read_body_bytes(&mut self, p: &mut [u8]) -> Result<usize, Close> {
+        if self.rd.buffered() == 0 {
+            self.flush().await?;
+        }
+        Ok(self.rd.read(p).await?)
     }
 
     /// §Rate limits: wait for the identity's buckets, or reply `ERR busy` (after reading and
@@ -799,6 +817,8 @@ impl Conn {
         match st.admit(rps, bps, max) {
             Some(wait) if wait.is_zero() => Ok(true),
             Some(wait) => {
+                // §Framing (adopted 2026-12-31): nothing waits in the buffer behind the sleep
+                self.flush().await?;
                 tokio::time::sleep(wait).await;
                 let ns = i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX);
                 st.throttled_ns.fetch_add(ns, Ordering::Relaxed);
@@ -1050,7 +1070,7 @@ impl Conn {
         let mut scratch = vec![0u8; CHUNK.min(left)];
         while left > 0 {
             let want = scratch.len().min(left);
-            let n = self.rd.read(&mut scratch[..want]).await?;
+            let n = self.read_body_bytes(&mut scratch[..want]).await?;
             left -= n;
             self.io_bytes += n as i64;
         }
@@ -1065,7 +1085,7 @@ impl Conn {
             let mut buf = vec![0u8; len];
             let mut done = 0;
             while done < len {
-                let n = self.rd.read(&mut buf[done..]).await?;
+                let n = self.read_body_bytes(&mut buf[done..]).await?;
                 done += n;
                 self.io_bytes += n as i64;
             }
@@ -1092,7 +1112,7 @@ impl Conn {
         let mut chunk = vec![0u8; CHUNK.min(left)];
         while left > 0 {
             let want = chunk.len().min(left);
-            let n = self.rd.read(&mut chunk[..want]).await?;
+            let n = self.read_body_bytes(&mut chunk[..want]).await?;
             let res;
             (file, chunk, res) = blocking(move || {
                 let res = std::io::Write::write_all(&mut file, &chunk[..n]);

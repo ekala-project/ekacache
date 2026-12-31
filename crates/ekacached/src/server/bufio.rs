@@ -103,6 +103,12 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
         }
     }
 
+    /// Is a whole line (with its `\n`) in the buffer, so that [`LineReader::read_line`] would
+    /// not read? (`ecd-protocol.md` §Replies and flushing, adopted 2026-12-31.)
+    pub fn has_line(&self) -> bool {
+        memchr(b'\n', &self.buf[self.r..]).is_some()
+    }
+
     /// Up to `max` lines that are complete in the buffer after the read position, without
     /// consuming them or reading (`ecd-remote.md` §Read-ahead step 1).
     pub fn peek_lines(&self, max: usize) -> impl Iterator<Item = &[u8]> {
@@ -253,6 +259,8 @@ pub struct GoBufWriter<W> {
     /// the bytes waiting for a flush; its capacity is the buffer size
     buf: Vec<u8>,
     cap: usize,
+    /// how much of `buf` is whole replies ([`GoBufWriter::mark`])
+    committed: usize,
     failed: bool,
 }
 
@@ -270,8 +278,33 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
             inner,
             buf: Vec::with_capacity(cap),
             cap,
+            committed: 0,
             failed: false,
         }
+    }
+
+    /// Everything buffered now is whole replies: [`GoBufWriter::flush_committed`] sends it.
+    pub fn mark(&mut self) {
+        self.committed = self.buf.len();
+    }
+
+    /// Send the replies marked whole, not what was written after the mark (`ecd-protocol.md`
+    /// §Every hang-up, adopted 2026-12-31: a hang-up sends the replies of the requests answered
+    /// before it, not the failing request's partial reply).
+    pub async fn flush_committed(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(dead());
+        }
+        let n = std::mem::take(&mut self.committed);
+        if n == 0 {
+            return Ok(());
+        }
+        let res = self.inner.write_all(&self.buf[..n]).await;
+        self.buf.drain(..n);
+        if res.is_err() {
+            self.failed = true;
+        }
+        res
     }
 
     fn available(&self) -> usize {
@@ -324,6 +357,7 @@ impl<W: AsyncWrite + Unpin> GoBufWriter<W> {
             return Err(e);
         }
         self.buf.clear();
+        self.committed = 0;
         Ok(())
     }
 
