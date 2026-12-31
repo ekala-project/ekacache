@@ -16,6 +16,8 @@
 //! (§GET, §PUT; [`crate::framing`]). With an upstream, GET and HAS misses read through and look ahead at
 //! the pipelined requests (`ecd-remote.md` §Local GET, §Local HAS, §Read-ahead). Store calls and IDS hashing run off the async workers ([`blocking`]).
 //!
+//! Adopted Q-PROTO-2 (2026-12-31, §PUT, §STATS): `puts` counts the PUTs answered `OK`.
+//!
 //! Adopted 2026-12-08 (§PUT, §STATS, `ecd-store.md` §Put queue): a PUT is answered once its
 //! body is read and queued, and the store's queue workers store it afterwards; STATS first
 //! waits for the PUTs queued before it.
@@ -423,8 +425,6 @@ impl Conn<'_> {
                 self.wr.write(if found { b"1\n" } else { b"0\n" }).await?;
             }
             Request::Put(key, size) => {
-                // Q-PROTO-2: counted once the length parsed, whatever happens next
-                ctx.puts.fetch_add(1, Ordering::Relaxed);
                 let write = self.access.write;
                 let res = match write {
                     Some(ns) => self.put(ns, key, size).await,
@@ -451,6 +451,8 @@ impl Conn<'_> {
                         ctx.puts_denied.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                // ADOPTED Q-PROTO-2: only a PUT answered `OK` counts
+                ctx.puts.fetch_add(1, Ordering::Relaxed);
                 self.wr.write(b"OK\n").await?;
             }
             // Q-PROTO-6: `IDS 0` writes nothing

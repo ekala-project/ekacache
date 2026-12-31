@@ -384,8 +384,8 @@ gets=%d hits=%d puts=%d conns=%d refused=%d tls_errors=%d busy=%d denied=%d crc_
 ```
 
 - `gets`, `hits`: GET requests and GET hits on network connections (HAS counts neither).
-- `puts`: PUTs that were stored (`OK`). Unlike the Unix socket (Q-PROTO-2) failures are not
-  counted.
+- `puts`: PUTs that were stored (`OK`). Failures are not counted, as on the Unix socket since
+  Q-PROTO-2 was adopted (2026-12-31).
 - `conns`: network connections open now. `refused`: closed by the connection cap.
   `tls_errors`: failed or timed-out handshakes. `busy`, `denied`: `ERR busy` and
   `ERR denied` replies sent. `crc_errors`: GETs that found a bad record, summed over every
@@ -1071,7 +1071,8 @@ with these differences:
 - **PUT** with no `write` namespace: the key and size are checked as for a stored PUT (a hang-up
   where that would hang up), then exactly `<size>` body bytes are read and dropped, without
   decoding them on versions 0 and 1, and the reply is `OK\n`. Nothing is stored or uploaded.
-  The PUT counts in `puts` (Q-PROTO-2) and in `ekacache_local_puts_denied_total`. A body that
+  The PUT counts in `puts` (it is answered `OK`, adopted Q-PROTO-2) and in
+  `ekacache_local_puts_denied_total`. A body that
   ends early is a hang-up with the log line `put <key>: <error>`, as for a stored PUT.
 - **STATS** first waits for the PUTs queued before it in `main` and in the socket's `write`
   namespace (§STATS), then sends the same line as on the command line's socket (the `main`

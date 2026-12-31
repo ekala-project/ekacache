@@ -26,6 +26,7 @@
   read, instead of aborting.
 - `ec cache get-dir` refuses a listing with absolute, `..` or symlink-crossing paths before
   writing anything (`ec: get-dir <key>: unsafe path in listing: …`, exit 1).
+- `STATS` `puts` (and `ekacache_local_puts_total`) counts only PUTs answered `OK`, not refused ones.
 
 ## 0.3.0 (2026-12-27)
 
