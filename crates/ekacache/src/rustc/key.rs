@@ -59,7 +59,9 @@ fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
 /// Mach-O is `MachoDylibId` (ADOPTED 2026-12-14, §Relocatable keys item 7), and a `.so` (a
 /// proc-macro on Linux) that parses as ELF with a run path is `ElfDylibId` with ec's `$out`
 /// (ADOPTED 2026-12-24, Q-RS-12, item 8).
-fn extern_id(store: &Store, path: &[u8], env: &Env) -> Vec<u8> {
+///
+/// Anything else is read through `buf` and hashed as it is read (C3).
+fn extern_id(store: &Store, path: &[u8], env: &Env, buf: &mut Vec<u8>) -> Vec<u8> {
     if path.ends_with(b".dylib")
         && let Some(id) = read_file(path).and_then(|b| macho_dylib_id(&b))
     {
@@ -70,7 +72,9 @@ fn extern_id(store: &Store, path: &[u8], env: &Env) -> Vec<u8> {
     {
         return id;
     }
-    store.input_id(path).unwrap_or_else(|| b"?".to_vec())
+    store
+        .input_id_streamed(path, buf)
+        .unwrap_or_else(|| b"?".to_vec())
 }
 
 /// The k1 fields, in order (`rustc_mode.cc:297-318`), each one `Field`-framed by
@@ -87,8 +91,9 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
         field(b"src=", &store.key(&inv.source)),
     ];
     fields.extend(inv.key_args.iter().map(|a| store.key(a)));
+    let mut buf = Vec::new();
     for rlib in &inv.externs {
-        fields.push(field(b"extern:", &extern_id(store, rlib, k.env)));
+        fields.push(field(b"extern:", &extern_id(store, rlib, k.env, &mut buf)));
     }
     for var in KEY_ENV {
         let mut f = var.as_bytes().to_vec();
