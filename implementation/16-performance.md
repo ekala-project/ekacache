@@ -80,6 +80,11 @@ Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones. *
 (2026-12-31), the server half:** each connection keeps its GET chunk buffer, zero-filled once
 as it grows, and `OK <n>\n` is formatted on the stack (`server::ok_len`), on the Unix socket
 and the network. `lookup` still copies the key, which the blocking call needs.
+Expected 0.2–0.5 µs on small values, about 10 µs of zeroing on large ones. **Store half done
+(2026-12-31):** `get` shares the index's `Arc<[u8]>` key with its reader instead of copying it.
+The chunk buffer, its zero-filling and the `OK` line are in the server (`server/mod.rs`
+`read_chunk`) and are left to that side; the store's own buffers are reused (`Recipe::run`,
+`cur`) or sized to one record.
 
 **A5. `block_in_place` for every GET, HAS and PUT** (`server::blocking`). It hands the worker
 core to another thread (a futex wake) even for a page-cache hit. A fast path could do the
@@ -96,7 +101,10 @@ with the store work settled.
 
 **A6. A small hit does two `pread`s** (`read.rs` `start` reads the head, then the value is read
 separately). When the whole record fits in a chunk, read head and value in one `pread`, check,
-and hand back the slice. About 0.5–1 µs. §Integrity is unchanged.
+and hand back the slice. About 0.5–1 µs. §Integrity is unchanged. **Done (2026-12-31):** the
+first read of a value record whose buffer takes the whole value reads head and value with one
+`pread` (`read::read_whole`) and checks the head and the CRC before it delivers anything. A
+pack shorter than the record falls back to the two reads, so a cut pack fails where it did.
 
 ## B. ec: receiving and restoring values
 
