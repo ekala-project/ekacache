@@ -113,6 +113,8 @@ through the 64 KiB staging buffer (`client.rs`). `ec/client/get/64M` runs at 2.0
 **B2. `unmask_out(…).into_owned()` copies the object, the depfile and stderr** even when the
 `Cow` is borrowed, which it always is in path mode (`cc/lookup.rs`). Take the `Vec` back when
 borrowed. About 60–100 µs per MB of object. The bytes are unchanged.
+**Done (2026-12-31):** `cc/lookup.rs` `reuse` hands the fetched `Vec` back when `unmask_out`
+(or `UnmaskBuildTop` on the depfile) borrows it.
 
 **B3. `unpack_files` sets permissions by path after the rename** (`rustc/pack.rs`,
 `util::write_file`). `fchmod` on the open fd before the rename saves a path lookup per file and

@@ -1,6 +1,7 @@
 //! Lookup and replay (`behaviors/ec-cc-mode.md §Lookup and replay`, §Relocatable keys,
 //! `cc_mode.cc:192-283`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 
@@ -26,12 +27,22 @@ pub struct CachedResult {
 
 /// A `d/<k2>` value as written to the depfile: `UnmaskOut`, then `UnmaskBuildTop` (ADOPTED
 /// 2026-12-14, §Relocatable keys). `Replay` still retargets and resolves it.
-pub(super) fn replayed_depfile(store: &Store, d: &[u8]) -> Vec<u8> {
-    let d = store.unmask_out(d);
+pub(super) fn replayed_depfile(store: &Store, d: Vec<u8>) -> Vec<u8> {
+    let d = reuse(d, |d| store.unmask_out(d));
     match store.build_top() {
-        Some(bt) => bt.unmask(&d).into_owned(),
-        None => d.into_owned(),
+        Some(bt) => reuse(d, |d| bt.unmask(d)),
+        None => d,
     }
+}
+
+/// `f(&v)`, handing `v` itself back when `f` leaves it as it is (B2): a fetched value is not
+/// copied just to come out unchanged.
+fn reuse(v: Vec<u8>, f: impl FnOnce(&[u8]) -> Cow<'_, [u8]>) -> Vec<u8> {
+    let changed = match f(&v) {
+        Cow::Owned(o) => Some(o),
+        Cow::Borrowed(_) => None,
+    };
+    changed.unwrap_or(v)
 }
 
 /// Why there is nothing to replay.
@@ -152,14 +163,12 @@ pub fn lookup(
         if inv.wants_depfile && depfile.is_none() {
             return Err(Miss::because(b"object-gone"));
         }
-        result.object = Some(store.unmask_out(&object).into_owned());
+        result.object = Some(reuse(object, |o| store.unmask_out(o)));
         if inv.wants_depfile {
-            result.depfile = depfile.map(|d| replayed_depfile(store, &d));
+            result.depfile = depfile.map(|d| replayed_depfile(store, d));
         }
     }
-    result.stderr_text = store
-        .unmask_out(&stderr_text.unwrap_or_default())
-        .into_owned();
+    result.stderr_text = reuse(stderr_text.unwrap_or_default(), |e| store.unmask_out(e));
     Ok(result)
 }
 
@@ -284,13 +293,13 @@ mod tests {
             std::str::from_utf8(&stored).unwrap(),
             "o.o: /build/src/a.c \\\n /nix/store/h-zlib/include/zlib.h \\\n  /build/gen/c.h\n"
         );
-        assert_eq!(replayed_depfile(&a, &stored), &dep[..]);
+        assert_eq!(replayed_depfile(&a, stored.clone()), &dep[..]);
         assert_eq!(
-            std::str::from_utf8(&replayed_depfile(&b, &stored)).unwrap(),
+            std::str::from_utf8(&replayed_depfile(&b, stored.clone())).unwrap(),
             "o.o: /nix/var/nix/builds/nix-3-4/src/a.c \\\n /nix/store/h-zlib/include/zlib.h \\\n  /nix/var/nix/builds/nix-3-4/gen/c.h\n"
         );
         let none = Store::from_env(&Env::default());
         assert_eq!(stored_depfile(&none, dep), &dep[..]);
-        assert_eq!(replayed_depfile(&none, &stored), stored);
+        assert_eq!(replayed_depfile(&none, stored.clone()), stored);
     }
 }
