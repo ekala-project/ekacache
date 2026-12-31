@@ -82,6 +82,7 @@ ec: get-dir <key>: <n> files, <missing> missing
 |---|---|
 | complete | 0 |
 | listing not found | 1, nothing written |
+| the listing has an unsafe path | 1, nothing written |
 | some files were evicted | 1, every file and symlink it wrote is removed again |
 | no daemon | 2 |
 
@@ -89,8 +90,14 @@ When `get-dir` fails partway, it removes what it wrote, so a partial tree is nev
 behind looking complete. Directories it created stay, and a file it overwrote is deleted
 rather than restored. Files not in the listing are not touched.
 
-> **Trust.** A listing is used as stored. A crafted listing can write outside `<dir>`. Only
-> use `get-dir` with a cache you trust (see [Security and trust](../setup/security.md)).
+A listing whose paths could reach outside `<dir>` is refused as a whole before anything is
+written: an absolute path, a `..`, `.` or empty component, or a path below a symlink the
+same listing creates. `get-dir` prints `ec: get-dir <key>: unsafe path in listing: <path>`
+and exits 1. `put-dir` never writes such a listing.
+
+> **Trust.** The files themselves are used as stored, and symlink targets are not checked,
+> so a crafted listing can still restore files and links with any content. Only use
+> `get-dir` with a cache you trust (see [Security and trust](../setup/security.md)).
 
 ## Store paths in text files
 

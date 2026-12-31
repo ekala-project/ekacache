@@ -201,6 +201,24 @@ read files are skipped without affecting the listing.
    - `mode` = `ParseUint(field 2, octal)`, else `0644`;
    - `ref` = field 3;
    - `rel` = everything after the first tab.
+
+   **Listing paths (adopted 2026-12-31, Q-DIR-5).** Before anything is created, the `rel` of
+   every `l` and `f` entry is checked, in listing order (entries of other kinds are discarded
+   in step 5 and not checked). An entry is **unsafe** if:
+   - its `rel`, split on `/`, has a component that is empty, `.` or `..`. This covers an
+     empty `rel`, an absolute `rel` (leading `/`), a trailing `/` and `//`; or
+   - its `rel` contains a NUL byte; or
+   - a proper prefix of its `rel` that ends just before a `/` is the `rel` of an `l` entry
+     anywhere in the listing, so writing it would go through a symlink the listing itself
+     creates (an `l` entry `x` and an `f` entry `x/passwd`). An `f` entry with the same `rel` as an `l`
+     entry is not unsafe: the file replaces the symlink (`WriteFile` renames over it).
+
+   If any entry is unsafe, `get-dir` writes
+   `ec: get-dir <key>: unsafe path in listing: <rel>\n` to stderr, with the `rel` of the first
+   unsafe entry in listing order, verbatim, and exits **1**. Nothing is created or removed,
+   not even `<dir>`, no blob is fetched, and the summary line of step 7 is not printed.
+   Symlinks already in `<dir>` before the run (not created by the listing) are followed as
+   before.
 4. **Symlinks first**: for every `l` entry in listing order: `create_directories(parent)`,
    `remove(dest)` (a file, symlink or empty directory), `create_symlink(ref, dest)`. All errors
    are ignored. `dest` is recorded as written, even if creation failed.
@@ -214,7 +232,7 @@ read files are skipped without affecting the listing.
    content mode that maps `<storedir>/*-name` back to this build's `$EKACACHE_STORE_ROOTS`/`$out`.
    In path mode nothing is mapped back (Q-DIR-1). Binary blobs are restored unchanged.
 7. stderr: `ec: get-dir <key>: <number of f entries> files, <missing> missing\n`. This is
-   always printed once the listing was found.
+   always printed once the listing was found and passed the path check of step 3.
 8. If `missing != 0`: **remove every recorded path** (symlinks and files written by this run),
    then exit **1**. Directories created along the way are left behind. A pre-existing file that
    was overwritten is deleted, not restored. Files in `dir` that are not in the listing are
@@ -502,8 +520,12 @@ writes through the symlink.
 
 **Impact**: anyone who can write ecd entries can make `get-dir` write anywhere the caller can.
 
-**Recommendation**: change, needs sign-off. Reject absolute and `..` paths and refuse to write
-through symlinks created by the same listing.
+**Recommendation**: **ADOPTED (signed off 2026-12-31).** The whole listing is checked before
+anything is written. A `rel` that is absolute, has an empty, `.` or `..` component, contains
+a NUL, or lies below another `l` entry's `rel` makes `get-dir` print
+`ec: get-dir <key>: unsafe path in listing: <rel>\n` (the first such entry) and exit 1
+without creating anything (§get-dir step 3, Listing paths). Listings that `put-dir` writes
+never contain such paths.
 
 ### Q-DIR-6: `ec cache` corner cases
 

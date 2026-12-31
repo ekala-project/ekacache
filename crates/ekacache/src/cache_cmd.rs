@@ -11,11 +11,12 @@
 //! and restores text unchanged: `Store::stored` / `Store::restored`), Q-DISPATCH-4 /
 //! Q-DISPATCH-5 (`ec slot` reports a failed fork or exec, superseding Q-DIR-7; done in
 //! `process::run`), Q-DIR-4 (`put-dir` exits 1 with a message on a filesystem error and PUTs no
-//! listing), Q-DISPATCH-3 (`ec cache` usage errors and unknown verbs exit 2 with the
+//! listing), Q-DIR-5 (`get-dir` refuses a listing with unsafe paths before writing anything:
+//! `unsafe_entry`), Q-DISPATCH-3 (`ec cache` usage errors and unknown verbs exit 2 with the
 //! usage, superseding the first two points of Q-DIR-6). Everything else is reproduced,
-//! including Q-DIR-2 (readdir order), Q-DIR-3 (double read), Q-DIR-5 (no path
-//! sanitising) and the rest of Q-DIR-6.
+//! including Q-DIR-2 (readdir order), Q-DIR-3 (double read) and the rest of Q-DIR-6.
 
+use std::collections::HashSet;
 use std::fs::{FileType, ReadDir};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -309,6 +310,20 @@ pub struct Entry {
     rel: Vec<u8>,
 }
 
+impl Entry {
+    /// The first byte of the first field: `f`, `l` or another kind `get-dir` discards.
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The path, everything after the first tab.
+    #[must_use]
+    pub fn rel(&self) -> &[u8] {
+        &self.rel
+    }
+}
+
 /// `ParseListing(text)` (§get-dir step 3): lines without a tab, or whose part before the first
 /// tab is not three words, are skipped; a mode that is not octal is `0644`.
 #[must_use]
@@ -328,6 +343,40 @@ pub fn parse_listing(text: &[u8]) -> Vec<Entry> {
             })
         })
         .collect()
+}
+
+/// ADOPTED Q-DIR-5 (§get-dir, Listing paths): the `rel` of the first `l` or `f` entry, in
+/// listing order, that `get-dir` refuses: one that is not a relative path of plain components
+/// (empty, `.` or `..` components, which also catches a leading `/`, a trailing `/` and `//`, or
+/// a NUL byte), or one that lies below another `l` entry's path, where writing it would follow
+/// a symlink the listing itself creates. Public for the `listing_parse` fuzz target.
+#[must_use]
+pub fn unsafe_entry(entries: &[Entry]) -> Option<&[u8]> {
+    let links: HashSet<&[u8]> = entries
+        .iter()
+        .filter(|e| e.kind == b'l')
+        .map(|e| e.rel.as_slice())
+        .collect();
+    entries
+        .iter()
+        .filter(|e| e.kind == b'l' || e.kind == b'f')
+        .map(|e| e.rel.as_slice())
+        .find(|rel| !plain_relative(rel) || below_link(rel, &links))
+}
+
+/// One or more `/`-separated components, none of them empty, `.` or `..`, and no NUL.
+fn plain_relative(rel: &[u8]) -> bool {
+    !rel.contains(&0)
+        && rel
+            .split(|&c| c == b'/')
+            .all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
+
+/// Whether a proper prefix of `rel`, ending before one of its `/`, is a symlink entry's path.
+fn below_link(rel: &[u8], links: &HashSet<&[u8]>) -> bool {
+    rel.iter()
+        .enumerate()
+        .any(|(i, &c)| c == b'/' && links.contains(&rel[..i]))
 }
 
 /// `create_directories(p, ignored)`.
@@ -352,10 +401,20 @@ fn get_dir(socket: &[u8], store: &Store, key: &[u8], dir: &[u8]) -> i32 {
         return 1;
     };
     let mut entries = parse_listing(&listing);
+    // ADOPTED Q-DIR-5: the whole listing is checked before anything is created
+    if let Some(rel) = unsafe_entry(&entries) {
+        let mut msg = b"ec: get-dir ".to_vec();
+        msg.extend_from_slice(key);
+        msg.extend_from_slice(b": unsafe path in listing: ");
+        msg.extend_from_slice(rel);
+        msg.push(b'\n');
+        let _ = std::io::stderr().write_all(&msg);
+        return 1;
+    }
     // blobs are evicted independently of listings: a partial tree must not pass for a warm one
     let mut written: Vec<Vec<u8>> = Vec::new();
     for entry in entries.iter().filter(|e| e.kind == b'l') {
-        // Q-DIR-5 kept: `root / rel`, so an absolute `rel` replaces the root, `..` is followed
+        // checked above (ADOPTED Q-DIR-5): `rel` is relative, so `dest` is below `dir`
         let dest = fspath::join(dir, &entry.rel);
         create_directories(&fspath::parent_path(&dest));
         sys::remove(&dest);
@@ -451,10 +510,58 @@ mod tests {
 
     #[test]
     fn join_semantics_of_rel() {
-        // Q-DIR-5 kept: `root / rel` with an absolute rel discards the root
+        // `root / rel`; an absolute rel would discard the root, which is why
+        // `unsafe_entry` refuses one (ADOPTED Q-DIR-5)
         assert_eq!(fspath::join(b"/out", b"/etc/x"), b"/etc/x");
         assert_eq!(fspath::join(b"/out", b"../x"), b"/out/../x");
         assert_eq!(fspath::join(b"out/", b"a/b"), b"out/a/b");
+    }
+
+    /// ADOPTED Q-DIR-5: the paths `get-dir` refuses, and the first one in listing order.
+    #[test]
+    fn listing_paths_are_checked() {
+        let first = |text: &[u8]| unsafe_entry(&parse_listing(text)).map(<[u8]>::to_vec);
+        let ok: &[&[u8]] = &[
+            b"f 644 h\ta\n",
+            b"f 644 h\tbin/tool\nl 0 /abs/target\tlib\nl 0 ../up\tshare/link\n",
+            b"f 644 h\t.hidden/..x/...\n",
+            b"f 644 h\tsp ace/tab\there\n",
+            // a file and a link of the same path: the file replaces the link, not through it
+            b"l 0 t\tx\nf 644 h\tx\n",
+            b"l 0 t\tab\nf 644 h\tabc/d\n",
+            // kinds other than `l` and `f` are discarded, so not checked
+            b"d 700 x\t/etc\n",
+            b"",
+        ];
+        for text in ok {
+            assert_eq!(first(text), None, "{:?}", String::from_utf8_lossy(text));
+        }
+        let bad: &[(&[u8], &[u8])] = &[
+            (b"f 644 h\t/etc/passwd\n", b"/etc/passwd"),
+            (b"f 644 h\t..\n", b".."),
+            (b"f 644 h\ta/../../b\n", b"a/../../b"),
+            (b"l 0 t\t../x\n", b"../x"),
+            (b"f 644 h\t\n", b""),
+            (b"f 644 h\t.\n", b"."),
+            (b"f 644 h\ta/./b\n", b"a/./b"),
+            (b"f 644 h\ta//b\n", b"a//b"),
+            (b"f 644 h\ta/\n", b"a/"),
+            (b"f 644 h\ta\0b\n", b"a\0b"),
+            // below a link of the same listing, whichever comes first
+            (b"l 0 /etc\tx\nf 644 h\tx/passwd\n", b"x/passwd"),
+            (b"f 644 h\tx/y/z\nl 0 /etc\tx/y\n", b"x/y/z"),
+            (b"l 0 /etc\tx\nl 0 t\tx/y\n", b"x/y"),
+            // the first bad entry in listing order is reported
+            (b"f 644 h\tok\nf 644 h\t/b\nf 644 h\t../c\n", b"/b"),
+        ];
+        for (text, rel) in bad {
+            assert_eq!(
+                first(text).as_deref(),
+                Some(*rel),
+                "{:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
     }
 
     #[test]

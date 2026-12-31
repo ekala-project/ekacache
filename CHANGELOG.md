@@ -22,6 +22,8 @@
   mistyped verb no longer acts as `get`.
 - `ec cache put-dir` exits 1 with `ec: put-dir <key>: cannot read …` when the tree cannot be
   read, instead of aborting.
+- `ec cache get-dir` refuses a listing with absolute, `..` or symlink-crossing paths before
+  writing anything (`ec: get-dir <key>: unsafe path in listing: …`, exit 1).
 
 ## 0.3.0 (2026-12-27)
 

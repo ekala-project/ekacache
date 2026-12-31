@@ -14,8 +14,10 @@ derivations.
 Other consequences of the same trust:
 
 - Entries carry no checksums or signatures.
-- A directory listing fetched by `ec cache get-dir` is trusted as written. A crafted listing
-  can write files outside the target directory.
+- A directory listing fetched by `ec cache get-dir` is trusted for its contents. `get-dir`
+  refuses listings whose paths leave the target directory (absolute paths, `..`, or paths
+  through a symlink the listing creates), but a crafted listing can still restore any files
+  and symlinks inside it.
 - On its Unix socket, `ecd` has no connection limits or timeouts, so any peer that is
   allowed in can tie it up. (Network listeners on a
   [central server](central-cache.md#limits) do have them.)

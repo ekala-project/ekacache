@@ -166,6 +166,7 @@ verbatim as the server key (no prefix). Values travel as in `ec-cache-client.md`
 | `put-dir`: done | stderr `ec: put-dir <key>: <files> files, <new> new\n` | 0 |
 | `put-dir`: `<dir>` or a subdirectory cannot be read (adopted 2026-12-31, Q-DIR-4) | stderr `ec: put-dir <key>: cannot read <path>: <strerror>\n`; the listing is not PUT | 1 |
 | `get-dir`: listing missing | nothing | 1 |
+| `get-dir`: an unsafe path in the listing (adopted 2026-12-31, Q-DIR-5) | stderr `ec: get-dir <key>: unsafe path in listing: <rel>\n`; nothing is created | 1 |
 | `get-dir`: some blobs missing | stderr `ec: get-dir <key>: <n> files, <missing> missing\n`; every file and symlink written by this run is removed again | 1 |
 | `get-dir`: complete | stderr `ec: get-dir <key>: <n> files, 0 missing\n` | 0 |
 

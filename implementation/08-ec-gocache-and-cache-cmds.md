@@ -36,12 +36,14 @@ Adopted here: Q-DIR-1 / Q-KEY-1 (path mode stores and restores text unmasked).
 - **Adopted Q-DIR-4** (2026-12-31; before, kept aborts): a missing or unreadable `<dir>`
   or subdirectory during `put-dir` exits 1 with `ec: put-dir <key>: cannot read <path>:
   <strerror>` after connecting and before the listing PUT.
-- **Kept** Q-DIR-5 (no path sanitising in `get-dir`). The Rust code uses `dir.join(rel)`,
-  which, like `root / rel`, discards `root` for an absolute `rel`. Test that explicitly so
-  the join semantics stay identical.
+- **Adopted Q-DIR-5** (2026-12-31; before, kept: no path sanitising in `get-dir`): the whole
+  listing is checked first (`unsafe_entry`), and an absolute, `..`, `.`, empty-component or
+  NUL path, or one below the listing's own symlink, fails with
+  `ec: get-dir <key>: unsafe path in listing: <rel>` and exit 1 before anything is written.
 
 `run_slot(args)`: no program → usage on stderr, exit 2. Otherwise `SlotGuard`, then
-`process::run(program, args, Inherit)` (PATH search; silent 127 on exec failure, Q-DIR-7),
+`process::run(program, args, Inherit)` (PATH search; 127 on exec failure, reported since
+adopted Q-DISPATCH-5),
 DONE on drop, exit with the status.
 
 ### Tests

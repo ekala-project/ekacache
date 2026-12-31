@@ -103,6 +103,7 @@ is safe: the next start recovers.
 | `ec: fork failed` (127) | `ec` could not start a process, for example at the user's process limit |
 | `ec: cache put <key> failed` | a result was not stored; the build is unaffected |
 | `ec: put-dir <key>: cannot read <path>: <error>` (1) | `ec cache put-dir` could not read the tree; no listing was stored |
+| `ec: get-dir <key>: unsafe path in listing: <path>` (1) | the stored listing has a path outside the target directory; nothing was written. Someone wrote a crafted listing under that key |
 
 ## Builds behave differently with the cache
 
