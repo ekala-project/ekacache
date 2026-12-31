@@ -260,7 +260,9 @@ runs (`daemon/get/1M` 1.06 → 1.10 ms, the rest within 15%); the repeat of the 
 
 **D7. Small items:**
 - `bufio::memchr` and gocache's `LineReader` scan byte by byte; the `memchr` crate is already
-  a dependency, and Go bodies can be megabytes on one line.
+  a dependency, and Go bodies can be megabytes on one line. **Done for ec (2026-12-31):**
+  `LineReader::next` and the cache client's `recv_line` find `\n` with
+  `ekacache_core::bytes::find_byte_from` (memchr), so ec needs no new dependency.
 - `frame::encode` compresses into a temporary and copies it.
 - `framing::read_all` zero-fills 64 KiB for any value.
 - Each connection allocates and zero-fills a 64 KiB read buffer.
