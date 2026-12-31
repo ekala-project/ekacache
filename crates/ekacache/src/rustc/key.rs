@@ -7,9 +7,10 @@ use ekacache_core::env::Env;
 use ekacache_core::fspath;
 use ekacache_core::hasher::Hasher;
 use ekacache_core::keys::{RequestKey, Tool};
-use ekacache_core::store_path::Store;
+use ekacache_core::store_path::{Store, is_store_path};
 
 use super::dylib_id::{elf_dylib_id, macho_dylib_id};
+use super::id_cache::IdCache;
 use super::parse::RustInvocation;
 use crate::client::Client;
 use crate::twokey;
@@ -61,19 +62,29 @@ fn field(prefix: &[u8], value: &[u8]) -> Vec<u8> {
 /// (ADOPTED 2026-12-24, Q-RS-12, item 8).
 ///
 /// Anything else is read through `buf` and hashed as it is read (C3).
-fn extern_id(store: &Store, path: &[u8], env: &Env, buf: &mut Vec<u8>) -> Vec<u8> {
-    if path.ends_with(b".dylib")
-        && let Some(id) = read_file(path).and_then(|b| macho_dylib_id(&b))
-    {
-        return id;
+///
+/// The value comes from the extern id cache when it has a current entry (§Extern id cache).
+fn extern_id(store: &Store, cache: &IdCache, path: &[u8], env: &Env, buf: &mut Vec<u8>) -> Vec<u8> {
+    // `S:<path>` reads nothing, so there is nothing to save
+    if is_store_path(path) && !store.by_content() {
+        return store
+            .input_id_streamed(path, buf)
+            .unwrap_or_else(|| b"?".to_vec());
     }
-    if path.ends_with(b".so")
-        && let Some(id) = read_file(path).and_then(|b| elf_dylib_id(&b, env.get("out")))
-    {
-        return id;
-    }
-    store
-        .input_id_streamed(path, buf)
+    cache
+        .get_or(path, || {
+            if path.ends_with(b".dylib")
+                && let Some(id) = read_file(path).and_then(|b| macho_dylib_id(&b))
+            {
+                return Some(id);
+            }
+            if path.ends_with(b".so")
+                && let Some(id) = read_file(path).and_then(|b| elf_dylib_id(&b, env.get("out")))
+            {
+                return Some(id);
+            }
+            store.input_id_streamed(path, buf)
+        })
         .unwrap_or_else(|| b"?".to_vec())
 }
 
@@ -92,8 +103,14 @@ pub fn key_fields(store: &Store, inv: &RustInvocation, k: &KeyInputs<'_>) -> Vec
     ];
     fields.extend(inv.key_args.iter().map(|a| store.key(a)));
     let mut buf = Vec::new();
+    let cache = if inv.externs.is_empty() {
+        IdCache::off()
+    } else {
+        IdCache::open(k.env, store.by_content())
+    };
     for rlib in &inv.externs {
-        fields.push(field(b"extern:", &extern_id(store, rlib, k.env, &mut buf)));
+        let id = extern_id(store, &cache, rlib, k.env, &mut buf);
+        fields.push(field(b"extern:", &id));
     }
     for var in KEY_ENV {
         let mut f = var.as_bytes().to_vec();

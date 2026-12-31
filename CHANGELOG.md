@@ -16,6 +16,8 @@
 
 ### Changed
 
+- Rust: `ec` remembers each `--extern` file's identity in `$TMPDIR/.ekacache-ids-<uid>` and
+  hashes it again only when the file changes. `EKACACHE_ID_CACHE=0` turns this off.
 - `ec slot` and C/C++ mode print `ec: cannot execute …` or `ec: fork failed` when they cannot
   run the program, instead of exiting 127 silently.
 - `ec cache` prints its usage and exits 2 on a wrong argument count or an unknown verb; a

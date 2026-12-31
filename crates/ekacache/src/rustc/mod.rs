@@ -26,6 +26,7 @@
 
 pub mod depinfo;
 mod dylib_id;
+mod id_cache;
 pub mod key;
 pub mod pack;
 pub mod parse;

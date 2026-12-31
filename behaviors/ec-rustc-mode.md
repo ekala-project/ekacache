@@ -363,6 +363,54 @@ Test vectors: `crates/ekacache-core/src/build_top.rs`,
 `crates/ekacache/src/rustc/dylib_id.rs` (`out_entries_and_their_layout_shift_do_not_count`,
 `real_proc_macro_in_two_derivations`), `key.rs` `proc_macro_dylibs_by_normalised_contents`.
 
+## Extern id cache
+
+Adopted 2026-12-31. Every crate a build compiles hashes each of its `--extern` files again, so
+a dependency used by a hundred crates is read a hundred times. ec remembers the `extern:` value
+of a file in a per-user directory, keyed by the file's `stat`, and reuses it while the file is
+unchanged. The value is the same as without the cache; only the reads are saved.
+
+**Directory.** `D = Env("TMPDIR", "/tmp") + "/.ekacache-ids-" + <euid in decimal>`. A
+set-but-empty `TMPDIR` turns the cache off. ec creates `D` with mode `0700` when it is missing.
+The cache is used only when `lstat(D)` is a directory (not a symlink) owned by ec's effective
+uid with no group or other permission bits; otherwise, and when `EKACACHE_ID_CACHE` is `0`
+(environment.md), every extern is hashed as before. In a Nix build `TMPDIR` is the build
+directory, so the cache lives as long as the build.
+
+**What is cached.** The field value of §Request key for one path: `MachoDylibId`,
+`ElfDylibId` or `InputId`, whichever applies. Never `?`, and never a store path in path mode,
+whose `InputId` (`S:<path>`) reads nothing. The value depends on more than the file, so the
+entry's *context* is:
+
+```
+"rs-extern-id-1\0" + ("content" or "path") + "\0" + Env("out") + "\0" + path
+```
+
+`Env("out")` covers `MaskOut` (content mode) and `ElfDylibId`'s `$out`. `path` is the
+`--extern` path as given.
+
+**Entry.** File `D/<hex(HashOf(context))[0..32]>`, holding the bytes
+
+```
+"v1\n" + "<dev> <ino> <size> <mtime_s> <mtime_ns> <ctime_s> <ctime_ns>\n" + context + "\n" + value
+```
+
+(decimal fields, the `stat` of `path` with symlinks followed). It is used when it reads whole,
+its context equals the one being looked up, and its stat line equals the current `stat` of
+`path`. Any other content is a miss, and the entry is overwritten.
+
+**Writing.** After computing a value from the file, ec `stat`s `path` again and writes an entry
+only when both stats are equal and both the mtime and the ctime are at least 2 seconds before
+the current time (a file written within the last two seconds might be written again within
+the same timestamp, like Git's racy index). It writes `D/.<name>.<pid>` with mode `0600` and
+renames it into place, so a concurrent reader sees a whole entry or none. Every error while
+reading or writing the cache is ignored and the file is hashed as usual.
+
+**Safety.** The entry is trusted as the file's identity, so a file rewritten in place with the
+same size, mtime and ctime and the same inode would be keyed by its old contents. The ctime
+cannot be set from user space, and both a rename (rustc, cargo) and a write change it. The
+two-second rule covers a rewrite within the timestamp granularity of the file system.
+
 ## Quirks
 
 ### Q-RS-1: rustc failures are never cached
