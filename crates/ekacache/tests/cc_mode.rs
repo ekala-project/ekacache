@@ -785,6 +785,118 @@ fn refused_put() {
     }
 }
 
+/// `hello_daemon`'s directory, socket, command words and pipelined-behind-HELLO flag.
+type HelloDaemon = (
+    tempfile::TempDir,
+    PathBuf,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<bool>>,
+);
+
+/// A fake ecd whose reply to HELLO is `hello` (empty: hang up), that answers the rest plainly
+/// (GET: MISS) and records the command words, and whether a request had already arrived behind
+/// a HELLO when it was answered.
+fn hello_daemon(hello: &'static str) -> HelloDaemon {
+    let dir = tempfile::Builder::new()
+        .prefix("jf")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = dir.path().join("s");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pipelined = Arc::new(Mutex::new(false));
+    let (record, piped) = (Arc::clone(&seen), Arc::clone(&pipelined));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let (record, piped) = (Arc::clone(&record), Arc::clone(&piped));
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                let mut r = BufReader::new(stream);
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+                    line.clear();
+                    let Some(cmd) = words.first() else { continue };
+                    record.lock().unwrap().push(cmd.clone());
+                    let reply = match cmd.as_str() {
+                        "HELLO" if hello.is_empty() => return,
+                        "HELLO" => {
+                            if !r.buffer().is_empty() {
+                                *piped.lock().unwrap() = true;
+                            }
+                            hello.to_string()
+                        }
+                        "GET" | "HAS" => "MISS\n".to_string(),
+                        "PUT" => {
+                            let n: usize = words[2].parse().unwrap();
+                            let mut v = vec![0; n];
+                            r.read_exact(&mut v).unwrap();
+                            "OK\n".to_string()
+                        }
+                        "IDS" => {
+                            let n: usize = words[1].parse().unwrap();
+                            for _ in 0..n {
+                                r.read_line(&mut line).unwrap();
+                            }
+                            line.clear();
+                            "\n".repeat(n)
+                        }
+                        _ => "OK\n".to_string(),
+                    };
+                    if out.write_all(reply.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (dir, sock, seen, pipelined)
+}
+
+/// B5: the HELLO reply is read once k1 is known. A daemon that hangs up on HELLO still gets the
+/// version-0 reconnect; any other reply but `OK <v>` (v >= 1) still gives `no-daemon` and the
+/// uncached compile; nothing is sent behind HELLO before its reply, in either identity mode.
+#[test]
+fn deferred_hello_outcomes() {
+    let Some(compiler) = gcc().or_else(clang) else {
+        eprintln!("skipped: no gcc/clang");
+        return;
+    };
+    for mode in ["path", "content"] {
+        let env = [("EKACACHE_STORE_IDENTITY", mode)];
+        let (_dir, sock, seen, pipelined) = hello_daemon("");
+        let w = Work::with_sock(sock);
+        w.write("a.c", "int f(void) { return 1; }\n");
+        let (out, log) = w.ec_env(rust(), &compiler, &["-c", "a.c"], &env);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(log, row("compiled", "a.c new-key"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0], "HELLO", "{seen:?}");
+        assert!(!seen[1..].contains(&"HELLO".to_string()), "{seen:?}");
+        assert!(seen.contains(&"PUT".to_string()), "{seen:?}");
+        assert!(!*pipelined.lock().unwrap());
+
+        for reply in ["OK 0\n", "ERR\n"] {
+            let (_dir, sock, seen, pipelined) = hello_daemon(reply);
+            let w = Work::with_sock(sock);
+            w.write("a.c", "int f(void) { return 1; }\n");
+            let (out, log) = w.ec_env(rust(), &compiler, &["-c", "a.c"], &env);
+            assert_eq!(out.status.code(), Some(0));
+            assert!(
+                out.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(log, row("no-daemon", "a.c"));
+            assert!(w.path().join("a.o").exists());
+            // the slot asks again, and fails the same way
+            assert_eq!(*seen.lock().unwrap(), ["HELLO", "HELLO"]);
+            assert!(!*pipelined.lock().unwrap());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // a storing fake daemon
 

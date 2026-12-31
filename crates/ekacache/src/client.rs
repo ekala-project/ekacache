@@ -107,6 +107,8 @@ pub struct Client {
     start: usize,
     end: usize,
     version: u32,
+    /// The path of a connect whose `HELLO 2` is sent and whose reply is not read yet (B5).
+    hello_pending: Option<Vec<u8>>,
 }
 
 impl Default for Client {
@@ -125,6 +127,7 @@ impl Client {
             start: 0,
             end: 0,
             version: 0,
+            hello_pending: None,
         }
     }
 
@@ -141,6 +144,7 @@ impl Client {
     }
 
     /// The negotiated protocol version: `min(v, 2)` after HELLO, 0 for a daemon without it.
+    /// Only meaningful once the HELLO reply is read (`finish_hello`, or any request).
     #[must_use]
     pub fn version(&self) -> u32 {
         self.version
@@ -148,6 +152,15 @@ impl Client {
 
     /// `Connect(path)` plus the HELLO exchange.
     pub fn connect(&mut self, path: &[u8]) -> bool {
+        self.connect_deferred(path) && self.finish_hello()
+    }
+
+    /// `Connect(path)` and the `HELLO 2` request, without waiting for its reply (B5), so the
+    /// caller can compute its keys during the round trip. `false` when the socket cannot be
+    /// reached (or a failed send falls back to version 0 and that reconnect fails). The reply
+    /// is read by `finish_hello`, or by the first request at the latest: nothing is sent
+    /// behind HELLO until then (`§Version negotiation` item 1).
+    pub fn connect_deferred(&mut self, path: &[u8]) -> bool {
         self.close();
         let Some(fd) = connect_unix(path) else {
             return false;
@@ -156,8 +169,18 @@ impl Client {
         if !self.send_all(b"HELLO 2\n") {
             return self.reconnect_v0(path);
         }
+        self.hello_pending = Some(path.to_vec());
+        true
+    }
+
+    /// Read the reply to a deferred HELLO, with `connect`'s outcomes: `OK <v>` with `v >= 1`,
+    /// a fallback to version 0 on EOF, or a failed connect. Whether the client is connected;
+    /// with no HELLO pending, just that.
+    pub fn finish_hello(&mut self) -> bool {
+        let Some(path) = self.hello_pending.take() else {
+            return self.connected();
+        };
         match self.recv_line() {
-            None => self.reconnect_v0(path),
             Some(line) => match line.strip_prefix(b"OK ").and_then(parse_uint) {
                 Some(v) if v >= 1 => {
                     self.version = u32::try_from(v.min(2)).unwrap_or(2);
@@ -168,7 +191,14 @@ impl Client {
                     false
                 }
             },
+            None => self.reconnect_v0(&path),
         }
+    }
+
+    /// Connected, once a pending HELLO reply has been read: the check every request starts
+    /// with.
+    fn ready(&mut self) -> bool {
+        self.finish_hello()
     }
 
     fn reconnect_v0(&mut self, path: &[u8]) -> bool {
@@ -199,6 +229,7 @@ impl Client {
     /// `pending_` alone.
     fn close(&mut self) {
         self.fd = None;
+        self.hello_pending = None;
     }
 
     /// `SendAll`: `send(MSG_NOSIGNAL)` until done; any error or a 0 return fails.
@@ -340,7 +371,7 @@ impl Client {
 
     /// `Get(k)`: `GET k`.
     pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
-        if !self.connected() || !self.send_all(&line(&[b"GET ", key])) {
+        if !self.ready() || !self.send_all(&line(&[b"GET ", key])) {
             return None;
         }
         self.recv_value()
@@ -353,7 +384,7 @@ impl Client {
             .iter()
             .flat_map(|k| line(&[b"GET ", k.as_ref()]))
             .collect();
-        if !self.connected() || keys.is_empty() || !self.send_all(&request) {
+        if !self.ready() || keys.is_empty() || !self.send_all(&request) {
             return values;
         }
         for v in &mut values {
@@ -369,7 +400,7 @@ impl Client {
             .iter()
             .flat_map(|k| line(&[b"HAS ", k.as_ref()]))
             .collect();
-        if !self.connected() || keys.is_empty() || !self.send_all(&request) {
+        if !self.ready() || keys.is_empty() || !self.send_all(&request) {
             return have;
         }
         for h in &mut have {
@@ -398,7 +429,7 @@ impl Client {
     /// `Put(k, v)`, ADOPTED Q-CLIENT-2: `true` iff the reply is exactly `OK`. A failed send or
     /// any other reply closes the connection.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if !self.connected() {
+        if !self.ready() {
             return false;
         }
         match self.send_put(key, value) {
@@ -423,7 +454,7 @@ impl Client {
     /// first one not stored). A value that cannot be framed stops the sending, as in legacy; a
     /// failed send or a reply other than `OK` closes the connection.
     pub fn put_many<K: AsRef<[u8]>, V: AsRef<[u8]>>(&mut self, items: &[(K, V)]) -> usize {
-        if !self.connected() || items.is_empty() {
+        if !self.ready() || items.is_empty() {
             return 0;
         }
         let mut sent = 0;
@@ -455,7 +486,7 @@ impl Client {
     /// `Identities(ps)`: one `IDS <n>` with every path; `n` reply lines, `""` meaning "no
     /// answer". Any failure gives the empty vector. No chunking (open question 2).
     pub fn identities<P: AsRef<[u8]>>(&mut self, paths: &[P]) -> Vec<Vec<u8>> {
-        if !self.connected() || paths.is_empty() {
+        if !self.ready() || paths.is_empty() {
             return Vec::new();
         }
         let mut request = line(&[b"IDS ", &itoa(paths.len() as u64)]);
@@ -480,7 +511,7 @@ impl Client {
     /// hangs up first. Only `ec stats` asks (ADOPTED 2026-12-23, `ec-cache-commands.md §ec
     /// stats`).
     pub fn stats(&mut self) -> Option<Vec<u8>> {
-        if !self.send_all(b"STATS\n") {
+        if !self.ready() || !self.send_all(b"STATS\n") {
             return None;
         }
         self.recv_line()
@@ -488,7 +519,7 @@ impl Client {
 
     /// `AcquireSlot(b)`: `SLOT b`, blocking until the reply; `true` iff it is exactly `OK`.
     pub fn acquire_slot(&mut self, build: &[u8]) -> bool {
-        if !self.connected() || !self.send_all(&line(&[b"SLOT ", build])) {
+        if !self.ready() || !self.send_all(&line(&[b"SLOT ", build])) {
             return false;
         }
         self.recv_line().as_deref() == Some(b"OK")
@@ -496,7 +527,7 @@ impl Client {
 
     /// `ReleaseSlot(b)`: `DONE b`, one reply line read and ignored.
     pub fn release_slot(&mut self, build: &[u8]) {
-        if self.connected() && self.send_all(&line(&[b"DONE ", build])) {
+        if self.ready() && self.send_all(&line(&[b"DONE ", build])) {
             let _ = self.recv_line();
         }
     }
@@ -656,6 +687,81 @@ mod tests {
             assert!(Client::connected_to(&p).is_none());
             h.join().unwrap();
         }
+    }
+
+    /// B5: `connect_deferred` sends HELLO and returns; the reply is read by `finish_hello` or
+    /// the first request, and nothing is sent behind HELLO before it is read.
+    #[test]
+    fn deferred_hello() {
+        let (_d, p, h) = serve(4, |i, r, w| {
+            match i {
+                // nothing arrives behind HELLO until it is answered
+                0 | 1 => {
+                    assert_eq!(read_line(r), b"HELLO 2\n");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    assert_eq!(r.buffer(), b"");
+                    r.get_ref().set_nonblocking(true).unwrap();
+                    let mut b = [0u8; 1];
+                    let e = r.get_ref().read(&mut b).unwrap_err();
+                    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+                    r.get_ref().set_nonblocking(false).unwrap();
+                    w.write_all(b"OK 2\n").unwrap();
+                    assert_eq!(read_line(r), b"GET k\n");
+                    w.write_all(b"MISS\n").unwrap();
+                }
+                // a hang-up: the reconnect speaks version 0 without HELLO (connection 3)
+                2 => assert_eq!(read_line(r), b"HELLO 2\n"),
+                _ => {}
+            }
+        });
+        // read by the first request
+        let mut c = Client::new();
+        assert!(c.connect_deferred(&p));
+        assert_eq!(c.get(b"k"), None);
+        assert_eq!(c.version(), 2);
+        assert!(c.connected());
+        drop(c);
+        // read by finish_hello
+        let mut c = Client::new();
+        assert!(c.connect_deferred(&p));
+        assert!(c.finish_hello());
+        assert_eq!(c.version(), 2);
+        assert!(c.finish_hello());
+        assert_eq!(c.get(b"k"), None);
+        drop(c);
+        // EOF: the version-0 reconnect happens when the reply is read
+        let mut c = Client::new();
+        assert!(c.connect_deferred(&p));
+        assert!(c.finish_hello());
+        assert_eq!(c.version(), 0);
+        drop(c);
+        let seen = h.join().unwrap();
+        assert!(seen[3].is_empty(), "{:?}", seen[3]);
+    }
+
+    /// B5: a deferred HELLO answered with anything else is a failed connect when it is read,
+    /// and later requests behave as unconnected.
+    #[test]
+    fn deferred_hello_garbage() {
+        let (_d, p, h) = serve(2, |_, r, w| {
+            read_line(r);
+            w.write_all(b"OK 0\n").unwrap();
+        });
+        let mut c = Client::new();
+        assert!(c.connect_deferred(&p));
+        assert!(!c.finish_hello());
+        assert!(!c.connected());
+        assert_eq!(c.get(b"k"), None);
+        drop(c);
+        let mut c = Client::new();
+        assert!(c.connect_deferred(&p));
+        assert_eq!(c.identities(&[b"/a"]), Vec::<Vec<u8>>::new());
+        assert!(!c.connected());
+        assert!(!c.finish_hello());
+        drop(c);
+        let seen = h.join().unwrap();
+        assert_eq!(seen, [Vec::<u8>::new(), Vec::new()]);
+        assert!(!Client::new().connect_deferred(b"/nonexistent/ekacache/socket"));
     }
 
     #[test]

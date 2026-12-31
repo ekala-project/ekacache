@@ -191,6 +191,49 @@ fn uncached_outcomes() {
     assert!(!args_log.exists());
 }
 
+/// B5: HELLO's reply is read after the key is computed. A daemon that hangs up on HELLO still
+/// gets the version-0 reconnect, one that answers anything else still gives `no-daemon`, and
+/// nothing is sent behind HELLO before its reply.
+#[test]
+fn deferred_hello_outcomes() {
+    let ws = Ws::new();
+    let d = Server::fake();
+    let args = ws.lib_args(&[]);
+
+    // an old daemon hangs up on HELLO: reconnect, no HELLO, a normal miss and then a hit
+    d.with(|s| s.hello_reply = Some(Vec::new()));
+    let o = ws.wrap(&d.sock, &args, &[]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(take_log(&ws.log), log1("compiled", "foo-abc new-key"));
+    let log = d.take_log();
+    assert_eq!(log[0].line(), "HELLO 2");
+    assert!(
+        log[1..]
+            .iter()
+            .all(|r| r.verb != "HELLO" && r.conn == log[0].conn + 1)
+    );
+    assert!(log[1].line().starts_with("GET m/rs/"), "{:?}", lines(&log));
+    ws.clear_out();
+    let runs = ws.rustc_runs();
+    ws.wrap(&d.sock, &args, &[]);
+    assert_eq!(take_log(&ws.log), log1("cached", "foo-abc"));
+    assert_eq!(ws.rustc_runs(), runs);
+    d.take_log();
+
+    // any other reply is a failed connect: rustc runs uncached (the slot asks again)
+    for reply in [&b"OK 0\n"[..], b"ERR\n"] {
+        d.with(|s| s.hello_reply = Some(reply.to_vec()));
+        ws.clear_out();
+        let o = ws.wrap(&d.sock, &args, &[("FAKE_STDERR", "w\n")]);
+        assert_eq!(o.status.code(), Some(0));
+        assert_eq!(o.stderr, b"w\n");
+        assert_eq!(take_log(&ws.log), log1("no-daemon", "foo-abc"));
+        assert_eq!(lines(&d.take_log()), ["HELLO 2", "HELLO 2"]);
+        assert!(ws.out.join("libfoo-abc.rlib").exists());
+    }
+    assert!(!d.with(|s| s.pipelined_after_hello));
+}
+
 /// §Lookup and §Compile and store: miss, store, hit; the adopted DONE-after-PUTs order.
 #[test]
 fn miss_store_hit() {
